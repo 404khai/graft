@@ -465,6 +465,40 @@ fn error_of(c: &mut Client, tool: &str, args: Value) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("{tool}: not JSON ({e}): {text}"))
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn graft_run_reports_sandbox_denials_on_exit_zero() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let escape = repo.path().canonicalize().unwrap().join("escape.txt");
+    let mut c = Client::start(home.path(), repo.path());
+    c.ok("graft_init", json!({}));
+    c.ok("graft_new", json!({"name": "a", "backend": "reflink"}));
+    let done: Value = serde_json::from_str(&c.ok(
+        "graft_run",
+        json!({"name": "a", "command": ["sh", "-c", "echo x > \"$1\"; exit 0", "sh", escape]}),
+    ))
+    .unwrap();
+    assert_eq!(done["exit_code"], 0, "{done}");
+    assert_eq!(done["sandbox"]["confined"], true, "{done}");
+    assert!(!escape.exists());
+    if done["sandbox"]["denied"] == json!([]) {
+        assert!(!crate::run::denials_are_logged(), "{done}");
+        #[allow(clippy::print_stderr)]
+        {
+            eprintln!("skipped: the unified log is dropping sandbox reports, so no denial list");
+        }
+        return;
+    }
+    assert_eq!(done["sandbox"]["denied"], json!([escape]), "{done}");
+    assert!(
+        done["sandbox"]["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains("pass write: [PATH]")),
+        "{done}"
+    );
+}
+
 /// Failed calls carry a stable code and a hint that names MCP tools, not
 /// CLI commands; list and status answer in JSON (ADR 0025).
 #[test]
