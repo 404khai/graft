@@ -330,7 +330,14 @@ fn undone_paths(
             &["diff", "--name-only", "--no-renames", tree, merged_tree],
         )?,
         // Conflicts: the paths follow the tree.
-        Some(1) => lines.collect::<Vec<_>>().join("\n"),
+        Some(1) => {
+            let conflicted = lines.collect::<Vec<_>>().join("\n");
+            if conflicted.trim().is_empty() {
+                "conflicting changes".to_owned()
+            } else {
+                conflicted
+            }
+        }
         _ => bail!(
             "git merge-tree failed (Git 2.40 or later is needed for --append): {}",
             String::from_utf8_lossy(&merged.stderr).trim()

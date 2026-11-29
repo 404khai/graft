@@ -1303,7 +1303,7 @@ fn work_at_risk(ctx: &Ctx, path: &Path) -> anyhow::Result<Option<String>> {
 /// Whether the graft at `path` has work its checked-out files do not hold,
 /// so a branch with those files does not save it: staged contents that
 /// differ from the file, or commits on branches other than the checked-out
-/// one.
+/// one that no remote-tracking branch has.
 fn beyond_checkout(ctx: &Ctx, path: &Path) -> anyhow::Result<bool> {
     use crate::integrate::git;
     let names = |args: &[&str]| -> anyhow::Result<std::collections::BTreeSet<String>> {
@@ -1320,12 +1320,11 @@ fn beyond_checkout(ctx: &Ctx, path: &Path) -> anyhow::Result<bool> {
     }
     let graft = GraftRepo::open(path)?;
     for lost in graft.unintegrated(&ctx.located.repo)? {
-        if git(
-            path,
-            &["merge-base", "--is-ancestor", lost.commit.as_str(), "HEAD"],
-        )
-        .is_err()
-        {
+        let commit = lost.commit.as_str();
+        let on_head = git(path, &["merge-base", "--is-ancestor", commit, "HEAD"]).is_ok();
+        let pushed =
+            || git(path, &["branch", "-r", "--contains", commit]).is_ok_and(|b| !b.is_empty());
+        if !on_head && !pushed() {
             return Ok(true);
         }
     }
