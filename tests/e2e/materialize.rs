@@ -208,3 +208,245 @@ fn materialize_never_overwrites() {
             .success()
     );
 }
+
+/// `git` in `dir`, its trimmed stdout.
+fn out(dir: &Path, args: &[&str]) -> String {
+    let o = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    String::from_utf8(o.stdout).unwrap().trim().to_owned()
+}
+
+impl Fixture {
+    fn fails(&self, args: &[&str]) -> String {
+        let o = self.cmd().args(args).output().unwrap();
+        assert!(!o.status.success(), "graft {args:?} succeeded");
+        String::from_utf8(o.stderr).unwrap()
+    }
+
+    /// A bare repository set as Root's `origin`.
+    fn origin(&self) -> tempfile::TempDir {
+        let bare = tempfile::tempdir().unwrap();
+        git(bare.path(), &["init", "-q", "--bare"]);
+        git(
+            self.repo.path(),
+            &["remote", "add", "origin", bare.path().to_str().unwrap()],
+        );
+        bare
+    }
+}
+
+#[test]
+fn materialize_writes_the_message_trailers_and_author_given() {
+    let f = Fixture::new();
+    let a = f.new_graft("a");
+    std::fs::write(a.join("edit.txt"), "edited\n").unwrap();
+    f.ok(&[
+        "materialize",
+        "a",
+        "--branch",
+        "feat/a",
+        "-m",
+        "feat(edit): change edit.txt",
+        "-m",
+        "Why it changed.",
+        "--trailer",
+        "Co-Authored-By: Pair <pair@graft.invalid>",
+        "--author",
+        "Someone Else <else@graft.invalid>",
+    ]);
+    let r = f.repo.path();
+    let msg = out(r, &["log", "-1", "--format=%B", "feat/a"]);
+    let mut lines = msg.lines();
+    assert_eq!(lines.next(), Some("feat(edit): change edit.txt"));
+    assert_eq!(lines.next(), Some(""));
+    assert_eq!(lines.next(), Some("Why it changed."));
+    assert!(
+        msg.contains("\n\nCo-Authored-By: Pair <pair@graft.invalid>\nGraft: a "),
+        "{msg}"
+    );
+    assert_eq!(
+        out(r, &["log", "-1", "--format=%an <%ae>", "feat/a"]),
+        "Someone Else <else@graft.invalid>"
+    );
+
+    // A message file, without the Graft trailer.
+    let file = f.repo.path().join(".git").join("msg");
+    std::fs::write(&file, "docs: from a file\n").unwrap();
+    f.ok(&[
+        "materialize",
+        "a",
+        "--branch",
+        "feat/b",
+        "-F",
+        file.to_str().unwrap(),
+        "--no-graft-trailer",
+    ]);
+    assert_eq!(
+        out(r, &["log", "-1", "--format=%B", "feat/b"]),
+        "docs: from a file"
+    );
+
+    // Commit options need a branch.
+    let d = tempfile::tempdir().unwrap();
+    f.fails(&[
+        "materialize",
+        "a",
+        "--dir",
+        d.path().to_str().unwrap(),
+        "-m",
+        "x",
+    ]);
+}
+
+#[test]
+fn materialize_append_adds_only_new_work_to_the_branch() {
+    let f = Fixture::new();
+    let a = f.new_graft("a");
+    let r = f.repo.path();
+    std::fs::write(a.join("edit.txt"), "first\n").unwrap();
+    f.ok(&["materialize", "a", "--branch", "pr", "-m", "feat: first"]);
+    let first = out(r, &["rev-parse", "pr"]);
+
+    std::fs::write(a.join("new.txt"), "follow-up\n").unwrap();
+    assert!(
+        f.fails(&["materialize", "a", "--branch", "pr"])
+            .contains("--append")
+    );
+    f.ok(&[
+        "materialize",
+        "a",
+        "--branch",
+        "pr",
+        "--append",
+        "-m",
+        "fix: follow-up",
+    ]);
+    assert_eq!(out(r, &["rev-parse", "pr~1"]), first);
+    assert_eq!(out(r, &["diff", "--name-only", "pr~1", "pr"]), "new.txt");
+    assert_eq!(out(r, &["show", "pr:edit.txt"]), "first");
+
+    // Nothing new: no commit.
+    let tip = out(r, &["rev-parse", "pr"]);
+    assert!(
+        f.ok(&["materialize", "a", "--branch", "pr", "--append"])
+            .contains("already has")
+    );
+    assert_eq!(out(r, &["rev-parse", "pr"]), tip);
+
+    // Someone else's commit on the branch would be undone: refused.
+    let other = tempfile::tempdir().unwrap();
+    git(
+        other.path(),
+        &["clone", "-q", "-b", "pr", r.to_str().unwrap(), "."],
+    );
+    git(other.path(), &["config", "user.name", "Other"]);
+    git(
+        other.path(),
+        &["config", "user.email", "other@graft.invalid"],
+    );
+    std::fs::write(other.path().join("keep.txt"), "theirs\n").unwrap();
+    git(other.path(), &["commit", "-qam", "theirs"]);
+    git(other.path(), &["push", "-q", "origin", "pr"]);
+    std::fs::write(a.join("edit.txt"), "second\n").unwrap();
+    let e = f.fails(&["materialize", "a", "--branch", "pr", "--append"]);
+    assert!(e.contains("keep.txt") && e.contains("undo"), "{e}");
+
+    // --append on a missing branch creates it; --parent builds on any commit.
+    f.ok(&["materialize", "a", "--branch", "fresh", "--append"]);
+    assert_eq!(
+        out(r, &["rev-parse", "fresh~1"]),
+        out(r, &["rev-parse", "HEAD"])
+    );
+    f.ok(&["materialize", "a", "--branch", "stacked", "--parent", "pr"]);
+    assert_eq!(
+        out(r, &["rev-parse", "stacked~1"]),
+        out(r, &["rev-parse", "pr"])
+    );
+    assert_eq!(out(r, &["show", "stacked:edit.txt"]), "second");
+}
+
+#[test]
+fn materialize_push_sends_the_branch_to_the_remote() {
+    let f = Fixture::new();
+    let bare = f.origin();
+    let a = f.new_graft("a");
+    std::fs::write(a.join("edit.txt"), "pushed\n").unwrap();
+    let o = f.ok(&["materialize", "a", "--branch", "pr", "--push"]);
+    assert!(o.contains("Pushed pr to origin"), "{o}");
+    assert_eq!(out(bare.path(), &["show", "pr:edit.txt"]), "pushed");
+
+    std::fs::write(a.join("new.txt"), "more\n").unwrap();
+    f.ok(&[
+        "materialize",
+        "a",
+        "--branch",
+        "pr",
+        "--append",
+        "--push",
+        "origin",
+    ]);
+    assert_eq!(out(bare.path(), &["show", "pr:new.txt"]), "more");
+    assert_eq!(
+        out(bare.path(), &["rev-parse", "pr"]),
+        out(f.repo.path(), &["rev-parse", "pr"])
+    );
+
+    // A failed push says the branch is in Root.
+    std::fs::write(a.join("new.txt"), "again\n").unwrap();
+    let e = f.fails(&["materialize", "a", "--branch", "other", "--push", "nowhere"]);
+    assert!(
+        e.contains("branch other") && e.contains("is in Root"),
+        "{e}"
+    );
+    out(f.repo.path(), &["rev-parse", "other"]);
+}
+
+#[test]
+fn prune_accepts_work_that_is_on_a_materialized_or_pushed_branch() {
+    let f = Fixture::new();
+    let r = f.repo.path();
+    let a = f.new_graft("a");
+    std::fs::write(a.join("edit.txt"), "saved\n").unwrap();
+    std::fs::write(a.join("new.txt"), "new\n").unwrap();
+
+    // Not on any branch: refused, with materialize in the hint.
+    let e = f.fails(&["prune", "a"]);
+    assert!(
+        e.contains("would lose") && e.contains("graft materialize a --branch"),
+        "{e}"
+    );
+
+    // On a branch, but changed since: still refused.
+    f.ok(&["materialize", "a", "--branch", "pr"]);
+    std::fs::write(a.join("new.txt"), "changed after\n").unwrap();
+    f.fails(&["prune", "a"]);
+    f.ok(&["materialize", "a", "--branch", "pr", "--append"]);
+    let o = f.ok(&["prune", "a"]);
+    assert!(o.contains("its files are on branch pr"), "{o}");
+    f.fails(&["path", "a"]);
+
+    // Committed in the graft and pushed from Root: only the remote-tracking
+    // branch has it once the local branch is gone.
+    let _bare = f.origin();
+    let b = f.new_graft("b");
+    std::fs::write(b.join("keep.txt"), "kept\n").unwrap();
+    git(&b, &["config", "user.name", "Graft Test"]);
+    git(&b, &["config", "user.email", "test@graft.invalid"]);
+    git(&b, &["commit", "-qam", "commit in the graft"]);
+    f.ok(&["materialize", "b", "--branch", "pushed", "--push"]);
+    git(r, &["branch", "-D", "pushed"]);
+    let o = f.ok(&["prune", "b", "--json"]);
+    let v: serde_json::Value = serde_json::from_str(&o).unwrap();
+    assert_eq!(v["pruned"], true);
+    assert_eq!(v["saved_on"], "origin/pushed");
+}

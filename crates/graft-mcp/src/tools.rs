@@ -294,7 +294,7 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_prune",
             "Remove a graft",
-            "Remove a graft. Refuses if work would be lost (code work_would_be_lost); force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned}.",
+            "Remove a graft. Refuses if work would be lost (code work_would_be_lost); work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}.",
             json!({
                 "type": "object",
                 "properties": {

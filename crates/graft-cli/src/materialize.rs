@@ -1,8 +1,8 @@
-//! `graft materialize` and `graft import` (ADR 0020).
+//! `graft materialize` and `graft import` (ADRs 0020, 0042).
 //!
 //! Materialize writes a graft's files (its base with its changes; not
-//! layers or ignored files) out as a plain directory or a branch in Root,
-//! for tools that cannot work on a graft directly. Import is the way back:
+//! layers or ignored files) out as a plain directory or a branch in Root
+//! (committed as asked, and pushed for a pull request), for tools that cannot work on a graft directly. Import is the way back:
 //! it makes a graft's files match a directory or branch, so the graft's
 //! delta becomes the difference between that tree and the graft's base.
 
@@ -22,15 +22,64 @@ use crate::{Environment, Output};
 
 /// Arguments for `graft materialize`.
 #[derive(Debug, clap::Args)]
+#[allow(clippy::struct_excessive_bools)] // independent clap flags
 pub(crate) struct MaterializeArgs {
     /// The graft.
     name: String,
-    /// Create this branch in Root, one commit on the graft's base.
+    /// Create this branch in Root, one commit on the graft's base (or on
+    /// `--parent`); with `--append`, add a commit to it.
     #[arg(long, value_name = "BRANCH", required_unless_present = "dir")]
     branch: Option<String>,
     /// Write the files to this directory, which must not exist or be empty.
     #[arg(long, value_name = "PATH")]
     dir: Option<PathBuf>,
+    /// The commit message; each one is a paragraph, as with `git commit
+    /// -m`. Default: `chore: materialize graft <name>`.
+    #[arg(short = 'm', long, value_name = "MSG", requires = "branch")]
+    message: Vec<String>,
+    /// Read the commit message from this file (`-` for stdin).
+    #[arg(
+        short = 'F',
+        long,
+        value_name = "FILE",
+        requires = "branch",
+        conflicts_with = "message"
+    )]
+    message_file: Option<PathBuf>,
+    /// Add a trailer to the message, e.g. `Co-Authored-By: A <a@b.c>`.
+    /// Repeatable.
+    #[arg(long, value_name = "TOKEN: VALUE", requires = "branch")]
+    trailer: Vec<String>,
+    /// Leave out the `Graft: <name> <id>` trailer.
+    #[arg(long, requires = "branch")]
+    no_graft_trailer: bool,
+    /// The commit's author, as `Name <email>` (default: from git config).
+    #[arg(long, value_name = "AUTHOR", requires = "branch")]
+    author: Option<String>,
+    /// Commit onto this branch or commit of Root instead of the graft's
+    /// base. The commit's files are still the graft's.
+    #[arg(
+        long,
+        value_name = "REV",
+        requires = "branch",
+        conflicts_with = "append"
+    )]
+    parent: Option<String>,
+    /// Add a commit to the branch if it exists (as made by an earlier
+    /// materialize of this graft): its files are the graft's, its parent
+    /// the branch's tip. Nothing is committed if the branch has them
+    /// already. Creates the branch if it does not exist.
+    #[arg(long, requires = "branch")]
+    append: bool,
+    /// Then push the branch to this remote of Root (default `origin`).
+    #[arg(
+        long,
+        value_name = "REMOTE",
+        num_args = 0..=1,
+        default_missing_value = "origin",
+        requires = "branch"
+    )]
+    push: Option<String>,
 }
 
 /// Arguments for `graft import`.
@@ -124,55 +173,37 @@ pub(crate) fn materialize(args: &MaterializeArgs, env: &Environment) -> anyhow::
             dir.display()
         );
     }
-    if let Some(b) = &args.branch
-        && ctx
-            .located
-            .repo
-            .resolve_commit(&format!("refs/heads/{b}"))
-            .is_ok()
+    let tip = match &args.branch {
+        Some(b) => existing_branch(&ctx, b)?,
+        None => None,
+    };
+    if let (Some(b), Some(_)) = (&args.branch, &tip)
+        && !args.append
     {
-        bail!("branch {b} already exists in Root; choose another name");
+        bail!(
+            "branch {b} already exists in Root; choose another name, or pass --append to add a commit to it"
+        );
+    }
+    if let Some(remote) = &args.push
+        && remote.starts_with('-')
+    {
+        bail!("--push takes a remote name, not {remote}");
     }
     let mut out = Output::default();
     let diffs = changes(&ctx, &record, &mut out)?;
     let scratch = Scratch::new(&ctx, &record.base_commit)?;
     apply_changes(&ctx, &record, &scratch.path, &diffs)?;
     if let Some(b) = &args.branch {
-        git(&scratch.path, &["add", "-A"])?;
-        let msg = format!(
-            "chore: materialize graft {name}\n\nGraft: {name} {}\n",
-            record.id
-        );
-        let msg_path = scratch.path.join(".git").join("GRAFT_MATERIALIZE_MSG");
-        std::fs::write(&msg_path, msg)?;
-        git(
+        commit_branch(
+            &ctx,
+            &record,
+            args,
+            b,
+            tip.as_ref(),
             &scratch.path,
-            &[
-                "commit",
-                "-q",
-                "--no-verify",
-                "--allow-empty",
-                "-F",
-                &msg_path.display().to_string(),
-            ],
+            &diffs,
+            &mut out,
         )?;
-        let git_dir = ctx.located.repo.git_dir().display().to_string();
-        git(
-            &scratch.path,
-            &[
-                "push",
-                "-q",
-                "--no-verify",
-                &git_dir,
-                &format!("HEAD:refs/heads/{b}"),
-            ],
-        )?;
-        let commit = git(&scratch.path, &["rev-parse", "HEAD"])?;
-        let _ = writeln!(
-            out.stdout,
-            "Materialized graft {name} as branch {b} ({})",
-            &commit[..12]
-        );
     }
     if let Some(dir) = &args.dir {
         // An empty directory may be there already; rmdir cannot remove
@@ -203,6 +234,256 @@ pub(crate) fn materialize(args: &MaterializeArgs, env: &Environment) -> anyhow::
         );
     }
     Ok(out)
+}
+
+/// The commit `refs/heads/<branch>` of Root points at, if it exists.
+fn existing_branch(ctx: &Ctx, branch: &str) -> anyhow::Result<Option<CommitId>> {
+    if branch.starts_with('-') {
+        bail!("{branch} is not a branch name");
+    }
+    Ok(ctx
+        .located
+        .repo
+        .resolve_commit(&format!("refs/heads/{branch}"))
+        .ok())
+}
+
+/// The commit message `args` ask for, without trailers.
+fn message(args: &MaterializeArgs, name: &GraftName) -> anyhow::Result<String> {
+    let text = if let Some(file) = &args.message_file {
+        if file.as_os_str() == "-" {
+            std::io::read_to_string(std::io::stdin()).context("reading the message from stdin")?
+        } else {
+            std::fs::read_to_string(file).with_context(|| format!("reading {}", file.display()))?
+        }
+    } else if args.message.is_empty() {
+        format!("chore: materialize graft {name}")
+    } else {
+        args.message.join("\n\n")
+    };
+    if text.trim().is_empty() {
+        bail!("the commit message is empty");
+    }
+    Ok(text)
+}
+
+/// Paths `branch_tip` changed since `base` that committing `tree` on it
+/// would put back as they are at `base`, because the graft (whose
+/// changes are `diffs`) does not change them. `scratch` has both
+/// commits and the tree.
+fn reverted_paths(
+    scratch: &Path,
+    base: &CommitId,
+    branch_tip: &CommitId,
+    tree: &str,
+    diffs: &[FileDiff],
+) -> anyhow::Result<Vec<String>> {
+    let names = |from: &str, to: &str| -> anyhow::Result<BTreeSet<String>> {
+        Ok(git(
+            scratch,
+            &["diff", "--name-only", "--no-renames", "-z", from, to],
+        )?
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_owned)
+        .collect())
+    };
+    let on_branch = names(base.as_str(), branch_tip.as_str())?;
+    let changed_now = names(branch_tip.as_str(), tree)?;
+    let graft: BTreeSet<String> = diffs
+        .iter()
+        .map(|d| d.change.path.display().to_string())
+        .collect();
+    Ok(on_branch
+        .intersection(&changed_now)
+        .filter(|p| !graft.contains(*p))
+        .cloned()
+        .collect())
+}
+
+/// `tip`, the parent for `--append` to branch `branch`, once it is safe:
+/// the branch holds the graft's base and nothing the graft would undo.
+fn append_onto(
+    record: &graft_store::GraftRecord,
+    branch: &str,
+    tip: &CommitId,
+    scratch: &Path,
+    tree: &str,
+    diffs: &[FileDiff],
+) -> anyhow::Result<CommitId> {
+    let name = &record.name;
+    let base = record.base_commit.as_str();
+    if git(
+        scratch,
+        &["merge-base", "--is-ancestor", base, tip.as_str()],
+    )
+    .is_err()
+    {
+        bail!(
+            "branch {branch} does not contain graft {name}'s base {} (was the graft rebased since?); materialize to a new branch, or pass --parent to choose the commit to build on",
+            record.base_commit.short(12)
+        );
+    }
+    let reverted = reverted_paths(scratch, &record.base_commit, tip, tree, diffs)?;
+    if !reverted.is_empty() {
+        let shown: Vec<_> = reverted.iter().take(5).map(String::as_str).collect();
+        bail!(
+            "branch {branch} has changes graft {name} does not ({}{}); appending would undo them. Bring them into the graft first, or materialize to a new branch",
+            shown.join(", "),
+            if reverted.len() > shown.len() {
+                ", ..."
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(tip.clone())
+}
+
+/// Commits the files checked out at `scratch` and points `branch` (whose
+/// tip is `tip`, if it exists) at the commit, then pushes it if asked.
+#[allow(clippy::too_many_arguments)] // one call site, each piece distinct
+fn commit_branch(
+    ctx: &Ctx,
+    record: &graft_store::GraftRecord,
+    args: &MaterializeArgs,
+    branch: &str,
+    tip: Option<&CommitId>,
+    scratch: &Path,
+    diffs: &[FileDiff],
+    out: &mut Output,
+) -> anyhow::Result<()> {
+    let name = &record.name;
+    git(scratch, &["add", "-A"])?;
+    let tree = git(scratch, &["write-tree"])?;
+    let root = &ctx.located.record.path;
+    let parent = match (&args.parent, tip) {
+        (Some(rev), _) => Some(ctx.located.repo.resolve_commit(rev)?),
+        (None, Some(tip)) => Some(append_onto(record, branch, tip, scratch, &tree, diffs)?),
+        (None, None) => None,
+    };
+    let up_to_date = tip.is_some_and(|t| {
+        args.parent.is_none()
+            && git(root, &["rev-parse", &format!("{}^{{tree}}", t.as_str())])
+                .is_ok_and(|t| t == tree)
+    });
+    let commit = if up_to_date {
+        let tip = tip.map(CommitId::as_str).unwrap_or_default().to_owned();
+        let _ = writeln!(
+            out.stdout,
+            "Branch {branch} already has graft {name}'s files ({})",
+            &tip[..12]
+        );
+        tip
+    } else {
+        if let Some(parent) = &parent {
+            git(scratch, &["reset", "-q", "--soft", parent.as_str()])?;
+        }
+        let msg_path = scratch.join(".git").join("GRAFT_MATERIALIZE_MSG");
+        std::fs::write(&msg_path, message(args, name)?)?;
+        let msg_arg = msg_path.display().to_string();
+        let mut commit_args = vec![
+            "commit".to_owned(),
+            "-q".to_owned(),
+            "--no-verify".to_owned(),
+            "--allow-empty".to_owned(),
+            "--cleanup=whitespace".to_owned(),
+            "-F".to_owned(),
+            msg_arg,
+        ];
+        if let Some(author) = &args.author {
+            commit_args.push(format!("--author={author}"));
+        }
+        for t in &args.trailer {
+            commit_args.push(format!("--trailer={t}"));
+        }
+        if !args.no_graft_trailer {
+            commit_args.push(format!("--trailer=Graft: {name} {}", record.id));
+        }
+        let commit_args: Vec<&str> = commit_args.iter().map(String::as_str).collect();
+        git(scratch, &commit_args)?;
+        let git_dir = ctx.located.repo.git_dir().display().to_string();
+        let mut push = vec!["push", "-q", "--no-verify"];
+        let lease;
+        if let Some(tip) = tip {
+            lease = format!("--force-with-lease=refs/heads/{branch}:{}", tip.as_str());
+            push.push(&lease);
+        }
+        let refspec = format!("HEAD:refs/heads/{branch}");
+        push.extend([git_dir.as_str(), refspec.as_str()]);
+        git(scratch, &push)?;
+        let commit = git(scratch, &["rev-parse", "HEAD"])?;
+        let verb = if tip.is_some() {
+            "Added a commit to branch"
+        } else {
+            "Materialized graft {name} as branch"
+        };
+        let _ = writeln!(
+            out.stdout,
+            "{} {branch} ({})",
+            verb.replace("{name}", name.as_str()),
+            &commit[..12]
+        );
+        commit
+    };
+    if let Some(remote) = &args.push {
+        let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        git(root, &["push", "-q", remote, &refspec]).with_context(|| {
+            format!(
+                "branch {branch} ({}) is in Root, but pushing it to {remote} failed",
+                &commit[..12]
+            )
+        })?;
+        let _ = writeln!(out.stdout, "Pushed {branch} to {remote}");
+    }
+    Ok(())
+}
+
+/// The branch of Root, or remote-tracking branch of Root or of the graft,
+/// whose files are exactly graft `record`'s, other than the graft's own
+/// branch, which pruning removes: work pruning would otherwise lose that
+/// is safe there (put there by `graft materialize`, or pushed).
+pub(crate) fn saved_on(
+    ctx: &Ctx,
+    record: &graft_store::GraftRecord,
+) -> anyhow::Result<Option<String>> {
+    let mut sink = Output::default();
+    let diffs = changes(ctx, record, &mut sink)?;
+    let scratch = Scratch::new(ctx, &record.base_commit)?;
+    apply_changes(ctx, record, &scratch.path, &diffs)?;
+    git(&scratch.path, &["add", "-A"])?;
+    let tree = git(&scratch.path, &["write-tree"])?;
+    let own = graft_root::worktree::live_ref(&record.name);
+    let graft_dir = ctx.backend.path(&record.name);
+    let mut places = vec![(
+        ctx.located.record.path.clone(),
+        vec!["refs/heads", "refs/remotes"],
+    )];
+    // A graft with its own repository (not registered in Root, ADR 0036)
+    // loses its branches when pruned, but not what it pushed.
+    if graft_dir.join(".git").is_dir() {
+        places.push((graft_dir, vec!["refs/remotes"]));
+    }
+    for (dir, prefixes) in places {
+        let mut args = vec!["for-each-ref", "--format=%(tree) %(refname)"];
+        args.extend(prefixes);
+        let Ok(listed) = git(&dir, &args) else {
+            continue;
+        };
+        for line in listed.lines() {
+            if let Some((t, reference)) = line.split_once(' ')
+                && t == tree
+                && reference != own
+            {
+                let short = reference
+                    .strip_prefix("refs/heads/")
+                    .or_else(|| reference.strip_prefix("refs/remotes/"))
+                    .unwrap_or(reference);
+                return Ok(Some(short.to_owned()));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Every file under `dir`, relative, except `.git`.

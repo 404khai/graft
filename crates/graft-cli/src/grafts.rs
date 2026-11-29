@@ -1245,7 +1245,7 @@ fn would_lose(name: &GraftName, why: &str) -> anyhow::Error {
             why.trim_end()
         ),
         Some(format!(
-            "commit it and integrate it into Root, or {discard}"
+            "land it with `graft integrate {name}`; or, for a pull request, put it on a branch with `graft materialize {name} --branch <branch> [--push]` (`--append` updates a branch made earlier), after which prune sees the branch has the graft's files; or {discard}"
         )),
     )
 }
@@ -1323,12 +1323,16 @@ pub(crate) fn prune(args: &PruneArgs, env: &Environment) -> anyhow::Result<Outpu
         || matches!(record.state, GraftState::Pruned | GraftState::Integrated)
         || path.is_dir();
     // An integrated graft's changes are in Root already.
+    let mut saved = None;
     if !matches!(record.state, GraftState::Pruned | GraftState::Integrated)
         && !args.force
         && path.is_dir()
         && let Some(why) = work_at_risk(&ctx, &path)?
     {
-        return Err(would_lose(&name, &why));
+        saved = crate::materialize::saved_on(&ctx, &record)?;
+        if saved.is_none() {
+            return Err(would_lose(&name, &why));
+        }
     }
     if record.state != GraftState::Pruned {
         ctx.located.store.set_state(record.id, GraftState::Pruned)?;
@@ -1347,11 +1351,25 @@ pub(crate) fn prune(args: &PruneArgs, env: &Environment) -> anyhow::Result<Outpu
     remove_tmp(&ctx, record.id)?;
     ctx.located.repo.unpin(record.id)?;
     ctx.located.store.delete_graft(record.id)?;
-    out.stdout = format!("Pruned graft {name}\n");
-    Ok(out.json_if(
-        args.json,
-        || serde_json::json!({"name": name.as_str(), "pruned": true}),
-    ))
+    out.stdout = pruned_line(&name, saved.as_deref());
+    Ok(out.json_if(args.json, || pruned_json(&name, saved.as_deref())))
+}
+
+/// What prune prints: the graft, and the branch its work is safe on.
+fn pruned_line(name: &GraftName, saved: Option<&str>) -> String {
+    match saved {
+        Some(b) => format!("Pruned graft {name}; its files are on branch {b}\n"),
+        None => format!("Pruned graft {name}\n"),
+    }
+}
+
+/// `{name, pruned}`, with `saved_on` when its work is safe on a branch.
+fn pruned_json(name: &GraftName, saved: Option<&str>) -> serde_json::Value {
+    let mut v = serde_json::json!({"name": name.as_str(), "pruned": true});
+    if let Some(b) = saved {
+        v["saved_on"] = serde_json::json!(b);
+    }
+    v
 }
 
 /// Starts `graft __empty-trash` for this Root, detached, with no stdio
@@ -1432,6 +1450,7 @@ fn prune_virtual(
     let name = &record.name;
     let mut out = Output::default();
     let mut client = daemon(&ctx.home, &mut out)?;
+    let mut saved = None;
     if !matches!(record.state, GraftState::Pruned | GraftState::Integrated) && !force {
         let mount = ctx.backend.path(name);
         if let Some(why) = crate::virtual_grafts::work_at_risk(
@@ -1441,7 +1460,10 @@ fn prune_virtual(
             &mount,
             record,
         )? {
-            return Err(would_lose(name, &why));
+            saved = crate::materialize::saved_on(ctx, record)?;
+            if saved.is_none() {
+                return Err(would_lose(name, &why));
+            }
         }
     }
     if record.state != GraftState::Pruned {
@@ -1468,11 +1490,8 @@ fn prune_virtual(
     remove_tmp(ctx, record.id)?;
     ctx.located.repo.unpin(record.id)?;
     ctx.located.store.delete_graft(record.id)?;
-    out.stdout = format!("Pruned graft {name}\n");
-    Ok(out.json_if(
-        json,
-        || serde_json::json!({"name": name.as_str(), "pruned": true}),
-    ))
+    out.stdout = pruned_line(name, saved.as_deref());
+    Ok(out.json_if(json, || pruned_json(name, saved.as_deref())))
 }
 
 /// Arguments for `graft log`.
