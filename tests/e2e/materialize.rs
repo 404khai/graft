@@ -450,3 +450,69 @@ fn prune_accepts_work_that_is_on_a_materialized_or_pushed_branch() {
     assert_eq!(v["pruned"], true);
     assert_eq!(v["saved_on"], "origin/pushed");
 }
+
+#[test]
+fn materialize_append_refuses_to_drop_review_edits_to_the_same_file() {
+    let f = Fixture::new();
+    let r = f.repo.path();
+    let a = f.new_graft("a");
+    std::fs::write(a.join("edit.txt"), "mine\n").unwrap();
+    f.ok(&["materialize", "a", "--branch", "pr"]);
+
+    // A reviewer changes a file the graft changed too.
+    let other = tempfile::tempdir().unwrap();
+    git(
+        other.path(),
+        &["clone", "-q", "-b", "pr", r.to_str().unwrap(), "."],
+    );
+    git(other.path(), &["config", "user.name", "Other"]);
+    git(
+        other.path(),
+        &["config", "user.email", "other@graft.invalid"],
+    );
+    std::fs::write(other.path().join("edit.txt"), "mine\nreviewed\n").unwrap();
+    git(other.path(), &["commit", "-qam", "review"]);
+    git(other.path(), &["push", "-q", "origin", "pr"]);
+    let reviewed = out(r, &["rev-parse", "pr"]);
+
+    std::fs::write(a.join("edit.txt"), "mine, again\n").unwrap();
+    let e = f.fails(&["materialize", "a", "--branch", "pr", "--append"]);
+    assert!(
+        e.contains("edit.txt") && e.contains("undo") && e.contains("--parent pr"),
+        "{e}"
+    );
+    assert_eq!(out(r, &["rev-parse", "pr"]), reviewed);
+
+    // Once the graft has the review edit, --parent builds on the branch.
+    std::fs::write(a.join("edit.txt"), "mine\nreviewed\nmore\n").unwrap();
+    f.ok(&["materialize", "a", "--branch", "pr", "--parent", "pr"]);
+    assert_eq!(out(r, &["rev-parse", "pr~1"]), reviewed);
+    assert_eq!(out(r, &["show", "pr:edit.txt"]), "mine\nreviewed\nmore");
+}
+
+#[test]
+fn materialize_keeps_tracked_files_that_match_an_ignore_rule() {
+    let f = Fixture::new();
+    let r = f.repo.path();
+    let a = f.new_graft("a");
+    std::fs::create_dir_all(a.join("ignored")).unwrap();
+    std::fs::write(a.join("ignored/forced.txt"), "tracked anyway\n").unwrap();
+    git(&a, &["add", "-f", "ignored/forced.txt"]);
+    f.ok(&["materialize", "a", "--branch", "pr"]);
+    assert_eq!(out(r, &["show", "pr:ignored/forced.txt"]), "tracked anyway");
+    f.ok(&["prune", "a"]);
+}
+
+#[test]
+fn prune_refuses_staged_work_the_branch_does_not_have() {
+    let f = Fixture::new();
+    let a = f.new_graft("a");
+    std::fs::write(a.join("edit.txt"), "staged\n").unwrap();
+    git(&a, &["add", "edit.txt"]);
+    std::fs::write(a.join("edit.txt"), "in the file\n").unwrap();
+    f.ok(&["materialize", "a", "--branch", "pr"]);
+    let e = f.fails(&["prune", "a"]);
+    assert!(e.contains("would lose"), "{e}");
+    git(&a, &["add", "edit.txt"]);
+    f.ok(&["prune", "a"]);
+}

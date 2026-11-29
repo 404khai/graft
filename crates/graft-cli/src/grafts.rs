@@ -1300,6 +1300,38 @@ fn work_at_risk(ctx: &Ctx, path: &Path) -> anyhow::Result<Option<String>> {
     Ok((!why.is_empty()).then_some(why))
 }
 
+/// Whether the graft at `path` has work its checked-out files do not hold,
+/// so a branch with those files does not save it: staged contents that
+/// differ from the file, or commits on branches other than the checked-out
+/// one.
+fn beyond_checkout(ctx: &Ctx, path: &Path) -> anyhow::Result<bool> {
+    use crate::integrate::git;
+    let names = |args: &[&str]| -> anyhow::Result<std::collections::BTreeSet<String>> {
+        Ok(git(path, args)?
+            .split('\0')
+            .filter(|p| !p.is_empty())
+            .map(str::to_owned)
+            .collect())
+    };
+    let staged = names(&["diff", "--cached", "--name-only", "--no-renames", "-z"])?;
+    let unstaged = names(&["diff", "--name-only", "--no-renames", "-z"])?;
+    if staged.intersection(&unstaged).next().is_some() {
+        return Ok(true);
+    }
+    let graft = GraftRepo::open(path)?;
+    for lost in graft.unintegrated(&ctx.located.repo)? {
+        if git(
+            path,
+            &["merge-base", "--is-ancestor", lost.commit.as_str(), "HEAD"],
+        )
+        .is_err()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Removes a graft: its working tree, its pin ref in Root and its record.
 pub(crate) fn prune(args: &PruneArgs, env: &Environment) -> anyhow::Result<Output> {
     let name = parse_name(&args.name)?;
@@ -1329,7 +1361,9 @@ pub(crate) fn prune(args: &PruneArgs, env: &Environment) -> anyhow::Result<Outpu
         && path.is_dir()
         && let Some(why) = work_at_risk(&ctx, &path)?
     {
-        saved = crate::materialize::saved_on(&ctx, &record)?;
+        if !beyond_checkout(&ctx, &path)? {
+            saved = crate::materialize::saved_on(&ctx, &record)?;
+        }
         if saved.is_none() {
             return Err(would_lose(&name, &why));
         }

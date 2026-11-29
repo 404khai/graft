@@ -177,12 +177,25 @@ pub(crate) fn materialize(args: &MaterializeArgs, env: &Environment) -> anyhow::
         Some(b) => existing_branch(&ctx, b)?,
         None => None,
     };
-    if let (Some(b), Some(_)) = (&args.branch, &tip)
+    if let (Some(b), Some(t)) = (&args.branch, &tip)
         && !args.append
     {
-        bail!(
-            "branch {b} already exists in Root; choose another name, or pass --append to add a commit to it"
-        );
+        // --parent may build on the branch (or a commit after its tip),
+        // never drop its commits.
+        let builds_on = args.parent.as_deref().is_some_and(|rev| {
+            ctx.located.repo.resolve_commit(rev).is_ok_and(|p| {
+                git(
+                    &ctx.located.record.path,
+                    &["merge-base", "--is-ancestor", t.as_str(), p.as_str()],
+                )
+                .is_ok()
+            })
+        });
+        if !builds_on {
+            bail!(
+                "branch {b} already exists in Root; choose another name, pass --append to add a commit to it, or --parent {b} to build on it as it is"
+            );
+        }
     }
     if let Some(remote) = &args.push
         && remote.starts_with('-')
@@ -201,7 +214,6 @@ pub(crate) fn materialize(args: &MaterializeArgs, env: &Environment) -> anyhow::
             b,
             tip.as_ref(),
             &scratch.path,
-            &diffs,
             &mut out,
         )?;
     }
@@ -267,37 +279,67 @@ fn message(args: &MaterializeArgs, name: &GraftName) -> anyhow::Result<String> {
     Ok(text)
 }
 
-/// Paths `branch_tip` changed since `base` that committing `tree` on it
-/// would put back as they are at `base`, because the graft (whose
-/// changes are `diffs`) does not change them. `scratch` has both
-/// commits and the tree.
-fn reverted_paths(
+/// Paths where `branch_tip` has changes that committing `tree` on it would
+/// undo: what the branch changed since the graft last put its files there
+/// (its newest commit with the graft's trailer, else the graft's base),
+/// merged with `tree`, must give `tree` back. `scratch` has both commits
+/// and the tree.
+fn undone_paths(
     scratch: &Path,
-    base: &CommitId,
+    record: &graft_store::GraftRecord,
     branch_tip: &CommitId,
     tree: &str,
-    diffs: &[FileDiff],
 ) -> anyhow::Result<Vec<String>> {
-    let names = |from: &str, to: &str| -> anyhow::Result<BTreeSet<String>> {
-        Ok(git(
+    let range = format!("{}..{}", record.base_commit.as_str(), branch_tip.as_str());
+    let grep = format!("--grep=Graft: {} {}", record.name, record.id);
+    let last = git(
+        scratch,
+        &["log", "-1", "--format=%H", "--fixed-strings", &grep, &range],
+    )?;
+    let since = if last.is_empty() {
+        record.base_commit.as_str().to_owned()
+    } else {
+        last
+    };
+    let candidate = git(
+        scratch,
+        &[
+            "commit-tree",
+            tree,
+            "-p",
+            branch_tip.as_str(),
+            "-m",
+            "candidate",
+        ],
+    )?;
+    let merged = std::process::Command::new("git")
+        .arg("-C")
+        .arg(scratch)
+        .args(["merge-tree", "--write-tree", "--name-only", "--no-messages"])
+        .arg(format!("--merge-base={since}"))
+        .args([candidate.as_str(), branch_tip.as_str()])
+        .output()
+        .context("running git merge-tree")?;
+    let stdout = String::from_utf8_lossy(&merged.stdout);
+    let mut lines = stdout.lines();
+    let merged_tree = lines.next().unwrap_or_default();
+    let paths = match merged.status.code() {
+        Some(0) if merged_tree == tree => return Ok(Vec::new()),
+        Some(0) => git(
             scratch,
-            &["diff", "--name-only", "--no-renames", "-z", from, to],
-        )?
-        .split('\0')
+            &["diff", "--name-only", "--no-renames", tree, merged_tree],
+        )?,
+        // Conflicts: the paths follow the tree.
+        Some(1) => lines.collect::<Vec<_>>().join("\n"),
+        _ => bail!(
+            "git merge-tree failed (Git 2.40 or later is needed for --append): {}",
+            String::from_utf8_lossy(&merged.stderr).trim()
+        ),
+    };
+    Ok(paths
+        .lines()
         .filter(|p| !p.is_empty())
         .map(str::to_owned)
-        .collect())
-    };
-    let on_branch = names(base.as_str(), branch_tip.as_str())?;
-    let changed_now = names(branch_tip.as_str(), tree)?;
-    let graft: BTreeSet<String> = diffs
-        .iter()
-        .map(|d| d.change.path.display().to_string())
-        .collect();
-    Ok(on_branch
-        .intersection(&changed_now)
-        .filter(|p| !graft.contains(*p))
-        .cloned()
         .collect())
 }
 
@@ -309,7 +351,6 @@ fn append_onto(
     tip: &CommitId,
     scratch: &Path,
     tree: &str,
-    diffs: &[FileDiff],
 ) -> anyhow::Result<CommitId> {
     let name = &record.name;
     let base = record.base_commit.as_str();
@@ -324,13 +365,13 @@ fn append_onto(
             record.base_commit.short(12)
         );
     }
-    let reverted = reverted_paths(scratch, &record.base_commit, tip, tree, diffs)?;
-    if !reverted.is_empty() {
-        let shown: Vec<_> = reverted.iter().take(5).map(String::as_str).collect();
+    let undone = undone_paths(scratch, record, tip, tree)?;
+    if !undone.is_empty() {
+        let shown: Vec<_> = undone.iter().take(5).map(String::as_str).collect();
         bail!(
-            "branch {branch} has changes graft {name} does not ({}{}); appending would undo them. Bring them into the graft first, or materialize to a new branch",
+            "branch {branch} has changes graft {name} does not ({}{}); appending would undo them. Bring them into the graft, then pass --parent {branch} to build on the branch as it is; or materialize to a new branch",
             shown.join(", "),
-            if reverted.len() > shown.len() {
+            if undone.len() > shown.len() {
                 ", ..."
             } else {
                 ""
@@ -342,7 +383,6 @@ fn append_onto(
 
 /// Commits the files checked out at `scratch` and points `branch` (whose
 /// tip is `tip`, if it exists) at the commit, then pushes it if asked.
-#[allow(clippy::too_many_arguments)] // one call site, each piece distinct
 fn commit_branch(
     ctx: &Ctx,
     record: &graft_store::GraftRecord,
@@ -350,16 +390,15 @@ fn commit_branch(
     branch: &str,
     tip: Option<&CommitId>,
     scratch: &Path,
-    diffs: &[FileDiff],
     out: &mut Output,
 ) -> anyhow::Result<()> {
     let name = &record.name;
-    git(scratch, &["add", "-A"])?;
+    git(scratch, &["add", "-A", "--force"])?;
     let tree = git(scratch, &["write-tree"])?;
     let root = &ctx.located.record.path;
     let parent = match (&args.parent, tip) {
         (Some(rev), _) => Some(ctx.located.repo.resolve_commit(rev)?),
-        (None, Some(tip)) => Some(append_onto(record, branch, tip, scratch, &tree, diffs)?),
+        (None, Some(tip)) => Some(append_onto(record, branch, tip, scratch, &tree)?),
         (None, None) => None,
     };
     let up_to_date = tip.is_some_and(|t| {
@@ -451,7 +490,7 @@ pub(crate) fn saved_on(
     let diffs = changes(ctx, record, &mut sink)?;
     let scratch = Scratch::new(ctx, &record.base_commit)?;
     apply_changes(ctx, record, &scratch.path, &diffs)?;
-    git(&scratch.path, &["add", "-A"])?;
+    git(&scratch.path, &["add", "-A", "--force"])?;
     let tree = git(&scratch.path, &["write-tree"])?;
     let own = graft_root::worktree::live_ref(&record.name);
     let graft_dir = ctx.backend.path(&record.name);
