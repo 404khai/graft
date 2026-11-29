@@ -198,6 +198,8 @@ Status: in review (`feat/sandboxed-run`, ADR 0014). Landlock on Linux and a gene
   - `git_cargo_and_the_network_work_inside_the_sandbox`: `git add`/`commit`/`status`, `cargo run --offline`, and a loopback HTTP request with `curl`. npm is not in the test (this Mac's node is broken); node's `os.tmpdir()` was checked by hand to follow the private `TMPDIR`.
 - [x] Clear error messages when the kernel lacks Landlock support.
   - `graft run` refuses before starting anything, naming the kernel requirement (5.13+, `landlock` in `/sys/kernel/security/lsm`); `graft doctor` reports the sandbox mechanism. The tests check that message on a kernel without Landlock, but every CI runner has Landlock, so that branch has not run in CI.
+- [x] Report logged Seatbelt write denials even when the child exits 0, without changing its exit status.
+  - `a_successful_run_warns_about_refused_writes` and `graft_run_reports_sandbox_denials_on_exit_zero` cover the CLI warning and MCP result on macOS.
 
 Follow-up from the Kinigami field report (ADR 0039): `graft exec` runs a
 trusted command in the graft, without confinement or a shell. E2E tests

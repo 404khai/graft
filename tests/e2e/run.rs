@@ -158,8 +158,11 @@ fn a_failed_run_names_the_writes_the_sandbox_refused() {
 /// Whether the unified log records a Seatbelt denial at the moment: a
 /// tagged `sandbox-exec` denial is looked for, as `graft run` looks.
 #[cfg(target_os = "macos")]
-fn denials_are_logged() -> bool {
-    let tag = format!("graft-test-probe-{}", std::process::id());
+pub(super) fn denials_are_logged() -> bool {
+    let tag = format!(
+        "graft-test-probe-{}",
+        graft_core::GraftId::random().unwrap()
+    );
     let profile = format!(
         "(version 1)(allow default)(deny file-write* (with message \"{tag}\"))(allow file-write* (literal \"/dev/null\"))"
     );
@@ -175,6 +178,32 @@ fn denials_are_logged() -> bool {
         .arg(format!("eventMessage CONTAINS \"{tag}\""))
         .output()
         .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("deny("))
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_successful_run_warns_about_refused_writes() {
+    let f = Fixture::new();
+    f.new_graft("a");
+    let escape = f.repo.path().canonicalize().unwrap().join("escape.txt");
+    let out = f
+        .run("a", &format!("echo x > {}; exit 0", sh_quote(&escape)))
+        .success();
+    assert!(!escape.exists());
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+    if !stderr.contains("the sandbox refused") {
+        assert!(
+            !denials_are_logged(),
+            "the log records denials, but graft run named none: {stderr}"
+        );
+        #[allow(clippy::print_stderr)]
+        {
+            eprintln!("skipped: the unified log is dropping sandbox reports, so no denial warning");
+        }
+        return;
+    }
+    assert!(stderr.contains(&escape.display().to_string()), "{stderr}");
+    assert!(stderr.contains("--write PATH"), "{stderr}");
 }
 
 /// `--write` and `--dev-caches` widen one run only; `$HOME` stays read-only.

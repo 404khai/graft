@@ -119,11 +119,7 @@ pub(crate) fn run(args: &RunArgs, env: &Environment) -> anyhow::Result<(Output, 
     let command = command_or_shell(&args.command);
     let ended = run_in(&ctx, &record, &write, &command, &mut out)?;
     let took = started.elapsed();
-    let sandbox = if ended.status.success() {
-        SandboxReport::default()
-    } else {
-        explain_failure(&ended, &command, took)
-    };
+    let sandbox = report_sandbox(&ended, &command, took);
     out.warnings.extend(sandbox.note());
     crate::agent::report_run(ended.status, took, &sandbox);
     Ok((out, exit_code(ended.status)))
@@ -137,8 +133,8 @@ pub(crate) struct Ended {
     tag: Option<String>,
 }
 
-/// What the sandbox may have had to do with a failed run.
-#[derive(Debug, Default)]
+/// Writes refused by the sandbox and advice for the run, if any.
+#[derive(Debug)]
 pub(crate) struct SandboxReport {
     /// Paths the sandbox refused writes to during the run (macOS).
     pub(crate) denied: Vec<String>,
@@ -215,13 +211,9 @@ fn dev_cache_paths() -> Vec<PathBuf> {
     paths
 }
 
-/// Looks for the sandbox's part in a failed run: the writes it denied
+/// Looks for the sandbox's part in a completed run: the writes it denied
 /// (macOS logs them, tagged), and a hint for what to do about them.
-fn explain_failure(
-    ended: &Ended,
-    command: &[OsString],
-    took: std::time::Duration,
-) -> SandboxReport {
+fn report_sandbox(ended: &Ended, command: &[OsString], took: std::time::Duration) -> SandboxReport {
     let denied = ended
         .tag
         .as_deref()
@@ -235,7 +227,7 @@ fn explain_failure(
             "if the command needs them, pass write: [PATH] or dev_caches: true to graft_run, or add them to [sandbox] write in graft.toml",
         ).to_owned())
     };
-    if cfg!(target_os = "macos") && runs_swiftpm(command) {
+    if cfg!(target_os = "macos") && !ended.status.success() && runs_swiftpm(command) {
         let swift = "SwiftPM sandboxes manifests and plugins itself, which macOS refuses inside graft run's sandbox (`sandbox_apply: Operation not permitted`): pass --disable-sandbox to swift (graft run still confines it), with dev caches allowed";
         hint = Some(match hint {
             Some(h) => format!("{h}; {swift}"),
@@ -263,8 +255,8 @@ fn logged_denials(tag: &str, took: std::time::Duration) -> Vec<String> {
     {
         // The kernel logs a denial as it happens, but `log show` sees it
         // only once logd has stored it: about a second on a loaded CI
-        // runner. Ask again with growing pauses (2 s in all, and only after
-        // a failed run) until it shows up.
+        // runner. Ask again with growing pauses (2 s in all) until it
+        // shows up.
         let secs = took.as_secs() + 10;
         for pause_ms in [300, 700, 1000] {
             std::thread::sleep(std::time::Duration::from_millis(pause_ms));

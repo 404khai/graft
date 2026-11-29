@@ -70,3 +70,8 @@ B, D, and a hint instead of C.
 - Tests: `a_failed_run_names_the_writes_the_sandbox_refused` (macOS),
   `write_and_dev_caches_widen_one_run`, `denials_are_parsed_from_the_unified_log`,
   `swiftpm_commands_are_recognised`, `tagged_profiles_name_the_tag_in_each_denial`.
+
+Follow-up: the Seatbelt log lookup now runs after every completed command.
+A command can exit 0 after a blocked write (e.g. when a pipeline masks an
+earlier failure). The lookup adds time to successful runs on macOS too,
+but neither the child exit code nor Linux reporting changes.
