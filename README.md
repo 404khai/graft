@@ -11,11 +11,10 @@ detects overlapping edits between agents while they work, and lands finished
 work into Root through a tested merge queue. The output is always ordinary git
 history.
 
-> **Status:** 0.2.0. Every phase of the plan is built and tested. 0.2.0
-> adds rings on reflink grafts, `graft new <name> -- <command>` to start an
-> agent inside its graft, opt-in registration of grafts as git worktrees,
-> `~/.graft` as the macOS default home, and diagnostics (`graft doctor
-> --report`, `graft fsck`, `graft stats`). The performance work (beating
+> **Status:** 0.2.1. Every phase of the plan is built and tested. This release
+> restores Linux compatibility with glibc 2.35, adds `graft exec` for one-shot
+> commands, and lets you materialize and push a graft for a pull request,
+> then prune it once its contents are saved on a branch. The performance work (beating
 > worktrees on every workload) is still in progress, and the measured
 > results below show where grafts still lose. See
 > [docs/STATUS.md](docs/STATUS.md) for what is done and
