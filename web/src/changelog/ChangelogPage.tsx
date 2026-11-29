@@ -22,6 +22,7 @@ type Entry = {
 
 /** Newest first. Dates are when each release was tagged. */
 const RELEASES = [
+  { version: "0.2.1", date: "2026-11-29" },
   { version: "0.2.0", date: "2026-11-19" },
   { version: "0.1.1", date: "2026-11-15" },
   { version: "0.1.0", date: "2026-11-14" },
@@ -29,6 +30,34 @@ const RELEASES = [
 
 // From the merged PRs on main.
 const ENTRIES: Entry[] = [
+  {
+    release: "0.2.1",
+    date: "2026-11-29",
+    title: "Take a graft from command to pull request",
+    tag: "Feature",
+    lede: "Run a command in a graft without changing directories, publish the work as a branch, and prune the graft once the branch holds its contents.",
+    items: [
+      { title: "One-shot commands", body: "graft exec <name> -- <command> runs a command in an existing graft without changing directories or confining writes.", pr: 75 },
+      { title: "Materialize, push, and prune", body: "graft materialize can write, append, and push a commit for review. graft prune recognizes work already saved on a branch.", pr: 84 },
+      { title: "Denials on a successful exit", body: "graft run surfaces recorded sandbox denials even if the command exits successfully.", pr: 83 },
+    ],
+    art: "graft",
+  },
+  {
+    release: "0.2.1",
+    date: "2026-11-29",
+    title: "Linux compatibility and safer integration",
+    tag: "Platform",
+    lede: "Prebuilt Linux binaries run on glibc 2.35 and newer. Integrate preserves commits and respects the target's Git filters.",
+    items: [
+      { title: "Linux binaries on Ubuntu 22.04", body: "Both Linux architectures are built against glibc 2.35 instead of requiring glibc 2.39.", pr: 70 },
+      { title: "Published bases and private deltas", body: "Graft commands distinguish the most recent published base from each graft's private changes.", pr: 76 },
+      { title: "Keep graft commits", body: "Integrate replays the graft's commits instead of flattening them by default.", pr: 77 },
+      { title: "Clone ignored layer paths", body: "Graft creation honors --clone-ignored on layer paths and surfaces grafts that are still being created.", pr: 78 },
+      { title: "Land with the target's Git filters", body: "Integrate applies the target's clean and smudge rules instead of landing the graft's smudged working files.", pr: 79 },
+    ],
+    art: "branch",
+  },
   {
     release: "0.2.0",
     date: "2026-11-19",
@@ -370,4 +399,3 @@ export function Changelog() {
     </div>
   );
 }
-

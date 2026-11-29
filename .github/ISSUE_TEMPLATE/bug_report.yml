@@ -61,6 +61,6 @@ body:
     id: version
     attributes:
       label: graft --version
-      placeholder: graft 0.2.0
+      placeholder: graft 0.2.1
     validations:
       required: true
