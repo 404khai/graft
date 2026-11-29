@@ -26,7 +26,7 @@ object ([ADR 0025](decisions/0025-mcp-errors-for-agents.md)):
 | `not_found` | No such graft (or ring). |
 | `layer_build_failed` | A `graft.toml` layer build failed; nothing was created. `message` ends with the build's output. |
 | `backend_unsupported` | The graft's backend cannot do this (bud, ring and rewind need a virtual graft). |
-| `work_would_be_lost` | `graft_prune` without `force` on a graft with work Root does not have. |
+| `work_would_be_lost` | `graft_prune` without `force` on a graft with work neither Root nor any branch has. |
 | `checkout_would_fall_behind` | `graft_integrate` onto the branch Root has checked out, without `update_checkout: true` (a dry run reports it too). |
 | `root_not_clean` | `update_checkout`, but Root has changes to tracked files. |
 | `conflict`, `gate_failed`, `not_approved`, `nothing_to_integrate`, `claimed` | Why a `graft_integrate` request stopped; each request's code is in the results in `output`, and the call's code is the first one's. |
@@ -240,7 +240,7 @@ Split a task into an ordered DAG of grafts along the code's dependency graph, as
 
 ### `graft_prune`
 
-Remove a graft. Refuses if work would be lost (code work_would_be_lost); force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned}. (destructive)
+Remove a graft. Refuses if work would be lost (code work_would_be_lost); work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}. (destructive)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |

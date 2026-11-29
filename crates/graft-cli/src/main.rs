@@ -70,9 +70,9 @@ enum Command {
     Diff(grafts::NameArgs),
     /// Show a graft's op log: every write, rename and delete, in order.
     Log(grafts::LogArgs),
-    /// Remove a graft. Refuses if work would be lost, unless --force.
+    /// Remove a graft. Refuses if work would be lost (not on Root or a branch), unless --force.
     Prune(grafts::PruneArgs),
-    /// Write a graft's files out as a plain directory or a branch in Root.
+    /// Write a graft's files out as a plain directory or a branch (commit, push) for a PR.
     Materialize(materialize::MaterializeArgs),
     /// Make a graft's files match a directory or branch (after materialize).
     Import(materialize::ImportArgs),

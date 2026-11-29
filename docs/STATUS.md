@@ -297,6 +297,8 @@ Landlock warnings name only missing required write rights, using the kernel ABI 
 
 Status: in review (`chore/first-release`, ADR 0020). Chunk-level copy-up is not done: no measurement shows whole-file copy-up as a cost (it stays with the deferred performance work). Licensed MIT, the maintainer's choice.
 
+Materialize for pull requests (ADR 0042, `feat/materialize-pr-workflow`): `graft materialize --branch` takes `-m`/`-F`, `--trailer`, `--no-graft-trailer`, `--author`, `--parent`, `--append` (refuses to undo changes already on the branch) and `--push [REMOTE]`; `graft prune` accepts a graft whose files are exactly a commit on a local, remote-tracking or pushed branch (`saved_on` in JSON) and its refusal hint names materialize, push and `--append`. Tests: `materialize_writes_the_message_trailers_and_author_given`, `materialize_append_adds_only_new_work_to_the_branch`, `materialize_push_sends_the_branch_to_the_remote`, `prune_accepts_work_that_is_on_a_materialized_or_pushed_branch`.
+
 - [x] Materialize round-trips: materialize → edit → re-import produces the expected delta.
   - `materialize_edit_and_import_round_trips`: a graft materialized to a directory, edited as plain files (change, add, delete, `chmod +x`, symlink) and imported into a fresh graft and back into the original gives exactly the expected changes in both; a branch round-trips the same way; importing an unchanged export changes nothing. `graft import` is the re-import command.
 - [x] 24 h of fuzzing with no crashes.
