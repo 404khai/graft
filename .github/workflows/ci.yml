@@ -87,9 +87,9 @@ jobs:
             Linux) target=x86_64-unknown-linux-gnu ;;
             Darwin) target=aarch64-apple-darwin ;;
           esac
-          packaging/release-notes.sh "$RELEASE" | sed -n '/^t=/,/^tar /p' > snippet.sh
+          packaging/release-notes.sh "$RELEASE" | sed -n '/^t=/,/^tar /p' > "$RUNNER_TEMP/snippet.sh"
           home="$RUNNER_TEMP/home" && mkdir -p "$home"
-          (cd "$home" && HOME="$home" sh -eux -c "t=$target; $(sed 1d snippet.sh)")
+          (cd "$home" && HOME="$home" sh -eux -c "t=$target; $(sed 1d "$RUNNER_TEMP/snippet.sh")")
           "$home/.local/bin/graft" --version | grep -Fx "graft $RELEASE"
           "$home/.local/bin/graftd" --version | grep -Fx "graftd $RELEASE"
 
