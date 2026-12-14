@@ -42,6 +42,17 @@ history.
   tar -xzf "graft-$v-$t.tar.gz" -C ~/.local/bin --strip-components=1 "graft-$v-$t/graft" "graft-$v-$t/graftd"
   ```
 
+  With the GitHub CLI, match the target triple at the end of the asset
+  name (`graft-<version>-<target>.tar.gz`); a pattern like
+  `'*linux*x86_64*'` matches nothing. This fetches the latest release's
+  archive and its `.sha256` (add a tag such as `v0.2.1` for another):
+
+  ```sh
+  gh release download --repo 404khai/graft --pattern '*x86_64-unknown-linux-gnu.tar.gz*'   # Linux x86_64
+  gh release download --repo 404khai/graft --pattern '*aarch64-unknown-linux-gnu.tar.gz*'  # Linux aarch64
+  gh release download --repo 404khai/graft --pattern '*aarch64-apple-darwin.tar.gz*'       # macOS arm64
+  ```
+
 - **Homebrew**: `brew install 404khai/graft/graft` (the `404khai/homebrew-graft` tap, updated on each release).
 - **From source** (Rust 1.99): `cargo install --locked --git
   https://github.com/404khai/graft graft-cli graft-daemon`, or from a

@@ -25,6 +25,14 @@ mkdir -p ~/.local/bin
 tar -xzf "graft-$v-\$t.tar.gz" -C ~/.local/bin --strip-components=1 "graft-$v-\$t/graft" "graft-$v-\$t/graftd"
 \`\`\`
 
+With the GitHub CLI, match the target triple at the end of the asset name (\`'*linux*x86_64*'\` matches nothing):
+
+\`\`\`sh
+gh release download v$v --repo $repo --pattern '*x86_64-unknown-linux-gnu.tar.gz*'   # Linux x86_64
+gh release download v$v --repo $repo --pattern '*aarch64-unknown-linux-gnu.tar.gz*'  # Linux aarch64
+gh release download v$v --repo $repo --pattern '*aarch64-apple-darwin.tar.gz*'       # macOS arm64
+\`\`\`
+
 Homebrew: \`brew install ${repo%%/*}/graft/graft\`.
 
 Archives are signed with GitHub artifact attestations; verify one with: \`gh attestation verify ARCHIVE --repo $repo\`

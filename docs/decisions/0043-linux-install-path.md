@@ -26,7 +26,13 @@ archives with `bin.install "graft", "graftd"`.
 Options 2 and 3; the archive layout is unchanged. `scripts/install.sh`
 is the one obvious step, served from `main`; the README and the release
 notes (`packaging/release-notes.sh`, used by the release workflow) also
-give the hand snippet for those who read before they run. Keeping the
+give the hand snippet for those who read before they run. They also give a
+`gh release download --pattern` per platform that matches the target
+triple at the end of the asset name: a later report found
+`--pattern '*linux*x86_64*'` matches nothing, because the triple puts
+the architecture before the OS. Asset names stay as they are; the
+triple is what Rust, Homebrew and the script already use, and aliases
+would double every release's assets and checksums. Keeping the
 layout means the Homebrew formula and existing archives need no change.
 ## Consequences
 - CI runs the script offline against fixture archives (good install,
