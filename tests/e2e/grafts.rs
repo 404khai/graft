@@ -859,6 +859,12 @@ fn copy_warning_is_shown_once_per_root_unless_configured() {
     let first = copy_warnings(&s.run(&["new", "w1"]).success());
     assert_eq!(first.len(), 1, "{first:?}");
     assert!(first[0].contains("[fs] copy_warning"), "{first:?}");
+    // The cost is told as the copy starts: file count and size.
+    assert!(
+        first[0].starts_with("graft: warning: copying 2 files (")
+            && first[0].contains(" B) instead of reflinking them"),
+        "{first:?}"
+    );
     let second = s.run(&["new", "w2"]).success();
     assert_eq!(copy_warnings(&second), Vec::<String>::new());
     let stdout = String::from_utf8(second.get_output().stdout.clone()).unwrap();

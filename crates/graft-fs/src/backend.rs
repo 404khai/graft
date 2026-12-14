@@ -8,7 +8,7 @@ use graft_core::{CommitId, GraftId, GraftName};
 use graft_root::Repo;
 use graft_root::graft::{Change, CheckoutStats, GraftRepo, branch_name, create_worktree};
 
-use crate::clone::{CloneReport, ReflinkCloner};
+use crate::clone::{CloneReport, CopyNotifier, ReflinkCloner};
 
 /// Errors from a filesystem backend.
 #[derive(Debug, thiserror::Error)]
@@ -175,6 +175,7 @@ pub trait FsBackend {
 #[derive(Debug, Clone)]
 pub struct ReflinkBackend {
     mounts: PathBuf,
+    notify: Option<CopyNotifier>,
 }
 
 /// Prefix of a retired working tree in the mounts directory.
@@ -184,7 +185,18 @@ impl ReflinkBackend {
     /// A backend keeping grafts under `mounts` (`$GRAFT_HOME/roots/<id>/mounts`).
     #[must_use]
     pub fn new(mounts: PathBuf) -> Self {
-        Self { mounts }
+        Self {
+            mounts,
+            notify: None,
+        }
+    }
+
+    /// Tells `notifier` before a graft's checkout copies files instead of
+    /// reflinking them, with how many and their size.
+    #[must_use]
+    pub fn notify_copies(mut self, notifier: CopyNotifier) -> Self {
+        self.notify = Some(notifier);
+        self
     }
 
     /// The mounts directory.
@@ -516,6 +528,10 @@ impl FsBackend for ReflinkBackend {
                 mounts.display()
             )),
             Err(e) => ReflinkCloner::copy_only(format!("cannot compare filesystems: {e}")),
+        };
+        let cloner = match &self.notify {
+            Some(n) => cloner.notify(n.clone()),
+            None => cloner,
         };
 
         let built = create_worktree(root, &tmp, &branch_name(spec.name), spec.base, &cloner)

@@ -28,9 +28,21 @@ same gate covers copied layers and `--clone-ignored` directories. The
 first warning says it will not repeat and names the setting.
 `[fs] copy_warning` in `config.toml` takes `once` (default), `always`
 (the old behaviour) or `never`. The counts line (`N files reflinked, M
-copied`), `--json` counts (`reflinked`, `copied`, added here for reflink grafts), and `graft doctor` (reflink support, plus a
-`copy warn` row with the active setting) report copies regardless.
+copied`), `--json` counts (`reflinked` and `copied`, added here for
+reflink grafts) and `graft doctor` (reflink support, plus a `copy warn` row with the active setting) report copies regardless.
+
+The warning is given as the copy starts, not after it, and names the
+cost: `copying 1200 files (340.2 MiB) instead of reflinking them: ...`
+(Planx wave 2). `FileCloner::will_clone` tells the cloner how many files
+and bytes it is about to clone (from Root's index for a checkout, from
+the directory walk for a layer or `--clone-ignored` directory), and
+`ReflinkCloner` calls its `CopyNotifier` once, as soon as it knows both
+that it will copy and how much; the CLI's notifier asks the gate and
+prints the warning on stderr straight away.
 ## Consequences
 Format version 19 adds the file and the key; both are additive. Writing
 the file is best effort: failing to write it only means warning again.
-Two concurrent `graft new` runs may both warn the first time.
+Two concurrent `graft new` runs may both warn the first time. The warning
+goes out before the graft exists, so a create that fails later has still
+printed it. Sizes for a checkout come from Root's index, which caps each
+file at 4 GiB, so the figure is approximate for larger files.

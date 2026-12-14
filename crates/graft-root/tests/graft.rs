@@ -35,9 +35,14 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 /// Copies files and counts calls, standing in for the reflink cloner.
 #[derive(Default)]
-struct CountingCopier(AtomicUsize);
+struct CountingCopier(AtomicUsize, std::sync::Mutex<Vec<(u64, u64)>>);
 
 impl FileCloner for CountingCopier {
+    fn will_clone(&self, files: u64, bytes: u64) {
+        assert_eq!(self.0.load(Ordering::Relaxed), 0, "told before cloning");
+        self.1.lock().unwrap().push((files, bytes));
+    }
+
     fn clone_file(&self, src: &Path, dst: &Path) -> std::io::Result<()> {
         if dst.exists() {
             return Err(std::io::ErrorKind::AlreadyExists.into());
@@ -114,6 +119,19 @@ fn creates_a_clean_checkout_sharing_roots_objects() {
     git(&dest, &["fsck", "--no-progress"]);
     // Every clean regular file was cloned from Root's working tree.
     assert_eq!(copier.0.load(Ordering::Relaxed), 5);
+    // ...and announced first, with the size of those five files.
+    let size: u64 = [
+        ".gitignore",
+        "README.md",
+        "src/lib.rs",
+        "src/deep/mod.rs",
+        "run.sh",
+    ]
+    .iter()
+    .map(|f| std::fs::metadata(root_dir.path().join(f)).unwrap().len())
+    .sum();
+    let announced = copier.1.lock().unwrap().clone();
+    assert_eq!(announced, vec![(5, size)]);
     // `root` remote points at Root.
     let url = git(&dest, &["remote", "get-url", "root"]);
     assert_eq!(Path::new(&url), root_dir.path().canonicalize().unwrap());

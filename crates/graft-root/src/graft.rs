@@ -30,6 +30,14 @@ pub trait FileCloner: Sync {
     ///
     /// Any I/O error; the caller falls back to writing from the object store.
     fn clone_file(&self, src: &Path, dst: &Path) -> std::io::Result<()>;
+
+    /// Called once before the first [`FileCloner::clone_file`] with how
+    /// many files are about to be cloned and their total size in bytes, so
+    /// an implementation that has to copy can say what that costs before
+    /// it starts. The size comes from Root's index, so it is approximate.
+    fn will_clone(&self, files: u64, bytes: u64) {
+        let _ = (files, bytes);
+    }
 }
 
 /// What [`create_worktree`] did.
@@ -354,6 +362,13 @@ pub fn create_worktree(
     lap("initial index written");
     let jobs = plan(root, &index)?;
     lap("planned (Root status done)");
+    let (files, bytes) = jobs
+        .iter()
+        .filter_map(|j| j.clone_from.as_ref())
+        .fold((0, 0), |(n, b), (_, stat)| {
+            (n + 1, b + u64::from(stat.size))
+        });
+    cloner.will_clone(files, bytes);
     let stats = materialize(&graft, dest, &jobs, cloner)?;
     lap("files materialized");
 

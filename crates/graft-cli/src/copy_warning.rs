@@ -9,20 +9,25 @@
 //! to another filesystem, say) warns again. `graft doctor` always reports
 //! reflink support.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use graft_core::CopyWarning;
+use graft_fs::{CopyNotice, CopyNotifier};
 
 use crate::Environment;
 
 /// File in a Root's directory holding the copy reason last warned about.
 pub(crate) const FILE_NAME: &str = "copy-fallback";
 
-/// Decides, per reason, whether a copy fallback is worth a warning.
+/// Decides, per reason, whether a copy fallback is worth a warning. Clones
+/// share one record, so cloners on several threads warn at most once.
+#[derive(Clone)]
 pub(crate) struct Gate {
     mode: CopyWarning,
-    file: PathBuf,
-    noted: Option<String>,
+    file: Arc<PathBuf>,
+    noted: Arc<Mutex<Option<String>>>,
 }
 
 impl Gate {
@@ -34,12 +39,15 @@ impl Gate {
             .and_then(|c| c.as_ref().ok())
             .map(|c| c.fs.copy_warning)
             .unwrap_or_default();
-        let file = root_dir.join(FILE_NAME);
         let noted = match mode {
             CopyWarning::Once => noted(root_dir),
             CopyWarning::Always | CopyWarning::Never => None,
         };
-        Self { mode, file, noted }
+        Self {
+            mode,
+            file: Arc::new(root_dir.join(FILE_NAME)),
+            noted: Arc::new(Mutex::new(noted)),
+        }
     }
 
     /// What to append to a warning this gate let through: in `once` mode,
@@ -57,20 +65,52 @@ impl Gate {
     /// Whether to warn about copying because of `reason`. In `once` mode a
     /// `true` also records the reason, so the next call (in this or a later
     /// command) for the same reason says `false`.
-    pub(crate) fn warn(&mut self, reason: &str) -> bool {
+    pub(crate) fn warn(&self, reason: &str) -> bool {
         match self.mode {
             CopyWarning::Always => true,
             CopyWarning::Never => false,
             CopyWarning::Once => {
-                if self.noted.as_deref() == Some(reason) {
+                let mut noted = self.noted.lock().unwrap_or_else(PoisonError::into_inner);
+                if noted.as_deref() == Some(reason) {
                     return false;
                 }
                 // Best effort: failing to remember only means warning again.
-                let _ = std::fs::write(&self.file, reason);
-                self.noted = Some(reason.to_owned());
+                let _ = std::fs::write(self.file.as_ref(), reason);
+                *noted = Some(reason.to_owned());
                 true
             }
         }
+    }
+
+    /// A notifier that warns on stderr, as soon as a cloner knows it will
+    /// copy, what the copy costs: for a graft's checkout when `what` is
+    /// `None`, else for `what` (a layer or a cloned directory).
+    pub(crate) fn notifier(&self, what: Option<String>) -> CopyNotifier {
+        let gate = self.clone();
+        CopyNotifier::new(move |n| {
+            if gate.warn(n.reason) {
+                let line = message(what.as_deref(), n, gate.hint());
+                let _ = writeln!(std::io::stderr(), "graft: warning: {line}");
+            }
+        })
+    }
+}
+
+/// The warning for `notice`.
+fn message(what: Option<&str>, n: &CopyNotice<'_>, hint: &str) -> String {
+    let size = graft_fs::human_bytes(n.bytes);
+    let reason = n.reason;
+    match what {
+        None => format!(
+            "copying {} files ({size}) instead of reflinking them: {reason}. \
+             This graft uses its full size on disk.{hint}",
+            n.files
+        ),
+        Some(what) => format!(
+            "copying {what} ({} files, {size}) instead of reflinking it: {reason}. \
+             It uses its full size on disk.{hint}",
+            n.files
+        ),
     }
 }
 
@@ -97,7 +137,7 @@ mod tests {
     #[test]
     fn once_warns_per_reason_and_remembers_across_gates() {
         let (dir, env) = env(None);
-        let mut gate = Gate::new(&env, dir.path());
+        let gate = Gate::new(&env, dir.path());
         assert!(gate.hint().contains("[fs] copy_warning"));
         assert!(gate.warn("ext4 does not support reflinks"));
         assert!(!gate.warn("ext4 does not support reflinks"));
@@ -105,7 +145,7 @@ mod tests {
             noted(dir.path()).as_deref(),
             Some("ext4 does not support reflinks")
         );
-        let mut later = Gate::new(&env, dir.path());
+        let later = Gate::new(&env, dir.path());
         assert!(!later.warn("ext4 does not support reflinks"));
         assert!(later.warn("different filesystems"));
         assert!(!later.warn("different filesystems"));
@@ -115,7 +155,7 @@ mod tests {
     #[test]
     fn always_and_never_ignore_and_keep_no_record() {
         let (dir, always) = env(Some("always"));
-        let mut gate = Gate::new(&always, dir.path());
+        let gate = Gate::new(&always, dir.path());
         assert!(gate.warn("r"));
         assert!(gate.warn("r"));
         assert_eq!(gate.hint(), "");
@@ -132,8 +172,37 @@ mod tests {
             dir.path(),
             std::io::Error::other("x"),
         )));
-        let mut gate = Gate::new(&env, dir.path());
+        let gate = Gate::new(&env, dir.path());
         assert!(gate.warn("r"));
+        assert!(!gate.warn("r"));
+    }
+
+    #[test]
+    fn messages_name_the_cost() {
+        let n = CopyNotice {
+            reason: "ext4 does not support reflinks",
+            files: 1200,
+            bytes: 3 << 20,
+        };
+        let tree = message(None, &n, "");
+        assert!(
+            tree.starts_with("copying 1200 files (3.0 MiB) instead of reflinking them: ext4"),
+            "{tree}"
+        );
+        assert!(tree.contains("full size on disk"), "{tree}");
+        let layer = message(Some("layer node_modules"), &n, " hint");
+        assert!(
+            layer.starts_with("copying layer node_modules (1200 files, 3.0 MiB) instead"),
+            "{layer}"
+        );
+        assert!(layer.ends_with(" hint"), "{layer}");
+    }
+
+    #[test]
+    fn clones_share_what_was_noted() {
+        let (dir, env) = env(None);
+        let gate = Gate::new(&env, dir.path());
+        assert!(gate.clone().warn("r"));
         assert!(!gate.warn("r"));
     }
 }
