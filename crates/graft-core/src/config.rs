@@ -12,6 +12,9 @@
 //! # Backend for new grafts: "reflink", "fuse" (Linux) or "nfs" (macOS). `$GRAFT_FS` and
 //! # `graft new --backend` override it.
 //! backend = "reflink"
+//! # When `graft new` warns that it copied files instead of reflinking them:
+//! # "once" per Root and reason (the default), "always", or "never".
+//! copy_warning = "once"
 //!
 //! [git]
 //! # Register new grafts as git worktrees of Root, so `git worktree list`,
@@ -75,6 +78,24 @@ pub struct TelemetryConfig {
 pub struct FsConfig {
     /// Backend for new grafts. `None` means [`BackendKind::default`].
     pub backend: Option<BackendKind>,
+    /// When `graft new` warns that it copied files instead of reflinking
+    /// them.
+    pub copy_warning: CopyWarning,
+}
+
+/// `copy_warning` in the `[fs]` table: how often `graft new` warns that a
+/// filesystem without reflinks made it copy files. The counts on stdout
+/// and `graft doctor` say so either way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CopyWarning {
+    /// The first time per Root, and again when the reason changes.
+    #[default]
+    Once,
+    /// On every graft that copied files.
+    Always,
+    /// Never.
+    Never,
 }
 
 /// The `[log]` table.
@@ -143,6 +164,21 @@ mod tests {
         let config = Config::parse("[fs]\nbackend = \"fuse\"\n").unwrap();
         assert_eq!(config.fs.backend, Some(BackendKind::Fuse));
         assert!(Config::parse("[fs]\nbackend = \"zfs\"\n").is_err());
+    }
+
+    #[test]
+    fn reads_fs_copy_warning() {
+        assert_eq!(Config::default().fs.copy_warning, CopyWarning::Once);
+        for (text, want) in [
+            ("once", CopyWarning::Once),
+            ("always", CopyWarning::Always),
+            ("never", CopyWarning::Never),
+        ] {
+            let config = Config::parse(&format!("[fs]\ncopy_warning = \"{text}\"\n")).unwrap();
+            assert_eq!(config.fs.copy_warning, want);
+        }
+        assert!(Config::parse("[fs]\ncopy_warning = \"quiet\"\n").is_err());
+        assert!(Config::parse("[fs]\ncopy_warning = false\n").is_err());
     }
 
     #[test]

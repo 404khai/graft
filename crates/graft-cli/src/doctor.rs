@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use graft_core::{GraftHome, HomeSource};
+use graft_core::{CopyWarning, GraftHome, HomeSource};
 use graft_fs::{Availability, FsType};
 
 use crate::{Environment, Output};
@@ -113,6 +113,17 @@ fn describe_reflink(result: &std::io::Result<bool>, fs: Option<&FsType>) -> Stri
             };
             format!("unknown (probe failed: {e}{hint})")
         }
+    }
+}
+
+/// How often `graft new` warns about copying instead of reflinking.
+fn describe_copy_warning(mode: CopyWarning) -> &'static str {
+    match mode {
+        CopyWarning::Once => {
+            "once per Root and reason, then only in `graft new`'s counts ([fs] copy_warning)"
+        }
+        CopyWarning::Always => "on every graft that copies files ([fs] copy_warning)",
+        CopyWarning::Never => "off; `graft new`'s counts still show copies ([fs] copy_warning)",
     }
 }
 
@@ -225,6 +236,13 @@ fn inspect(args: &Args, env: &Environment) -> (Report, bool) {
             "config",
             format_args!("{} ({status})", path.display()),
         );
+        if let Ok(c) = config {
+            out.row(
+                "copy_warning",
+                "  copy warn",
+                describe_copy_warning(c.fs.copy_warning),
+            );
+        }
     }
 
     out.row("fuse", "fuse", describe(&graft_fs::fuse_availability()));

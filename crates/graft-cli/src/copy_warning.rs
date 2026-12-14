@@ -1,0 +1,139 @@
+//! How often `graft new` warns that it copied files instead of reflinking
+//! them (`[fs] copy_warning` in `config.toml`).
+//!
+//! On a filesystem without reflinks (ext4, for one) every graft copies, so
+//! the warning would repeat on every `graft new`. By default it is shown
+//! once per Root and reason: the reason last warned about is kept in
+//! `roots/<root-id>/copy-fallback`, and a graft that copies for the same
+//! reason only says so in its counts line. A different reason (Root moved
+//! to another filesystem, say) warns again. `graft doctor` always reports
+//! reflink support.
+
+use std::path::{Path, PathBuf};
+
+use graft_core::CopyWarning;
+
+use crate::Environment;
+
+/// File in a Root's directory holding the copy reason last warned about.
+pub(crate) const FILE_NAME: &str = "copy-fallback";
+
+/// Decides, per reason, whether a copy fallback is worth a warning.
+pub(crate) struct Gate {
+    mode: CopyWarning,
+    file: PathBuf,
+    noted: Option<String>,
+}
+
+impl Gate {
+    /// The gate for the Root whose directory is `root_dir`.
+    pub(crate) fn new(env: &Environment, root_dir: &Path) -> Self {
+        let mode = env
+            .config
+            .as_ref()
+            .and_then(|c| c.as_ref().ok())
+            .map(|c| c.fs.copy_warning)
+            .unwrap_or_default();
+        let file = root_dir.join(FILE_NAME);
+        let noted = match mode {
+            CopyWarning::Once => noted(root_dir),
+            CopyWarning::Always | CopyWarning::Never => None,
+        };
+        Self { mode, file, noted }
+    }
+
+    /// What to append to a warning this gate let through: in `once` mode,
+    /// that it will not repeat and how to change that.
+    pub(crate) fn hint(&self) -> &'static str {
+        match self.mode {
+            CopyWarning::Once => {
+                " Later grafts of this Root that copy for this reason say so only in their counts; \
+                 set [fs] copy_warning in config.toml to change that."
+            }
+            CopyWarning::Always | CopyWarning::Never => "",
+        }
+    }
+
+    /// Whether to warn about copying because of `reason`. In `once` mode a
+    /// `true` also records the reason, so the next call (in this or a later
+    /// command) for the same reason says `false`.
+    pub(crate) fn warn(&mut self, reason: &str) -> bool {
+        match self.mode {
+            CopyWarning::Always => true,
+            CopyWarning::Never => false,
+            CopyWarning::Once => {
+                if self.noted.as_deref() == Some(reason) {
+                    return false;
+                }
+                // Best effort: failing to remember only means warning again.
+                let _ = std::fs::write(&self.file, reason);
+                self.noted = Some(reason.to_owned());
+                true
+            }
+        }
+    }
+}
+
+/// The copy reason last warned about for the Root at `root_dir`, if any.
+pub(crate) fn noted(root_dir: &Path) -> Option<String> {
+    std::fs::read_to_string(root_dir.join(FILE_NAME))
+        .ok()
+        .filter(|r| !r.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env(mode: Option<&str>) -> (tempfile::TempDir, Environment) {
+        let dir = tempfile::tempdir().unwrap();
+        let config = mode.map(|m| {
+            Ok(graft_core::Config::parse(&format!("[fs]\ncopy_warning = \"{m}\"\n")).unwrap())
+        });
+        let home = graft_core::GraftHome::from_path(dir.path());
+        (dir, Environment { home, config })
+    }
+
+    #[test]
+    fn once_warns_per_reason_and_remembers_across_gates() {
+        let (dir, env) = env(None);
+        let mut gate = Gate::new(&env, dir.path());
+        assert!(gate.hint().contains("[fs] copy_warning"));
+        assert!(gate.warn("ext4 does not support reflinks"));
+        assert!(!gate.warn("ext4 does not support reflinks"));
+        assert_eq!(
+            noted(dir.path()).as_deref(),
+            Some("ext4 does not support reflinks")
+        );
+        let mut later = Gate::new(&env, dir.path());
+        assert!(!later.warn("ext4 does not support reflinks"));
+        assert!(later.warn("different filesystems"));
+        assert!(!later.warn("different filesystems"));
+        assert!(Gate::new(&env, dir.path()).warn("ext4 does not support reflinks"));
+    }
+
+    #[test]
+    fn always_and_never_ignore_and_keep_no_record() {
+        let (dir, always) = env(Some("always"));
+        let mut gate = Gate::new(&always, dir.path());
+        assert!(gate.warn("r"));
+        assert!(gate.warn("r"));
+        assert_eq!(gate.hint(), "");
+        let (_, never) = env(Some("never"));
+        assert!(!Gate::new(&never, dir.path()).warn("r"));
+        assert_eq!(noted(dir.path()), None);
+    }
+
+    #[test]
+    fn an_invalid_config_falls_back_to_once() {
+        let (dir, mut env) = env(None);
+        env.config = Some(Err(graft_core::GraftError::io(
+            "reading",
+            dir.path(),
+            std::io::Error::other("x"),
+        )));
+        let mut gate = Gate::new(&env, dir.path());
+        assert!(gate.warn("r"));
+        assert!(!gate.warn("r"));
+    }
+}

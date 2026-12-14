@@ -838,6 +838,62 @@ fn warns_exactly_once_when_copying_instead_of_reflinking() {
     }
 }
 
+fn copy_warnings(out: &assert_cmd::assert::Assert) -> Vec<String> {
+    String::from_utf8(out.get_output().stderr.clone())
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with("graft: warning:") && l.contains("instead of reflink"))
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Planx field report: on a filesystem without reflinks the copy warning
+/// is shown once per Root, then only the counts line says files were
+/// copied; `[fs] copy_warning` restores or silences it.
+#[test]
+fn copy_warning_is_shown_once_per_root_unless_configured() {
+    let s = Setup::new();
+    if graft_fs::probe_reflink(s.repo.path()).unwrap() {
+        return;
+    }
+    let first = copy_warnings(&s.run(&["new", "w1"]).success());
+    assert_eq!(first.len(), 1, "{first:?}");
+    assert!(first[0].contains("[fs] copy_warning"), "{first:?}");
+    let second = s.run(&["new", "w2"]).success();
+    assert_eq!(copy_warnings(&second), Vec::<String>::new());
+    let stdout = String::from_utf8(second.get_output().stdout.clone()).unwrap();
+    assert!(stdout.contains("0 files reflinked"), "{stdout}");
+    let json: serde_json::Value = serde_json::from_slice(
+        &s.run(&["new", "w2j", "--json"])
+            .success()
+            .get_output()
+            .stdout,
+    )
+    .unwrap();
+    assert_eq!(json["reflinked"], 0, "{json}");
+    assert!(json["copied"].as_u64().unwrap() > 0, "{json}");
+
+    let config = s.home.path().join("config.toml");
+    std::fs::write(&config, "[fs]\ncopy_warning = \"always\"\n").unwrap();
+    for name in ["w3", "w4"] {
+        let warned = copy_warnings(&s.run(&["new", name]).success());
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(!warned[0].contains("[fs] copy_warning"), "{warned:?}");
+    }
+    std::fs::write(&config, "[fs]\ncopy_warning = \"never\"\n").unwrap();
+    let home = GraftHome::from_path(s.home.path()).unwrap();
+    let roots = graft_store::registry::list_roots(&home).unwrap();
+    let root = home.root_dir(&roots[0].0.id);
+    std::fs::remove_file(root.join("copy-fallback")).unwrap();
+    assert_eq!(
+        copy_warnings(&s.run(&["new", "w5"]).success()),
+        Vec::<String>::new()
+    );
+    let doctor = s.stdout(&["doctor"]);
+    assert!(doctor.contains("copy warn"), "{doctor}");
+    assert!(doctor.contains("off;"), "{doctor}");
+}
+
 /// `$GRAFT_HOME` on another filesystem forces copies: one warning naming
 /// the reason. Runs where /dev/shm is a separate filesystem (Linux CI).
 #[test]

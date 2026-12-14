@@ -178,6 +178,11 @@ removes layers no graft uses.
 whether it supports reflinks (tested by cloning a scratch file), where
 `$GRAFT_HOME` is, and whether FUSE and NFS are available.
 
+On a filesystem without reflinks (ext4, for one) grafts copy files instead.
+`graft new` warns about that once per Root; later grafts show it only in
+their `N files reflinked, M copied` line. Set `copy_warning = "always"` or
+`"never"` under `[fs]` in `config.toml` to change that.
+
 ## Measured results
 
 From the benchmark harness (`bench/`), on a GitHub Actions `ubuntu-latest`
