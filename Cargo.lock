@@ -1634,6 +1634,7 @@ name = "graft-blueprint"
 version = "0.2.1"
 dependencies = [
  "serde",
+ "serde_json",
  "thiserror",
  "toml",
 ]

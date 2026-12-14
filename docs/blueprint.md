@@ -190,6 +190,26 @@ timeout_secs = 120
 Layers already in the cache are cloned into the scratch checkouts; Radar
 never builds one.
 
+### Turning behaviour checks on
+
+Without a `test`, `graft radar` says behaviour checks are off and prints
+the snippet for the project type it detects at the grafts' base. `graft
+init` prints the same suggestion, and `graft init --radar` writes it to
+`graft.toml` (`--radar="make test"` writes your own command instead):
+
+| Detected by | Suggested `test` |
+| --- | --- |
+| `Cargo.toml` | `cargo test -q` |
+| `go.mod` | `go test ./...` |
+| `package.json` with a `test` script (not npm's placeholder) | `npm test`, or `pnpm test` / `yarn test` / `bun run test` from the lockfile |
+| `pytest.ini`, `conftest.py`, or pytest config in `pyproject.toml`, `setup.cfg` or `tox.ini` | `python3 -m pytest -q` |
+
+The first match wins, in that order. Init never prompts and never writes
+`graft.toml` without `--radar`; it refuses when `graft.toml` already has a
+`[radar]` table. The command still runs only after you commit `graft.toml`
+and approve it with `graft trust`, for grafts based on that commit. Prefer
+a fast subset (`cargo test -q --lib`) if the full suite is slow.
+
 ## `[integrate]`
 
 How `graft integrate` lands grafts in Root ([ADR 0017](decisions/0017-integrate-queue.md)).

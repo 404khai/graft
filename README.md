@@ -100,7 +100,9 @@ See overlapping work while agents work, not at merge time: `graft radar`
 lists grafts that changed the same file or the same function, type or
 export (tree-sitter: Rust, TypeScript, Python, Go), and with a `[radar]
 test` command it merges overlapping grafts in scratch checkouts and reports
-tests that fail only when combined. `graft radar --watch` keeps it current.
+tests that fail only when combined (`graft init --radar` writes one for
+Cargo, Go, npm/pnpm/yarn/bun and pytest projects). `graft radar --watch`
+keeps it current.
 
 Land finished grafts as ordinary git history: `graft integrate a b` merges
 each graft onto the target's head in a scratch checkout (line merge, then

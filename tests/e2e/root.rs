@@ -217,3 +217,104 @@ fn parallel_inits_register_each_root_once_without_corruption() {
         );
     }
 }
+
+#[test]
+fn init_suggests_a_radar_test_and_writes_it_only_with_radar() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    std::fs::write(repo.path().join("go.mod"), "module example.com/x\n").unwrap();
+    let toml = repo.path().join("graft.toml");
+
+    let out = stdout_of(graft(home.path()).arg("init").current_dir(repo.path()));
+    assert!(
+        out.contains(
+            "Radar behaviour checks are off. For this Go project, `graft init --radar` adds to graft.toml:\n    [radar]\n    test = \"go test ./...\"\n"
+        ),
+        "{out}"
+    );
+    assert!(!toml.exists(), "init alone must not write graft.toml");
+    let json: serde_json::Value = serde_json::from_str(&stdout_of(
+        graft(home.path())
+            .args(["init", "--json"])
+            .current_dir(repo.path()),
+    ))
+    .unwrap();
+    assert_eq!(
+        json["radar"],
+        serde_json::json!({"test": null, "suggested": "go test ./...", "project": "Go", "written": false})
+    );
+
+    let out = stdout_of(
+        graft(home.path())
+            .args(["init", "--radar"])
+            .current_dir(repo.path()),
+    );
+    assert!(out.contains("Added to graft.toml:"), "{out}");
+    assert!(out.contains("`graft trust`"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(&toml).unwrap(),
+        "[radar]\ntest = \"go test ./...\"\n"
+    );
+
+    let out = stdout_of(
+        graft(home.path())
+            .args(["init", "--radar=make test"])
+            .current_dir(repo.path()),
+    );
+    assert!(
+        out.contains("already has a [radar] test (`go test ./...`); left unchanged"),
+        "{out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&toml).unwrap(),
+        "[radar]\ntest = \"go test ./...\"\n"
+    );
+    let out = stdout_of(graft(home.path()).arg("init").current_dir(repo.path()));
+    assert!(!out.contains("Radar"), "{out}");
+}
+
+#[test]
+fn init_radar_appends_to_graft_toml_and_needs_a_command_when_nothing_is_detected() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let toml = repo.path().join("graft.toml");
+
+    let out = stdout_of(graft(home.path()).arg("init").current_dir(repo.path()));
+    assert!(
+        out.contains("`graft init --radar=\"<fast test command>\"`"),
+        "{out}"
+    );
+    graft(home.path())
+        .args(["init", "--radar"])
+        .current_dir(repo.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no project type detected"));
+    assert!(!toml.exists());
+
+    std::fs::write(&toml, "[sandbox]\nwrite = [\"~/.cache\"]\n").unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout_of(
+        graft(home.path())
+            .args(["init", "--json", "--radar=make test"])
+            .current_dir(repo.path()),
+    ))
+    .unwrap();
+    assert_eq!(
+        json["radar"],
+        serde_json::json!({"test": "make test", "project": null, "written": true})
+    );
+    assert_eq!(
+        std::fs::read_to_string(&toml).unwrap(),
+        "[sandbox]\nwrite = [\"~/.cache\"]\n\n[radar]\ntest = \"make test\"\n"
+    );
+
+    std::fs::write(&toml, "[radar]\ntimeout_secs = 30\n").unwrap();
+    graft(home.path())
+        .args(["init", "--radar=make test"])
+        .current_dir(repo.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "graft.toml already has a [radar] table; add `test = \"make test\"` to it",
+        ));
+}

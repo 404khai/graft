@@ -303,3 +303,47 @@ fn write_latency_with_radar_watching() {
         );
     }
 }
+
+#[test]
+fn notice_prints_the_snippet_for_the_project_type_until_init_radar_adds_it() {
+    let f = Fixture::new(&[
+        ("lib.rs", LIB),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+        ),
+    ]);
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    edit(&a, "lib.rs", "    1\n", "    10\n");
+    edit(&b, "lib.rs", "    1\n", "    11\n");
+    let table = f.ok(&["radar"]);
+    assert!(
+        table.contains(
+            "note: behaviour checks are off: graft.toml has no [radar] test; for this Cargo project, add to graft.toml, commit, then run `graft trust`:\n    [radar]\n    test = \"cargo test -q\"\n"
+        ),
+        "{table}"
+    );
+
+    let init = f.ok(&["init", "--radar"]);
+    assert!(init.contains("Added to graft.toml:"), "{init}");
+    git(f.repo.path(), &["add", "graft.toml"]);
+    git(f.repo.path(), &["commit", "-qm", "radar"]);
+    let unapproved_a = f.new_graft("c");
+    let unapproved_b = f.new_graft("d");
+    edit(&unapproved_a, "lib.rs", "    1\n", "    12\n");
+    edit(&unapproved_b, "lib.rs", "    1\n", "    13\n");
+    let notes = f.json(&[])["notes"].to_string();
+    assert!(
+        notes.contains("the radar test `cargo test -q` is not approved (graft trust)"),
+        "{notes}"
+    );
+    f.ok(&["trust"]);
+    let notes = f.json(&[])["notes"].to_string();
+    assert!(
+        notes.contains("1 behaviour check(s) not run yet"),
+        "{notes}"
+    );
+    assert!(!notes.contains("c + d: different bases"), "{notes}");
+    assert!(!notes.contains("not approved"), "{notes}");
+}

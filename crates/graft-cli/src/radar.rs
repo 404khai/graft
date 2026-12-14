@@ -13,7 +13,7 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use graft_blueprint::{BLUEPRINT_FILE, RadarSpec, parse_radar};
+use graft_blueprint::{BLUEPRINT_FILE, RadarSpec, parse_radar, suggest_radar_test};
 use graft_core::{CommitId, GraftId, GraftName, GraftState};
 use graft_fs::{FsBackend, GraftSpec, ReflinkBackend};
 use graft_radar::{FileChange, GraftChanges, Level, Overlap, overlaps};
@@ -74,6 +74,33 @@ fn radar_spec(repo: &Repo, store: &Store, base: &CommitId) -> anyhow::Result<(Ra
         None => false,
     };
     Ok((spec, approved))
+}
+
+/// Why behaviour checks are off when `graft.toml` at `base` has no
+/// `[radar] test`, with the snippet that turns them on for the project
+/// type detected at `base`.
+fn no_test_note(repo: &Repo, base: &CommitId) -> String {
+    let off = "behaviour checks are off: graft.toml has no [radar] test";
+    let read = |f: &str| {
+        repo.read_file_at(base, Path::new(f))
+            .ok()
+            .flatten()
+            .and_then(|b| String::from_utf8(b).ok())
+    };
+    match suggest_radar_test(read) {
+        Some(s) => format!(
+            "{off}; for this {} project, add to graft.toml, commit, then run `graft trust`:\n{}",
+            s.project,
+            s.snippet()
+                .lines()
+                .map(|l| format!("    {l}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        ),
+        None => format!(
+            "{off}; add `[radar]` with `test = \"<fast test command>\"` to graft.toml, commit, then run `graft trust`"
+        ),
+    }
 }
 
 /// The trust hash of a `[radar] test` command.
@@ -512,7 +539,7 @@ fn report(ctx: &mut Ctx, run: bool, out: &mut Output) -> anyhow::Result<Report> 
         let base = live[ia].record.base_commit.clone();
         let (spec, approved) = radar_spec(&ctx.located.repo, &ctx.located.store, &base)?;
         let Some(test) = spec.test.clone() else {
-            notes.push("behaviour checks are off: graft.toml has no [radar] test".to_owned());
+            notes.push(no_test_note(&ctx.located.repo, &base));
             continue;
         };
         if !approved {
