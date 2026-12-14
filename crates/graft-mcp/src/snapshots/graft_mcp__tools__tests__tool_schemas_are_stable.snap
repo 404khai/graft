@@ -206,13 +206,17 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "readOnlyHint": true,
       "title": "Diff a graft"
     },
-    "description": "Show a graft's changes as a unified diff.",
+    "description": "Show a graft's changes as a unified diff, or with stat: true as a diffstat (lines added and removed per file).",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "name": {
           "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
           "type": "string"
+        },
+        "stat": {
+          "description": "Show a diffstat instead of the diff.",
+          "type": "boolean"
         }
       },
       "required": [

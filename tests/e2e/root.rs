@@ -217,3 +217,83 @@ fn parallel_inits_register_each_root_once_without_corruption() {
         );
     }
 }
+
+fn registered_repo(home: &Path, dir: &Path) {
+    std::fs::create_dir(dir).unwrap();
+    git(dir, &["init", "-q", "-b", "main"]);
+    std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+    git(dir, &["add", "README.md"]);
+    git(dir, &["commit", "-q", "-m", "first"]);
+    graft(home).arg("init").current_dir(dir).assert().success();
+}
+
+#[test]
+fn a_parent_directory_finds_the_one_root_below_it() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let repo = workspace.path().join("repo");
+    registered_repo(home.path(), &repo);
+    graft(home.path())
+        .args(["new", "a"])
+        .current_dir(&repo)
+        .assert()
+        .success();
+
+    let shown = stdout_of(graft(home.path()).arg("root").current_dir(workspace.path()));
+    assert!(
+        shown.contains(&repo.canonicalize().unwrap().display().to_string()),
+        "{shown}"
+    );
+    let ls = stdout_of(graft(home.path()).arg("ls").current_dir(workspace.path()));
+    assert!(ls.lines().nth(1).unwrap().starts_with("a "), "{ls}");
+    graft(home.path())
+        .args(["diff", "a", "--stat"])
+        .current_dir(workspace.path())
+        .assert()
+        .success();
+}
+
+#[test]
+fn a_parent_directory_with_several_roots_lists_them() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let (one, two) = (workspace.path().join("one"), workspace.path().join("two"));
+    registered_repo(home.path(), &one);
+    registered_repo(home.path(), &two);
+
+    graft(home.path())
+        .arg("ls")
+        .current_dir(workspace.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("holds 2 registered Roots"))
+        .stderr(predicate::str::contains(format!(
+            "  {}\n  {}\n",
+            one.canonicalize().unwrap().display(),
+            two.canonicalize().unwrap().display()
+        )))
+        .stderr(predicate::str::contains("graft --root <path>"));
+
+    // --root picks one, before or after the subcommand.
+    for args in [&["--root", "two", "root"][..], &["root", "--root", "two"]] {
+        let shown = stdout_of(graft(home.path()).args(args).current_dir(workspace.path()));
+        assert!(
+            shown.contains(&two.canonicalize().unwrap().display().to_string()),
+            "{shown}"
+        );
+    }
+}
+
+#[test]
+fn a_directory_with_no_root_below_it_is_still_not_a_repository() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let elsewhere = tempfile::tempdir().unwrap();
+    registered_repo(home.path(), &elsewhere.path().join("repo"));
+    graft(home.path())
+        .arg("ls")
+        .current_dir(workspace.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::starts_with("graft: not a git repository: "));
+}

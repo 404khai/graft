@@ -69,6 +69,21 @@ pub enum StoreError {
         path: PathBuf,
     },
 
+    /// The path is outside any git repository but holds several registered
+    /// Roots, so which one is meant is ambiguous.
+    #[error(
+        "{} is not in a git repository and holds {} registered Roots:\n{}\nrun graft inside one of them, or pick one with `graft --root <path>`",
+        path.display(),
+        candidates.len(),
+        candidates.iter().map(|c| format!("  {}", c.display())).collect::<Vec<_>>().join("\n")
+    )]
+    AmbiguousRoot {
+        /// The directory graft was run from.
+        path: PathBuf,
+        /// The working trees of the Roots below it, sorted.
+        candidates: Vec<PathBuf>,
+    },
+
     /// A live graft already uses this name.
     #[error("a graft named {name} already exists")]
     NameTaken {

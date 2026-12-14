@@ -646,7 +646,7 @@ fn watch(args: &RadarArgs, env: &Environment, ctx: &mut Ctx) -> anyhow::Result<O
     use std::io::Write as _;
     let interval = Duration::from_secs_f64(args.interval.max(0.1));
     let home = env.require_home()?.clone();
-    let cwd = std::env::current_dir()?;
+    let cwd = std::path::absolute(env.start())?;
     let mut checker: Option<std::thread::JoinHandle<()>> = None;
     let mut shown: BTreeSet<Row> = BTreeSet::new();
     let mut notes_shown: BTreeSet<String> = BTreeSet::new();

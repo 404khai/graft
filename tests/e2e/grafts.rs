@@ -505,6 +505,68 @@ fn diff_and_status_report_changes_against_the_base() {
 }
 
 #[test]
+fn diff_stat_summarises_a_graft() {
+    let s = Setup::new();
+    s.run(&["new", "d"]).success();
+    let path = s.path("d");
+    std::fs::write(path.join("README.md"), "hello\nworld\n").unwrap();
+    std::fs::remove_file(path.join("src/lib.rs")).unwrap();
+    std::fs::write(path.join("new.txt"), "one\ntwo\nthree\n").unwrap();
+    std::fs::write(path.join("blob.bin"), b"\0\x01").unwrap();
+
+    assert_eq!(
+        s.stdout(&["diff", "d", "--stat"]),
+        concat!(
+            " README.md  |   1 +\n",
+            " blob.bin   | Bin\n",
+            " new.txt    |   3 +++\n",
+            " src/lib.rs |   1 -\n",
+            " 4 files changed, 4 insertions(+), 1 deletion(-)\n",
+        )
+    );
+    s.run(&["new", "clean"]).success();
+    assert_eq!(s.stdout(&["diff", "clean", "--stat"]), "");
+}
+
+#[test]
+fn bare_diff_uses_the_graft_it_runs_in() {
+    let s = Setup::new();
+    s.run(&["new", "d"]).success();
+    let path = s.path("d");
+    std::fs::write(path.join("README.md"), "hello\nworld\n").unwrap();
+    for dir in [path.clone(), path.join("src")] {
+        let mut cmd = graft(s.home.path());
+        cmd.arg("diff").current_dir(&dir);
+        let out = String::from_utf8(cmd.assert().success().get_output().stdout.clone()).unwrap();
+        assert!(out.starts_with("diff --git a/README.md"), "{out}");
+        assert!(out.contains("+world\n"), "{out}");
+    }
+    graft(s.home.path())
+        .args(["diff", "--stat"])
+        .current_dir(&path)
+        .assert()
+        .success()
+        .stdout(" README.md | 1 +\n 1 file changed, 1 insertion(+)\n");
+}
+
+#[test]
+fn bare_diff_in_root_summarises_every_live_graft() {
+    let s = Setup::new();
+    assert_eq!(s.stdout(&["diff"]), "No live grafts.\n");
+    s.run(&["new", "a"]).success();
+    s.run(&["new", "b"]).success();
+    std::fs::write(s.path("a").join("README.md"), "hello\nworld\n").unwrap();
+    let base = git_out(s.repo.path(), &["rev-parse", "--short=7", "HEAD"]);
+    let base = base.trim();
+    assert_eq!(
+        s.stdout(&["diff"]),
+        format!(
+            "graft a (base {base})\n README.md | 1 +\n 1 file changed, 1 insertion(+)\n\ngraft b (base {base})\n no changes\n"
+        )
+    );
+}
+
+#[test]
 fn published_ancestry_advances_display_base_without_hiding_local_work() {
     let s = Setup::new();
     s.run(&["new", "a"]).success();
