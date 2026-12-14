@@ -1276,8 +1276,7 @@ pub(crate) fn status(args: &StatusArgs, env: &Environment) -> anyhow::Result<Out
     }))
 }
 
-/// Prints a unified diff of a graft against its recorded base, the base
-/// `graft integrate` lands it from, and says so on stderr.
+/// Prints a unified diff of a graft against its base.
 pub(crate) fn diff(args: &NameArgs, env: &Environment) -> anyhow::Result<Output> {
     let name = parse_name(&args.name)?;
     let ctx = open(env)?;
@@ -1288,7 +1287,6 @@ pub(crate) fn diff(args: &NameArgs, env: &Environment) -> anyhow::Result<Output>
         ..
     } = &ctx;
     let record = find(&located.store, &name)?;
-    let recorded = record.base_commit.short(7);
     if record.backend.is_virtual() {
         let mut out = Output::default();
         daemon(home, &mut out)?;
@@ -1302,22 +1300,28 @@ pub(crate) fn diff(args: &NameArgs, env: &Environment) -> anyhow::Result<Output>
             &mut out.warnings,
         )?;
         out.stdout = diffs.iter().map(unified_diff).collect();
-        out.notes
-            .push(format!("diff of {name} against base {recorded}"));
+        note_diff_base(&ctx, &record, &mut out);
         return Ok(out);
     }
-    let path = backend.path(&name);
-    let graft = GraftRepo::open(&path)?;
-    let mut out = Output::stdout(
-        graft
-            .diff_since(&record.base_commit)?
-            .iter()
-            .map(unified_diff)
-            .collect(),
-    );
-    let shown = display_base(&ctx, &record, &path, &mut out.warnings);
+    let graft = GraftRepo::open(&backend.path(&name))?;
+    let text: String = graft
+        .diff_since(&record.base_commit)?
+        .iter()
+        .map(unified_diff)
+        .collect();
+    let mut out = Output::stdout(text);
+    note_diff_base(&ctx, &record, &mut out);
+    Ok(out)
+}
+
+/// Says on stderr that `graft diff` compares `record` against its recorded
+/// base, and which base `graft status` counts from when that differs.
+fn note_diff_base(ctx: &Ctx, record: &GraftRecord, out: &mut Output) {
+    let name = &record.name;
+    let recorded = record.base_commit.short(7);
     let mut note =
         format!("diff of {name} against recorded base {recorded}, the base `graft integrate` uses");
+    let shown = display_base(ctx, record, &ctx.backend.path(name), &mut out.warnings);
     if shown.commit != record.base_commit {
         let on = shown
             .published_on
@@ -1329,7 +1333,6 @@ pub(crate) fn diff(args: &NameArgs, env: &Environment) -> anyhow::Result<Output>
         );
     }
     out.notes.push(note);
-    Ok(out)
 }
 
 /// The refusal to prune graft `name`, whose work `why` would be lost.
