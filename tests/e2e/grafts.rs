@@ -556,13 +556,9 @@ fn bare_diff_in_root_summarises_every_live_graft() {
     s.run(&["new", "a"]).success();
     s.run(&["new", "b"]).success();
     std::fs::write(s.path("a").join("README.md"), "hello\nworld\n").unwrap();
-    let base = git_out(s.repo.path(), &["rev-parse", "--short=7", "HEAD"]);
-    let base = base.trim();
     assert_eq!(
         s.stdout(&["diff"]),
-        format!(
-            "graft a (base {base})\n README.md | 1 +\n 1 file changed, 1 insertion(+)\n\ngraft b (base {base})\n no changes\n"
-        )
+        "graft a\n README.md | 1 +\n 1 file changed, 1 insertion(+)\n\ngraft b\n no changes\n"
     );
 }
 

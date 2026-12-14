@@ -1334,12 +1334,7 @@ pub(crate) fn diff(args: &DiffArgs, env: &Environment) -> anyhow::Result<Output>
         if i > 0 {
             out.stdout.push('\n');
         }
-        let _ = writeln!(
-            out.stdout,
-            "graft {} (base {})",
-            record.name,
-            record.base_commit.short(7)
-        );
+        let _ = writeln!(out.stdout, "graft {}", record.name);
         match file_diffs(&ctx, record, &mut out) {
             Ok(diffs) if diffs.is_empty() => out.stdout.push_str(" no changes\n"),
             Ok(diffs) => out.stdout.push_str(&diffstat(&diffs)),
