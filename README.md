@@ -22,10 +22,26 @@ history.
 
 ## Install
 
-- **Prebuilt** (Linux x86_64 and aarch64, macOS arm64): download an archive
-  from the [releases](https://github.com/404khai/graft/releases), check it
-  with `gh attestation verify <archive> --repo 404khai/graft`, and put `graft`
-  and `graftd` on your `PATH`.
+- **Prebuilt** (Linux x86_64 and aarch64 with glibc 2.35+, macOS arm64):
+
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/404khai/graft/main/scripts/install.sh | sh
+  ```
+
+  It installs the latest release's `graft` and `graftd` into `~/.local/bin`
+  after checking the archive's SHA-256 ([script](scripts/install.sh); set
+  `GRAFT_INSTALL_DIR` for another directory, or pass a version: `sh -s --
+  0.2.1`). To install by hand instead, note that each archive holds a
+  `graft-<version>-<target>/` directory:
+
+  ```sh
+  v=0.2.1 t=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+  curl -fsSLO "https://github.com/404khai/graft/releases/download/v$v/graft-$v-$t.tar.gz"
+  gh attestation verify "graft-$v-$t.tar.gz" --repo 404khai/graft   # optional: build provenance
+  mkdir -p ~/.local/bin
+  tar -xzf "graft-$v-$t.tar.gz" -C ~/.local/bin --strip-components=1 "graft-$v-$t/graft" "graft-$v-$t/graftd"
+  ```
+
 - **Homebrew**: `brew install 404khai/graft/graft` (the `404khai/homebrew-graft` tap, updated on each release).
 - **From source** (Rust 1.99): `cargo install --locked --git
   https://github.com/404khai/graft graft-cli graft-daemon`, or from a
