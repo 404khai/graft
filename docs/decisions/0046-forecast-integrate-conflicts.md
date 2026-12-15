@@ -1,4 +1,4 @@
-# 0045: Forecast integrate conflicts in memory
+# 0046: Forecast integrate conflicts in memory
 Status: accepted
 ## Context
 Radar answers "are two agents editing the same thing" from each graft's
