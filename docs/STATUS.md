@@ -30,6 +30,22 @@ that published its base, and a stale flag for a live or integrated graft
 whose files are unreachable, so an orchestrating agent reads graft state
 from `graft ls --json` instead of parsing tables (ADR 0045).
 
+A file one side deleted and the other changed no longer stops a landing:
+the change wins in both directions, the landing names the side that
+deleted and the side that changed, and `graft rebase` and `graft radar
+--forecast` report the same decision as a note (ADR 0048, Andre field
+report pains 8 and 9). A deletion also drops the files named after it
+(`game/foo.gd.uid` beside a deleted `game/foo.gd`) in integrate and in
+rebase, on reflink and virtual grafts, or lists them under `[integrate]
+sidecars = "report"`. Tests: `a_deletion_in_the_graft_loses_to_a_change_in_root`,
+`a_change_in_the_graft_survives_a_deletion_in_root`,
+`a_landed_deletion_drops_the_sidecars_it_leaves_behind`,
+`sidecars_report_keeps_them_and_names_the_setting`,
+`a_sidecar_the_graft_changed_stays`,
+`rebasing_drops_the_sidecars_of_the_files_it_deletes`,
+`a_rebase_keeps_the_file_a_graft_deleted_but_root_changed`,
+`a_virtual_rebase_drops_the_sidecar_of_a_deleted_script`.
+
 `graft radar --forecast [GRAFTS]...` replays a set of grafts onto the
 target's head in memory with integrate's merger and reports each pair whose
 changes would conflict, plus any that conflict with Root, without a

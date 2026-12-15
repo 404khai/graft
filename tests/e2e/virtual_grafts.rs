@@ -783,6 +783,48 @@ mod fuse {
         run(h, r, &["integrate", "v", "--onto", "land"]);
     }
 
+    /// ADR 0048: a rebase tombstones the sidecar a deleted file leaves
+    /// behind, so the graft's view matches the target's intent.
+    #[test]
+    fn a_virtual_rebase_drops_the_sidecar_of_a_deleted_script() {
+        require_fuse();
+        let home = tempfile::tempdir().unwrap();
+        let _daemon = Daemon(home.path());
+        let repo = crate::git_repo();
+        let (h, r) = (home.path(), repo.path());
+        std::fs::create_dir(r.join("game")).unwrap();
+        std::fs::write(r.join("game/foo.gd"), "extends Node\n").unwrap();
+        std::fs::write(r.join("game/foo.gd.uid"), "uid://abc\n").unwrap();
+        std::fs::write(r.join("b.txt"), "b\n").unwrap();
+        crate::git(r, &["add", "-A"]);
+        crate::git(r, &["commit", "-qm", "game"]);
+        crate::git(r, &["branch", "land"]);
+        init(h, r);
+        let v = new_fuse(h, r, "v");
+        std::fs::remove_file(v.join("game/foo.gd")).unwrap();
+        // Another graft moves the target under v.
+        run(
+            h,
+            r,
+            &["new", "w", "--backend", "reflink", "--from", "land"],
+        );
+        let other = std::path::PathBuf::from(run(h, r, &["path", "w"]).trim());
+        std::fs::write(other.join("b.txt"), "b from w\n").unwrap();
+        run(h, r, &["integrate", "w", "--onto", "land"]);
+
+        let out = run(h, r, &["rebase", "v", "--onto", "land"]);
+        assert!(
+            out.contains("sidecar dropped with game/foo.gd: game/foo.gd.uid"),
+            "{out}"
+        );
+        assert!(
+            !v.join("game/foo.gd.uid").exists(),
+            "the stale sidecar is gone"
+        );
+        let status = run(h, r, &["status", "v"]);
+        assert!(status.contains("D game/foo.gd.uid"), "{status}");
+    }
+
     /// AGENTS.md Phase 14: admission rejects a write to a symbol another
     /// live graft claims, names that graft, and journals nothing.
     #[test]

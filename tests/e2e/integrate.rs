@@ -1619,3 +1619,170 @@ fn integrate_flags_overlapping_live_grafts() {
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["radar"], serde_json::json!([]), "{json}");
 }
+
+#[test]
+fn a_deletion_in_the_graft_loses_to_a_change_in_root() {
+    let f = Fixture::new("", &[("f.txt", "base\n")]);
+    let deleter = f.new_graft("deleter");
+    std::fs::remove_file(deleter.join("f.txt")).unwrap();
+    let changer = f.new_graft("changer");
+    std::fs::write(changer.join("f.txt"), "root changed\n").unwrap();
+    f.ok(&["integrate", "changer", "--onto", "land"]);
+    let report = f.ok(&["integrate", "deleter", "--onto", "land"]);
+    assert!(
+        report.contains("kept f.txt: deleted in the graft, changed in Root"),
+        "{report}"
+    );
+    assert!(
+        report.contains("a change wins over a deletion"),
+        "the rule is stated: {report}"
+    );
+    assert_eq!(
+        out(f.repo.path(), &["show", "land:f.txt"]),
+        "root changed\n"
+    );
+    let queue = f.ok(&["queue", "--verbose"]);
+    assert!(
+        queue.contains("kept f.txt: deleted in the graft, changed in Root"),
+        "{queue}"
+    );
+    f.assert_root_clean();
+}
+
+#[test]
+fn a_change_in_the_graft_survives_a_deletion_in_root() {
+    let f = Fixture::new("", &[("f.txt", "base\n")]);
+    let changer = f.new_graft("changer");
+    std::fs::write(changer.join("f.txt"), "graft changed\n").unwrap();
+    let deleter = f.new_graft("deleter");
+    std::fs::remove_file(deleter.join("f.txt")).unwrap();
+    f.ok(&["integrate", "deleter", "--onto", "land"]);
+    let report = f.ok(&["integrate", "changer", "--onto", "land"]);
+    assert!(
+        report.contains("kept f.txt: deleted in Root, changed in the graft"),
+        "{report}"
+    );
+    assert_eq!(
+        out(f.repo.path(), &["show", "land:f.txt"]),
+        "graft changed\n"
+    );
+    f.assert_root_clean();
+}
+
+/// Deletes only the script, leaving its sidecar: the landing must not leave
+/// `game/foo.gd.uid` pointing at a file that is gone.
+#[test]
+fn a_landed_deletion_drops_the_sidecars_it_leaves_behind() {
+    for committed in [false, true] {
+        let f = Fixture::new(
+            "",
+            &[
+                ("game/foo.gd", "extends Node\n"),
+                ("game/foo.gd.uid", "uid://abc\n"),
+                ("game/bar.gd", "extends Node\n"),
+            ],
+        );
+        let editor = f.new_graft("editor");
+        std::fs::remove_file(editor.join("game/foo.gd")).unwrap();
+        if committed {
+            git(&editor, &["rm", "-q", "--cached", "game/foo.gd"]);
+            git(&editor, &["add", "-A"]);
+            git(&editor, &["commit", "-qm", "chore: drop foo.gd"]);
+        }
+        let report = f.ok(&["integrate", "editor", "--onto", "land"]);
+        assert!(
+            report.contains("sidecar dropped with game/foo.gd: game/foo.gd.uid"),
+            "{report}"
+        );
+        let tree = out(f.repo.path(), &["ls-tree", "-r", "--name-only", "land"]);
+        assert!(!tree.contains("foo.gd"), "{tree}");
+        assert!(tree.contains("game/bar.gd\n"), "{tree}");
+        f.assert_root_clean();
+    }
+}
+
+#[test]
+fn sidecars_report_keeps_them_and_names_the_setting() {
+    let f = Fixture::new(
+        "[integrate]\nsidecars = \"report\"\n",
+        &[
+            ("game/foo.gd", "extends Node\n"),
+            ("game/foo.gd.uid", "uid://abc\n"),
+        ],
+    );
+    let editor = f.new_graft("editor");
+    std::fs::remove_file(editor.join("game/foo.gd")).unwrap();
+    let report = f.ok(&["integrate", "editor", "--onto", "land"]);
+    assert!(
+        report.contains("sidecar left behind by game/foo.gd: game/foo.gd.uid"),
+        "{report}"
+    );
+    let tree = out(f.repo.path(), &["ls-tree", "-r", "--name-only", "land"]);
+    assert!(tree.contains("game/foo.gd.uid\n"), "{tree}");
+}
+
+#[test]
+fn a_sidecar_the_graft_changed_stays() {
+    let f = Fixture::new(
+        "",
+        &[
+            ("game/foo.gd", "extends Node\n"),
+            ("game/foo.gd.uid", "uid://abc\n"),
+        ],
+    );
+    let editor = f.new_graft("editor");
+    std::fs::remove_file(editor.join("game/foo.gd")).unwrap();
+    std::fs::write(editor.join("game/foo.gd.uid"), "uid://kept\n").unwrap();
+    f.ok(&["integrate", "editor", "--onto", "land"]);
+    assert_eq!(
+        out(f.repo.path(), &["show", "land:game/foo.gd.uid"]),
+        "uid://kept\n"
+    );
+}
+
+#[test]
+fn rebasing_drops_the_sidecars_of_the_files_it_deletes() {
+    let f = Fixture::new(
+        "",
+        &[
+            ("game/bar.gd", "extends Node\n"),
+            ("game/bar.gd.uid", "uid://def\n"),
+            ("f.txt", "base\n"),
+        ],
+    );
+    let worker = f.new_graft("worker");
+    std::fs::remove_file(worker.join("game/bar.gd")).unwrap();
+    let other = f.new_graft("other");
+    std::fs::write(other.join("f.txt"), "landed\n").unwrap();
+    f.ok(&["integrate", "other", "--onto", "land"]);
+    let report = f.ok(&["rebase", "worker", "--onto", "land"]);
+    assert!(
+        report.contains("sidecar dropped with game/bar.gd: game/bar.gd.uid"),
+        "{report}"
+    );
+    assert!(
+        !worker.join("game/bar.gd.uid").exists(),
+        "the graft still has the stale sidecar"
+    );
+    let status = f.ok(&["status", "worker"]);
+    assert!(status.contains("D game/bar.gd.uid"), "{status}");
+}
+
+#[test]
+fn a_rebase_keeps_the_file_a_graft_deleted_but_root_changed() {
+    let f = Fixture::new("", &[("f.txt", "base\n")]);
+    let worker = f.new_graft("worker");
+    std::fs::remove_file(worker.join("f.txt")).unwrap();
+    let other = f.new_graft("other");
+    std::fs::write(other.join("f.txt"), "root changed\n").unwrap();
+    f.ok(&["integrate", "other", "--onto", "land"]);
+    let report = f.ok(&["rebase", "worker", "--onto", "land"]);
+    assert!(
+        report.contains("Kept (a change wins over a deletion):"),
+        "{report}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worker.join("f.txt")).unwrap(),
+        "root changed\n"
+    );
+}

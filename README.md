@@ -162,7 +162,11 @@ Land finished grafts as ordinary git history: `graft integrate a b` merges
 each graft onto the target's head in a scratch checkout (line merge, then
 [Mergiraf](https://mergiraf.org) when it is installed), runs the
 `[integrate] test` gate, and commits only if it passes. Before landing it flags live grafts
-that overlap the ones it lands, as Radar sees them. `graft queue` shows
+that overlap the ones it lands, as Radar sees them. A file one thread
+deleted and another changed lands with the change rather than stopping the
+queue, and a deletion takes the files named after it (a Godot `.uid`, a
+Unity `.meta`) so no landed tree points at a file that is gone; both are
+reported in the landing's output. `graft queue` shows
 what landed and why anything stopped; `graft rebase b` brings a live graft
 up to date.
 

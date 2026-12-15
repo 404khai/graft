@@ -6,7 +6,8 @@
 //! graft's base. The cheapest method that works wins: take the side that
 //! changed, then `git merge-file`, then Mergiraf's structural merge.
 //! Anything left is a conflict, with git's conflict markers when both
-//! sides still have the file.
+//! sides still have the file. A file one side deleted and the other
+//! changed keeps the change ([`Merged::Kept`], ADR 0048).
 //!
 //! The queue itself, the test gate and landing live in the CLI.
 
@@ -36,6 +37,14 @@ pub enum Merged {
         /// How.
         method: Method,
     },
+    /// One side deleted the file and the other changed it: the change was
+    /// kept (ADR 0048), so this is a merge rather than a conflict.
+    Kept {
+        /// The surviving, changed version.
+        contents: Vec<u8>,
+        /// Which side deleted it.
+        side: DeletedIn,
+    },
     /// Not merged.
     Conflict {
         /// The file with conflict markers, when both sides still have it.
@@ -43,6 +52,26 @@ pub enum Merged {
         /// Why, for people.
         reason: String,
     },
+}
+
+/// The side that deleted a file the other side changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeletedIn {
+    /// The graft deleted it; Root's changed version is kept.
+    Graft,
+    /// Root deleted it; the graft's changed version is kept.
+    Root,
+}
+
+impl DeletedIn {
+    /// Which side deleted the file and which changed it, for people.
+    #[must_use]
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::Graft => "deleted in the graft, changed in Root",
+            Self::Root => "deleted in Root, changed in the graft",
+        }
+    }
 }
 
 /// Errors running the merge tools.
@@ -111,6 +140,11 @@ impl Merger {
     /// current one, `theirs` the graft's (`None`: absent). Scratch files go
     /// in `scratch`, which must exist and is left empty.
     ///
+    /// A file one side deleted and the other changed is not a conflict: the
+    /// change wins ([`Merged::Kept`], ADR 0048). It is only reached when
+    /// the surviving side really changed the file, since a deletion against
+    /// an untouched file takes the deletion above.
+    ///
     /// # Errors
     ///
     /// I/O errors in `scratch`, or a merge tool failing other than by
@@ -133,15 +167,22 @@ impl Merger {
         if ours == base {
             return Ok(taken(theirs));
         }
-        let (Some(ours), Some(theirs)) = (ours, theirs) else {
-            return Ok(Merged::Conflict {
-                markers: None,
-                reason: if ours.is_none() {
-                    "deleted in Root, changed in the graft".to_owned()
-                } else {
-                    "changed in Root, deleted in the graft".to_owned()
-                },
-            });
+        let (ours, theirs) = match (ours, theirs) {
+            (Some(ours), None) => {
+                return Ok(Merged::Kept {
+                    contents: ours.to_vec(),
+                    side: DeletedIn::Graft,
+                });
+            }
+            (None, Some(theirs)) => {
+                return Ok(Merged::Kept {
+                    contents: theirs.to_vec(),
+                    side: DeletedIn::Root,
+                });
+            }
+            (Some(ours), Some(theirs)) => (ours, theirs),
+            // `ours == theirs` above, so both absent was taken already.
+            (None, None) => unreachable!("both sides absent is a taken deletion"),
         };
         let base = base.unwrap_or_default();
         let dir = scratch.join(".graft-merge");
@@ -359,11 +400,45 @@ mod tests {
     }
 
     #[test]
-    fn delete_against_change_conflicts() {
+    fn delete_against_change_keeps_the_change() {
         let dir = tempfile::tempdir().unwrap();
+        let m = Merger::line_only()
+            .merge(Path::new("f"), Some(b"a"), Some(b"b"), None, dir.path())
+            .unwrap();
+        assert_eq!(
+            m,
+            Merged::Kept {
+                contents: b"b".to_vec(),
+                side: DeletedIn::Graft
+            }
+        );
         let m = Merger::line_only()
             .merge(Path::new("f"), Some(b"a"), None, Some(b"b"), dir.path())
             .unwrap();
-        assert!(matches!(m, Merged::Conflict { markers: None, .. }));
+        assert_eq!(
+            m,
+            Merged::Kept {
+                contents: b"b".to_vec(),
+                side: DeletedIn::Root
+            }
+        );
+        assert_eq!(
+            Merger::line_only()
+                .merge(Path::new("f"), Some(b"a"), Some(b"a"), None, dir.path())
+                .unwrap(),
+            Merged::Clean {
+                contents: None,
+                method: Method::Taken
+            }
+        );
+        assert_eq!(
+            Merger::line_only()
+                .merge(Path::new("f"), Some(b"a"), None, None, dir.path())
+                .unwrap(),
+            Merged::Clean {
+                contents: None,
+                method: Method::Taken
+            }
+        );
     }
 }
