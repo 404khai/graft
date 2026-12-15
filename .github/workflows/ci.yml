@@ -21,24 +21,69 @@ jobs:
   fmt:
     name: fmt
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
       - run: cargo fmt --all --check
+
+  ci-scripts:
+    # scripts/ci-rescue-macos.sh reruns a CI run whose macOS jobs were never
+    # given a runner (ci-rescue.yml). The decision it makes is covered here.
+    name: ci scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - run: shellcheck scripts/ci-rescue-macos.sh scripts/test-ci-rescue-macos.sh
+      - run: bash scripts/test-ci-rescue-macos.sh
 
   collector:
     # The telemetry collector Worker (telemetry/collector, ADR 0035). The
     # runner's preinstalled Node runs its tests; no packages are installed.
     name: telemetry collector
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - run: node --version && node --test
         working-directory: telemetry/collector
 
+  packaging:
+    # The two macOS jobs below only guard release plumbing (the formula and
+    # install.sh). They never gate a merge, and on a pull request that touches
+    # neither they only cost a scarce macOS runner, so they run on every push
+    # to main and on pull requests that change what they cover.
+    name: packaging paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      touched: ${{ steps.diff.outputs.touched }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ -z "${BASE:-}" ]; then
+            echo "not a pull request: release plumbing is audited"
+            echo "touched=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "$BASE" HEAD | grep -Eq '^(packaging/|scripts/install\.sh|scripts/test-install\.sh|\.github/workflows/(ci|homebrew|release)\.yml$)'; then
+            echo "touched=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "touched=false" >> "$GITHUB_OUTPUT"
+          fi
+
   homebrew:
     name: Homebrew formula audit
+    needs: [packaging]
+    if: needs.packaging.outputs.touched == 'true'
     runs-on: macos-latest
+    timeout-minutes: 15
     env:
       HOMEBREW_NO_AUTO_UPDATE: "1"
     steps:
@@ -60,21 +105,16 @@ jobs:
           brew audit --strict --os=linux --arch=all "$tap/graft"
 
   install:
-    # scripts/install.sh and the hand-install snippet in the release notes,
-    # offline against fixture archives and online against a published
-    # release (GNU tar on Linux, bsdtar on macOS).
-    name: install script (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    # scripts/install.sh offline against fixture archives and online against a
+    # published release with GNU tar (Linux) and the release notes' gh patterns.
+    name: install script (ubuntu-latest)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     env:
       RELEASE: 0.2.1
     steps:
       - uses: actions/checkout@v7
-      - if: runner.os == 'Linux'
-        run: shellcheck scripts/install.sh scripts/test-install.sh packaging/release-notes.sh
+      - run: shellcheck scripts/install.sh scripts/test-install.sh packaging/release-notes.sh
       - run: scripts/test-install.sh
       - name: Install a published release with the script
         run: |
@@ -83,17 +123,12 @@ jobs:
           "$RUNNER_TEMP/script-bin/graftd" --version | grep -Fx "graftd $RELEASE"
       - name: Install a published release with the release notes' snippet
         run: |
-          case "$(uname -s)" in
-            Linux) target=x86_64-unknown-linux-gnu ;;
-            Darwin) target=aarch64-apple-darwin ;;
-          esac
           packaging/release-notes.sh "$RELEASE" | sed -n '/^t=/,/^tar /p' > "$RUNNER_TEMP/snippet.sh"
           home="$RUNNER_TEMP/home" && mkdir -p "$home"
-          (cd "$home" && HOME="$home" sh -eux -c "t=$target; $(sed 1d "$RUNNER_TEMP/snippet.sh")")
+          (cd "$home" && HOME="$home" sh -eux -c "t=x86_64-unknown-linux-gnu; $(sed 1d "$RUNNER_TEMP/snippet.sh")")
           "$home/.local/bin/graft" --version | grep -Fx "graft $RELEASE"
           "$home/.local/bin/graftd" --version | grep -Fx "graftd $RELEASE"
       - name: Download a published release with the release notes' gh patterns
-        if: runner.os == 'Linux'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -103,6 +138,31 @@ jobs:
           (cd "$dl" && sh -eux "$RUNNER_TEMP/gh.sh" && sha256sum -c ./*.sha256)
           test "$(ls "$dl" | wc -l)" -eq 6
 
+  install-macos:
+    # bsdtar and ~/.local/bin on APFS, which GNU tar on Linux cannot cover.
+    name: install script (macos-latest)
+    needs: [packaging]
+    if: needs.packaging.outputs.touched == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    env:
+      RELEASE: 0.2.1
+    steps:
+      - uses: actions/checkout@v7
+      - run: scripts/test-install.sh
+      - name: Install a published release with the script
+        run: |
+          GRAFT_INSTALL_DIR="$RUNNER_TEMP/script-bin" sh scripts/install.sh "$RELEASE"
+          "$RUNNER_TEMP/script-bin/graft" --version | grep -Fx "graft $RELEASE"
+          "$RUNNER_TEMP/script-bin/graftd" --version | grep -Fx "graftd $RELEASE"
+      - name: Install a published release with the release notes' snippet
+        run: |
+          packaging/release-notes.sh "$RELEASE" | sed -n '/^t=/,/^tar /p' > "$RUNNER_TEMP/snippet.sh"
+          home="$RUNNER_TEMP/home" && mkdir -p "$home"
+          (cd "$home" && HOME="$home" sh -eux -c "t=aarch64-apple-darwin; $(sed 1d "$RUNNER_TEMP/snippet.sh")")
+          "$home/.local/bin/graft" --version | grep -Fx "graft $RELEASE"
+          "$home/.local/bin/graftd" --version | grep -Fx "graftd $RELEASE"
+
   clippy:
     name: clippy (${{ matrix.os }})
     strategy:
@@ -110,6 +170,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
@@ -123,6 +184,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
@@ -138,6 +200,7 @@ jobs:
   blueprint-services:
     name: blueprint services (linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       GRAFT_TEST_POSTGRES: "1"
       GRAFT_TEST_DOCKER: "1"
@@ -156,6 +219,7 @@ jobs:
   integrate:
     name: integrate with mergiraf (linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     env:
       GRAFT_TEST_MERGIRAF: "1"
     steps:
@@ -176,6 +240,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
@@ -191,6 +256,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     env:
       RUSTDOCFLAGS: -D warnings
     steps:
@@ -202,6 +268,7 @@ jobs:
   privileged-fs:
     name: privileged fs tests (linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install
@@ -219,6 +286,7 @@ jobs:
   fuse:
     name: fuse tests (linux)
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     env:
       GRAFT_TEST_FUSE: "1"
       # Comparisons with rg and tsc must run here, never silently skip.
@@ -245,6 +313,7 @@ jobs:
   nfs:
     name: nfs tests (macos)
     runs-on: macos-latest
+    timeout-minutes: 35
     env:
       GRAFT_TEST_NFS: "1"
     steps:
