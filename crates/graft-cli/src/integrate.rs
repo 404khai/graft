@@ -242,6 +242,50 @@ pub(crate) fn graft_mode(ctx: &Ctx, record: &GraftRecord, path: &Path) -> Option
 struct Applied {
     structural: Vec<PathBuf>,
     conflicts: Vec<(PathBuf, String)>,
+    /// A conflict was left with no Mergiraf to try it on.
+    mergiraf_untried: bool,
+}
+
+/// What the target held for one incoming path before the landing: the
+/// graft's base version and the target's.
+struct Baseline {
+    path: PathBuf,
+    base: Option<Vec<u8>>,
+    ours: Option<Vec<u8>>,
+}
+
+/// The target's version of each path `diffs` changes, read from `dir` while
+/// it still holds exactly the target's head.
+fn baselines(dir: &Path, diffs: &[FileDiff]) -> anyhow::Result<Vec<Baseline>> {
+    diffs
+        .iter()
+        .map(|d| {
+            let ours = read_entry(&dir.join(&d.change.path))?.map(|(b, _)| b);
+            Ok(Baseline {
+                path: d.change.path.clone(),
+                base: d.old.clone(),
+                ours,
+            })
+        })
+        .collect()
+}
+
+/// The paths in `before` whose landing drops changes the target made since
+/// the graft's base: a graft behind the shared files it touches.
+fn lost_paths(before: &[Baseline], dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut lost: Vec<PathBuf> = Vec::new();
+    for b in before {
+        let landed = read_entry(&dir.join(&b.path))?.map(|(c, _)| c);
+        if graft_integrate::lost_target_changes(
+            b.base.as_deref(),
+            b.ours.as_deref(),
+            landed.as_deref(),
+        ) && !lost.contains(&b.path)
+        {
+            lost.push(b.path.clone());
+        }
+    }
+    Ok(lost)
 }
 
 fn log_structural(applied: &Applied, log: &mut String) {
@@ -253,6 +297,34 @@ fn log_structural(applied: &Applied, log: &mut String) {
             .collect();
         let _ = writeln!(log, "structural merge (Mergiraf): {}", paths.join(", "));
     }
+}
+
+/// What to tell people when Mergiraf, which nothing tried, may have merged
+/// the conflicts structurally: only ever said when it is not installed.
+const NO_MERGIRAF_NOTE: &str = "note: Mergiraf is not installed (set GRAFT_MERGIRAF \
+or put it on PATH); where it supports the language, it merges some conflicts structurally";
+
+/// The warning for a landing that drops newer changes on the target,
+/// naming the graft and the files.
+fn stale_warning(lost: &[PathBuf], graft: &str, target: &str, base: &CommitId) -> Option<String> {
+    const SHOWN: usize = 5;
+    if lost.is_empty() {
+        return None;
+    }
+    let mut paths = lost
+        .iter()
+        .take(SHOWN)
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if lost.len() > SHOWN {
+        let _ = write!(paths, " and {} more", lost.len() - SHOWN);
+    }
+    Some(format!(
+        "your branch is behind shared files you touch: landing graft {graft} drops changes \
+{target} made since its base {} to {paths}; rebase onto {target}, or check the merge kept them",
+        base.short(7)
+    ))
 }
 
 /// Merges `diffs` into `dir`, whose files are "ours". Conflicting files
@@ -295,6 +367,7 @@ fn apply(dir: &Path, diffs: &[FileDiff], merger: &Merger) -> anyhow::Result<Appl
             }
             Merged::Conflict { markers, reason } => {
                 applied.conflicts.push((d.change.path.clone(), reason));
+                applied.mergiraf_untried |= merger.mergiraf().is_none();
                 match markers {
                     Some(m) => Some(m),
                     None => continue,
@@ -691,6 +764,7 @@ fn apply_with_filters(dir: &Path, diffs: &[FileDiff], merger: &Merger) -> anyhow
     let more = apply(dir, &rest, merger)?;
     applied.structural.extend(more.structural);
     applied.conflicts.extend(more.conflicts);
+    applied.mergiraf_untried |= more.mergiraf_untried;
     Ok(applied)
 }
 
@@ -885,9 +959,14 @@ fn resolve(
             s
         });
     let Some(resolver) = &spec.resolver else {
+        let note = if applied.mergiraf_untried {
+            format!("{NO_MERGIRAF_NOTE}\n")
+        } else {
+            String::new()
+        };
         return Ok(Some(Outcome::stop(
             IntegrationState::Conflict,
-            format!("{log}conflicts:\n{listed}"),
+            format!("{log}conflicts:\n{listed}{note}"),
         )));
     };
     let info = write_resolver_inputs(ctx, record, dir, head, diffs, args.task.as_deref())?;
@@ -1118,21 +1197,50 @@ fn replay_parent(
     Ok(parent.to_owned())
 }
 
+/// What replaying the graft's commits did.
+enum Replayed {
+    /// The graft's history landed; whether a resolver ran in the checkout.
+    History { commits: Vec<String>, ran: bool },
+    /// The commit `commit` conflicted while the graft's changes as a whole
+    /// merge cleanly, as `git merge` of its tip finds. The caller lands
+    /// them as one commit rather than report a conflict no merge has.
+    Interrupted { commit: String },
+    /// Stopped: the resolver did not settle the conflicts.
+    Stopped(Outcome),
+}
+
+/// Whether the graft's changes as a whole merge cleanly onto `head`: what
+/// `git merge` of the graft's tip would see. Conflicts that only replaying
+/// one commit at a time produces are not conflicts of the graft.
+fn net_merges_cleanly(
+    ctx: &Ctx,
+    record: &GraftRecord,
+    head: &CommitId,
+    diffs: &[FileDiff],
+) -> anyhow::Result<bool> {
+    Ok(rebased_files(ctx, record, head, diffs)?.1.is_empty())
+}
+
 /// Preserves the graft's history in scratch, reusing objects or replaying.
+#[allow(clippy::too_many_arguments)] // one call site
 fn replay(
     ctx: &Ctx,
     record: &GraftRecord,
     scratch: &Scratch,
     originals: &[String],
+    diffs: &[FileDiff],
     spec: &IntegrateSpec,
     args: &IntegrateArgs,
     log: &mut String,
-) -> anyhow::Result<Result<(Vec<String>, bool), Outcome>> {
+) -> anyhow::Result<Replayed> {
     let dir = &scratch.dir;
     let head = &scratch.head;
     let source = ctx.dir(record);
     if originals.is_empty() || args.squash {
-        return Ok(Ok((Vec::new(), false)));
+        return Ok(Replayed::History {
+            commits: Vec::new(),
+            ran: false,
+        });
     }
     git(
         dir,
@@ -1140,7 +1248,10 @@ fn replay(
     )?;
     if head == &record.base_commit {
         git(dir, &["checkout", "--detach", "FETCH_HEAD"])?;
-        return Ok(Ok((originals.to_vec(), false)));
+        return Ok(Replayed::History {
+            commits: originals.to_vec(),
+            ran: false,
+        });
     }
     let merger = Merger::detect();
     let mut mapped = HashMap::new();
@@ -1152,12 +1263,21 @@ fn replay(
         let applied = apply_with_filters(dir, &part, &merger)?;
         log_structural(&applied, log);
         if !applied.conflicts.is_empty() {
+            // A resolver settles the commit as it is and keeps the history;
+            // otherwise the graft's changes are merged as a whole, where a
+            // conflict is the one `git merge` reports.
+            if spec.resolver.is_none() || net_merges_cleanly(ctx, record, head, diffs)? {
+                return Ok(Replayed::Interrupted {
+                    commit: original.clone(),
+                });
+            }
+            let _ = writeln!(log, "replaying {} conflicted", &original[..7]);
             if !ran {
                 link_layers(ctx, head, dir)?;
                 ran = true;
             }
             if let Some(stop) = resolve(ctx, record, dir, head, &part, &applied, spec, args, log)? {
-                return Ok(Err(stop));
+                return Ok(Replayed::Stopped(stop));
             }
         }
         git(dir, &["add", "-A"])?;
@@ -1176,10 +1296,71 @@ fn replay(
         mapped.insert(original.clone(), commit.clone());
         commits.push(commit);
     }
-    Ok(Ok((commits, ran)))
+    Ok(Replayed::History { commits, ran })
+}
+
+/// A scratch checkout with the graft's history replayed into it, or ready
+/// to take its changes as one commit.
+struct Prepared {
+    dir: PathBuf,
+    commits: Vec<String>,
+    /// The graft's changes are merged as a whole rather than replayed.
+    net_only: bool,
+    /// A resolver ran in the checkout, so it cannot be reused.
+    ran: bool,
+    /// How many commits the graft had since its base.
+    originals: usize,
+}
+
+/// Replays the graft's commits into `scratch`, or decides they are merged
+/// as a whole; `Err` when the entry stops here.
+#[allow(clippy::too_many_arguments)] // one call site, each its own input
+fn prepare(
+    ctx: &mut Ctx,
+    record: &GraftRecord,
+    scratch: &mut Scratch,
+    head: &CommitId,
+    diffs: &[FileDiff],
+    spec: &IntegrateSpec,
+    args: &IntegrateArgs,
+    log: &mut String,
+) -> anyhow::Result<Result<Prepared, Outcome>> {
+    let originals = original_commits(ctx, record)?;
+    let mark = log.len();
+    let mut prepared = Prepared {
+        dir: scratch.dir.clone(),
+        commits: Vec::new(),
+        net_only: args.squash || originals.is_empty(),
+        ran: false,
+        originals: originals.len(),
+    };
+    match replay(ctx, record, scratch, &originals, diffs, spec, args, log)? {
+        Replayed::History { commits, ran } => {
+            prepared.commits = commits;
+            prepared.ran = ran;
+        }
+        Replayed::Stopped(stop) => return Ok(Err(stop)),
+        Replayed::Interrupted { commit } => {
+            let count = prepared.originals;
+            log.truncate(mark);
+            let _ = writeln!(
+                log,
+                "merging the graft's {count} commit{} one at a time conflicted (at {}), so its \
+changes are merged as a whole",
+                if count == 1 { "" } else { "s" },
+                &commit[..7]
+            );
+            prepared.net_only = true;
+            let fresh = Scratch::for_head(ctx, None, head)?;
+            prepared.dir.clone_from(&fresh.dir);
+            std::mem::replace(scratch, fresh).remove()?;
+        }
+    }
+    Ok(Ok(prepared))
 }
 
 /// Runs one queued request, testing its final tree before landing.
+#[allow(clippy::too_many_lines)] // the landing reads top to bottom
 fn attempt(
     ctx: &mut Ctx,
     entry: &Integration,
@@ -1199,26 +1380,28 @@ fn attempt(
         return Ok(stop);
     }
     let mut scratch = Scratch::for_head(ctx, kept.take(), head)?;
+    // What the target holds for each incoming path, read while the checkout
+    // is exactly its head, before any of the graft's history goes in.
+    let before = baselines(&scratch.dir, &diffs)?;
     // Whether a resolver or test gate ran in the checkout: then it is
     // never reused.
     let mut ran = false;
-    let result = (|| -> anyhow::Result<Outcome> {
-        let dir = scratch.dir.clone();
+    let result = (|scratch: &mut Scratch| -> anyhow::Result<Outcome> {
         let merger = Merger::detect();
         let source = ctx.dir(record);
-        let originals = original_commits(ctx, record)?;
         let mut log = String::new();
-        let (mut commits, replay_ran) =
-            match replay(ctx, record, &scratch, &originals, &spec, args, &mut log)? {
-                Ok(done) => done,
-                Err(stop) => return Ok(stop),
-            };
-        ran |= replay_ran;
-        let mut pending = if args.squash || originals.is_empty() {
+        let prepared = match prepare(ctx, record, scratch, head, &diffs, &spec, args, &mut log)? {
+            Ok(prepared) => prepared,
+            Err(stop) => return Ok(stop),
+        };
+        let dir = prepared.dir.clone();
+        ran |= prepared.ran;
+        let mut pending = if prepared.net_only {
             diffs.clone()
         } else {
             GraftRepo::open(&source)?.diff_since(&git(&source, &["rev-parse", "HEAD"])?.parse()?)?
         };
+        let mut commits = prepared.commits;
         clean_with_filters(&source, &mut pending)?;
         let applied = time("integrate: apply changes", || {
             apply_with_filters(&dir, &pending, &merger)
@@ -1235,6 +1418,17 @@ fn attempt(
                 return Ok(stop);
             }
         }
+        if let Some(warning) = stale_warning(
+            &lost_paths(&before, &dir)?,
+            record.name.as_str(),
+            &entry.target,
+            &record.base_commit,
+        ) {
+            if !out.warnings.contains(&warning) {
+                out.warnings.push(warning.clone());
+            }
+            let _ = writeln!(log, "{warning}");
+        }
         if spec.test.is_some() && !ran {
             link_layers(ctx, head, &dir)?;
             ran = true;
@@ -1250,9 +1444,10 @@ fn attempt(
             commits.push(extra);
         }
         let new = git(&dir, &["rev-parse", "HEAD"])?;
+        let count = prepared.originals;
         log.push_str(&describe_commits(
             &commits,
-            args.squash.then_some(originals.len()),
+            args.squash.then_some(count),
             entry.dry_run,
         ));
         if entry.dry_run {
@@ -1275,7 +1470,7 @@ fn attempt(
         let mut outcome = Outcome::passed(IntegrationState::Landed, log, Some(new), &spec);
         outcome.commits = commits;
         Ok(outcome)
-    })();
+    })(&mut scratch);
     // Reuse only a checkout that holds exactly what just landed on the
     // target, and only in commit mode, where that is the target's head.
     let reusable = !ran
