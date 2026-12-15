@@ -171,6 +171,32 @@ impl Store {
         self.query_integrations(&filter, i64::from(limit))
     }
 
+    /// Every request, oldest first.
+    ///
+    /// # Errors
+    ///
+    /// SQLite errors and [`crate::StoreError::Corrupt`].
+    pub fn all_integrations(&self) -> Result<Vec<Integration>> {
+        self.query_integrations("", i64::MAX)
+    }
+
+    /// Deletes request `id`; whether it existed. Only `graft queue --prune`
+    /// calls it, for requests that can never run again.
+    ///
+    /// # Errors
+    ///
+    /// SQLite errors.
+    pub fn delete_integration(&mut self, id: u64) -> Result<bool> {
+        let n = self
+            .conn
+            .execute(
+                "DELETE FROM integrations WHERE id = ?1",
+                [i64::try_from(id).unwrap_or(i64::MAX)],
+            )
+            .map_err(|e| self.sql(e))?;
+        Ok(n > 0)
+    }
+
     /// The request with `id`.
     ///
     /// # Errors

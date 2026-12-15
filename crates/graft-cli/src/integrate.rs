@@ -7,7 +7,8 @@
 //! with compare-and-swap. Root's working tree is never written, unless the
 //! operator passes `--update-checkout` for the branch Root has checked out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -15,10 +16,12 @@ use std::process::Command;
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use graft_blueprint::{BLUEPRINT_FILE, IntegrateMode, IntegrateSpec, parse_integrate};
+use graft_blueprint::{
+    BLUEPRINT_FILE, IntegrateMode, IntegrateSpec, SidecarPolicy, parse_integrate,
+};
 use graft_core::{CommitId, GraftId, GraftName, GraftState};
 use graft_fs::{FsBackend, GraftSpec, ReflinkBackend};
-use graft_integrate::{Merged, Merger, Method};
+use graft_integrate::{DeletedIn, Merged, Merger, Method};
 use graft_root::Repo;
 use graft_root::graft::{Change, ChangeKind, FileDiff, GraftRepo};
 use graft_store::{GraftRecord, Integration, IntegrationState};
@@ -58,10 +61,17 @@ pub(crate) struct IntegrateArgs {
     /// integrated.
     #[arg(long)]
     prune: bool,
-    /// Allow landing on the branch Root has checked out: if Root's working
-    /// tree is clean, it is fast-forwarded with `git merge --ff-only`.
+    /// Allow landing on the branch Root has checked out: it is
+    /// fast-forwarded with `git merge --ff-only`, which needs a clean
+    /// working tree unless `--allow-dirty` says otherwise.
     #[arg(long)]
     update_checkout: bool,
+    /// With `--update-checkout`, fast-forward Root even when its working
+    /// tree has uncommitted changes, as long as none of those paths is one
+    /// the integration lands. Changes to files being landed still stop it,
+    /// named, with no work lost either way.
+    #[arg(long, requires = "update_checkout")]
+    allow_dirty: bool,
     /// A task description for the resolver hook.
     #[arg(long, value_name = "FILE")]
     task: Option<PathBuf>,
@@ -73,6 +83,7 @@ pub(crate) struct IntegrateArgs {
 
 /// Arguments for `graft queue`.
 #[derive(Debug, clap::Args)]
+#[allow(clippy::struct_excessive_bools)] // independent command-line flags
 pub(crate) struct QueueArgs {
     /// How many recent requests to show.
     #[arg(long, default_value_t = 20)]
@@ -81,6 +92,16 @@ pub(crate) struct QueueArgs {
     /// by default).
     #[arg(long, short)]
     verbose: bool,
+    /// List the requests that can never run again, then remove them: those
+    /// whose graft is gone or is no longer live. Landed requests stay.
+    #[arg(long)]
+    prune: bool,
+    /// With `--prune`, remove every request, landed ones included.
+    #[arg(long, requires = "prune")]
+    all: bool,
+    /// With `--prune`, list what would be removed and remove nothing.
+    #[arg(long, requires = "prune")]
+    dry_run: bool,
 }
 
 /// Arguments for `graft rebase`.
@@ -233,9 +254,57 @@ pub(crate) fn graft_mode(ctx: &Ctx, record: &GraftRecord, path: &Path) -> Option
 struct Applied {
     structural: Vec<PathBuf>,
     conflicts: Vec<(PathBuf, String)>,
+    /// Files one side deleted and the other changed; the change was kept.
+    kept: Vec<(PathBuf, DeletedIn)>,
+    /// A conflict was left with no Mergiraf to try it on.
+    mergiraf_untried: bool,
 }
 
-fn log_structural(applied: &Applied, log: &mut String) {
+/// What the target held for one incoming path before the landing: the
+/// graft's base version and the target's.
+struct Baseline {
+    path: PathBuf,
+    base: Option<Vec<u8>>,
+    ours: Option<Vec<u8>>,
+}
+
+/// The target's version of each path `diffs` changes, read from `dir` while
+/// it still holds exactly the target's head.
+fn baselines(dir: &Path, diffs: &[FileDiff]) -> anyhow::Result<Vec<Baseline>> {
+    diffs
+        .iter()
+        .map(|d| {
+            let ours = read_entry(&dir.join(&d.change.path))?.map(|(b, _)| b);
+            Ok(Baseline {
+                path: d.change.path.clone(),
+                base: d.old.clone(),
+                ours,
+            })
+        })
+        .collect()
+}
+
+/// The paths in `before` whose landing drops changes the target made since
+/// the graft's base: a graft behind the shared files it touches.
+fn lost_paths(before: &[Baseline], dir: &Path) -> anyhow::Result<Vec<PathBuf>> {
+    let mut lost: Vec<PathBuf> = Vec::new();
+    for b in before {
+        let landed = read_entry(&dir.join(&b.path))?.map(|(c, _)| c);
+        if graft_integrate::lost_target_changes(
+            b.base.as_deref(),
+            b.ours.as_deref(),
+            landed.as_deref(),
+        ) && !lost.contains(&b.path)
+        {
+            lost.push(b.path.clone());
+        }
+    }
+    Ok(lost)
+}
+
+/// Logs the merges worth knowing about: structural ones, and the
+/// delete/modify resolutions (ADR 0054).
+fn log_applied(applied: &Applied, log: &mut String) {
     if !applied.structural.is_empty() {
         let paths: Vec<_> = applied
             .structural
@@ -244,6 +313,108 @@ fn log_structural(applied: &Applied, log: &mut String) {
             .collect();
         let _ = writeln!(log, "structural merge (Mergiraf): {}", paths.join(", "));
     }
+    if applied.kept.is_empty() {
+        return;
+    }
+    for (path, side) in &applied.kept {
+        let _ = writeln!(
+            log,
+            "kept {}: {}; {}",
+            path.display(),
+            side.describe(),
+            match side {
+                DeletedIn::Graft => "the graft's deletion did not land",
+                DeletedIn::Root => "the file lands again",
+            }
+        );
+    }
+    log.push_str(KEPT_HINT);
+}
+
+/// What to do about a deletion that lost to a change.
+const KEPT_HINT: &str = "note: a change wins over a deletion; to remove a file another thread changed, delete it in a graft based on the newer target\n";
+
+/// Drops the files the landing's deletions leave behind in `dir`
+/// (ADR 0054): `game/foo.gd` gone, `game/foo.gd.uid` still there. Under
+/// `sidecars = "report"` it lists them instead.
+fn drop_sidecars(
+    dir: &Path,
+    spec: &IntegrateSpec,
+    diffs: &[FileDiff],
+    log: &mut String,
+) -> anyhow::Result<()> {
+    let mut changed = std::collections::BTreeSet::new();
+    let mut deleted = std::collections::BTreeSet::new();
+    for d in diffs {
+        changed.insert(d.change.path.clone());
+        if std::fs::symlink_metadata(dir.join(&d.change.path)).is_err() {
+            deleted.insert(d.change.path.clone());
+        }
+    }
+    for (sidecar, file) in crate::sidecars::left_behind(dir, &deleted, &changed, |_| true) {
+        if spec.sidecars == SidecarPolicy::Report {
+            let _ = writeln!(
+                log,
+                "sidecar left behind by {}: {} ([integrate] sidecars = \"report\")",
+                file.display(),
+                sidecar.display()
+            );
+            continue;
+        }
+        match std::fs::remove_file(dir.join(&sidecar)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("removing {}", sidecar.display()));
+            }
+        }
+        let _ = writeln!(
+            log,
+            "sidecar dropped with {}: {}",
+            file.display(),
+            sidecar.display()
+        );
+    }
+    Ok(())
+}
+
+/// The log lines a landing always shows, even when it succeeds: the
+/// delete/modify resolutions and the sidecars it dropped.
+fn notes_of(log: &str) -> Vec<String> {
+    log.lines()
+        .filter(|line| {
+            line.starts_with("kept ") || line.starts_with("sidecar ") || line.starts_with("note: ")
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// What to tell people when Mergiraf, which nothing tried, may have merged
+/// the conflicts structurally: only ever said when it is not installed.
+const NO_MERGIRAF_NOTE: &str = "note: Mergiraf is not installed (set GRAFT_MERGIRAF \
+or put it on PATH); where it supports the language, it merges some conflicts structurally";
+
+/// The warning for a landing that drops newer changes on the target,
+/// naming the graft and the files.
+fn stale_warning(lost: &[PathBuf], graft: &str, target: &str, base: &CommitId) -> Option<String> {
+    const SHOWN: usize = 5;
+    if lost.is_empty() {
+        return None;
+    }
+    let mut paths = lost
+        .iter()
+        .take(SHOWN)
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if lost.len() > SHOWN {
+        let _ = write!(paths, " and {} more", lost.len() - SHOWN);
+    }
+    Some(format!(
+        "your branch is behind shared files you touch: landing graft {graft} drops changes \
+{target} made since its base {} to {paths}; rebase onto {target}, or check the merge kept them",
+        base.short(7)
+    ))
 }
 
 /// Merges `diffs` into `dir`, whose files are "ours". Conflicting files
@@ -284,8 +455,13 @@ fn apply(dir: &Path, diffs: &[FileDiff], merger: &Merger) -> anyhow::Result<Appl
                 }
                 contents
             }
+            Merged::Kept { contents, side } => {
+                applied.kept.push((d.change.path.clone(), side));
+                Some(contents)
+            }
             Merged::Conflict { markers, reason } => {
                 applied.conflicts.push((d.change.path.clone(), reason));
+                applied.mergiraf_untried |= merger.mergiraf().is_none();
                 match markers {
                     Some(m) => Some(m),
                     None => continue,
@@ -683,6 +859,8 @@ fn apply_with_filters(dir: &Path, diffs: &[FileDiff], merger: &Merger) -> anyhow
     let more = apply(dir, &rest, merger)?;
     applied.structural.extend(more.structural);
     applied.conflicts.extend(more.conflicts);
+    applied.kept.extend(more.kept);
+    applied.mergiraf_untried |= more.mergiraf_untried;
     Ok(applied)
 }
 
@@ -711,6 +889,9 @@ struct Outcome {
     /// Why it stopped, for agents (ADR 0025); `None` derives one from
     /// `state`.
     code: Option<&'static str>,
+    /// What it resolved on the way in: delete/modify conflicts and dropped
+    /// sidecars, shown even when it landed.
+    notes: Vec<String>,
 }
 
 impl Outcome {
@@ -737,6 +918,9 @@ impl Outcome {
         {
             let _ = writeln!(summary, "{line}");
         }
+        for note in &self.notes {
+            let _ = writeln!(summary, "  {note}");
+        }
         summary
     }
 
@@ -748,6 +932,7 @@ impl Outcome {
             commits: Vec::new(),
             ungated: false,
             code: None,
+            notes: Vec::new(),
         }
     }
 
@@ -779,6 +964,7 @@ impl Outcome {
             commits: Vec::new(),
             ungated: spec.test.is_none(),
             code: None,
+            notes: Vec::new(),
         }
     }
 }
@@ -924,9 +1110,14 @@ fn resolve(
             s
         });
     let Some(resolver) = &spec.resolver else {
+        let note = if applied.mergiraf_untried {
+            format!("{NO_MERGIRAF_NOTE}\n")
+        } else {
+            String::new()
+        };
         return Ok(Some(Outcome::stop(
             IntegrationState::Conflict,
-            format!("{log}conflicts:\n{listed}"),
+            format!("{log}conflicts:\n{listed}{note}"),
         )));
     };
     let home = crate::run::ScratchHome::create(&scratch_homes(ctx))?;
@@ -1160,21 +1351,50 @@ fn replay_parent(
     Ok(parent.to_owned())
 }
 
+/// What replaying the graft's commits did.
+enum Replayed {
+    /// The graft's history landed; whether a resolver ran in the checkout.
+    History { commits: Vec<String>, ran: bool },
+    /// The commit `commit` conflicted while the graft's changes as a whole
+    /// merge cleanly, as `git merge` of its tip finds. The caller lands
+    /// them as one commit rather than report a conflict no merge has.
+    Interrupted { commit: String },
+    /// Stopped: the resolver did not settle the conflicts.
+    Stopped(Outcome),
+}
+
+/// Whether the graft's changes as a whole merge cleanly onto `head`: what
+/// `git merge` of the graft's tip would see. Conflicts that only replaying
+/// one commit at a time produces are not conflicts of the graft.
+fn net_merges_cleanly(
+    ctx: &Ctx,
+    record: &GraftRecord,
+    head: &CommitId,
+    diffs: &[FileDiff],
+) -> anyhow::Result<bool> {
+    Ok(rebased_files(ctx, record, head, diffs)?.1.is_empty())
+}
+
 /// Preserves the graft's history in scratch, reusing objects or replaying.
+#[allow(clippy::too_many_arguments)] // one call site
 fn replay(
     ctx: &Ctx,
     record: &GraftRecord,
     scratch: &Scratch,
     originals: &[String],
+    diffs: &[FileDiff],
     spec: &IntegrateSpec,
     args: &IntegrateArgs,
     log: &mut String,
-) -> anyhow::Result<Result<(Vec<String>, bool), Outcome>> {
+) -> anyhow::Result<Replayed> {
     let dir = &scratch.dir;
     let head = &scratch.head;
     let source = ctx.backend.path(&record.name);
     if originals.is_empty() || args.squash {
-        return Ok(Ok((Vec::new(), false)));
+        return Ok(Replayed::History {
+            commits: Vec::new(),
+            ran: false,
+        });
     }
     git(
         dir,
@@ -1182,7 +1402,10 @@ fn replay(
     )?;
     if head == &record.base_commit {
         git(dir, &["checkout", "--detach", "FETCH_HEAD"])?;
-        return Ok(Ok((originals.to_vec(), false)));
+        return Ok(Replayed::History {
+            commits: originals.to_vec(),
+            ran: false,
+        });
     }
     let merger = Merger::detect();
     let shell = gate_shell(spec)?;
@@ -1193,8 +1416,17 @@ fn replay(
         let parent = replay_parent(dir, &source, original, &mapped, head.as_str())?;
         let part = commit_diffs(dir, &parent, original)?;
         let applied = apply_with_filters(dir, &part, &merger)?;
-        log_structural(&applied, log);
+        log_applied(&applied, log);
         if !applied.conflicts.is_empty() {
+            // A resolver settles the commit as it is and keeps the history;
+            // otherwise the graft's changes are merged as a whole, where a
+            // conflict is the one `git merge` reports.
+            if spec.resolver.is_none() || net_merges_cleanly(ctx, record, head, diffs)? {
+                return Ok(Replayed::Interrupted {
+                    commit: original.clone(),
+                });
+            }
+            let _ = writeln!(log, "replaying {} conflicted", &original[..7]);
             if !ran {
                 link_layers(ctx, head, dir)?;
                 ran = true;
@@ -1202,7 +1434,7 @@ fn replay(
             if let Some(stop) = resolve(
                 ctx, record, dir, head, &part, &applied, spec, &shell, args, log,
             )? {
-                return Ok(Err(stop));
+                return Ok(Replayed::Stopped(stop));
             }
         }
         git(dir, &["add", "-A"])?;
@@ -1221,25 +1453,71 @@ fn replay(
         mapped.insert(original.clone(), commit.clone());
         commits.push(commit);
     }
-    Ok(Ok((commits, ran)))
+    Ok(Replayed::History { commits, ran })
 }
 
-/// The changes still uncommitted in a graft that are applied on top of
-/// its replayed commits: the diff since its base, or its working tree when
-/// its history is being preserved as it stands.
-fn pending_changes(
-    source: &Path,
+/// A scratch checkout with the graft's history replayed into it, or ready
+/// to take its changes as one commit.
+struct Prepared {
+    dir: PathBuf,
+    commits: Vec<String>,
+    /// The graft's changes are merged as a whole rather than replayed.
+    net_only: bool,
+    /// A resolver ran in the checkout, so it cannot be reused.
+    ran: bool,
+    /// How many commits the graft had since its base.
+    originals: usize,
+}
+
+/// Replays the graft's commits into `scratch`, or decides they are merged
+/// as a whole; `Err` when the entry stops here.
+#[allow(clippy::too_many_arguments)] // one call site, each its own input
+fn prepare(
+    ctx: &mut Ctx,
+    record: &GraftRecord,
+    scratch: &mut Scratch,
+    head: &CommitId,
     diffs: &[FileDiff],
-    originals: &[String],
-    squash: bool,
-) -> anyhow::Result<Vec<FileDiff>> {
-    if squash || originals.is_empty() {
-        return Ok(diffs.to_vec());
+    spec: &IntegrateSpec,
+    args: &IntegrateArgs,
+    log: &mut String,
+) -> anyhow::Result<Result<Prepared, Outcome>> {
+    let originals = original_commits(ctx, record)?;
+    let mark = log.len();
+    let mut prepared = Prepared {
+        dir: scratch.dir.clone(),
+        commits: Vec::new(),
+        net_only: args.squash || originals.is_empty(),
+        ran: false,
+        originals: originals.len(),
+    };
+    match replay(ctx, record, scratch, &originals, diffs, spec, args, log)? {
+        Replayed::History { commits, ran } => {
+            prepared.commits = commits;
+            prepared.ran = ran;
+        }
+        Replayed::Stopped(stop) => return Ok(Err(stop)),
+        Replayed::Interrupted { commit } => {
+            let count = prepared.originals;
+            log.truncate(mark);
+            let _ = writeln!(
+                log,
+                "merging the graft's {count} commit{} one at a time conflicted (at {}), so its \
+changes are merged as a whole",
+                if count == 1 { "" } else { "s" },
+                &commit[..7]
+            );
+            prepared.net_only = true;
+            let fresh = Scratch::for_head(ctx, None, head)?;
+            prepared.dir.clone_from(&fresh.dir);
+            std::mem::replace(scratch, fresh).remove()?;
+        }
     }
-    Ok(GraftRepo::open(source)?.diff_since(&git(source, &["rev-parse", "HEAD"])?.parse()?)?)
+    Ok(Ok(prepared))
 }
 
 /// Runs one queued request, testing its final tree before landing.
+#[allow(clippy::too_many_lines)] // the landing reads top to bottom
 fn attempt(
     ctx: &mut Ctx,
     entry: &Integration,
@@ -1260,27 +1538,33 @@ fn attempt(
     }
     let shell = gate_shell(&spec)?;
     let mut scratch = Scratch::for_head(ctx, kept.take(), head)?;
+    // What the target holds for each incoming path, read while the checkout
+    // is exactly its head, before any of the graft's history goes in.
+    let before = baselines(&scratch.dir, &diffs)?;
     // Whether a resolver or test gate ran in the checkout: then it is
     // never reused.
     let mut ran = false;
-    let result = (|| -> anyhow::Result<Outcome> {
-        let dir = scratch.dir.clone();
+    let result = (|scratch: &mut Scratch| -> anyhow::Result<Outcome> {
         let merger = Merger::detect();
         let source = ctx.backend.path(&record.name);
-        let originals = original_commits(ctx, record)?;
         let mut log = String::new();
-        let (mut commits, replay_ran) =
-            match replay(ctx, record, &scratch, &originals, &spec, args, &mut log)? {
-                Ok(done) => done,
-                Err(stop) => return Ok(stop),
-            };
-        ran |= replay_ran;
-        let mut pending = pending_changes(&source, &diffs, &originals, args.squash)?;
+        let prepared = match prepare(ctx, record, scratch, head, &diffs, &spec, args, &mut log)? {
+            Ok(prepared) => prepared,
+            Err(stop) => return Ok(stop),
+        };
+        let dir = prepared.dir.clone();
+        ran |= prepared.ran;
+        let mut pending = if prepared.net_only {
+            diffs.clone()
+        } else {
+            GraftRepo::open(&source)?.diff_since(&git(&source, &["rev-parse", "HEAD"])?.parse()?)?
+        };
+        let mut commits = prepared.commits;
         clean_with_filters(&source, &mut pending)?;
         let applied = time("integrate: apply changes", || {
             apply_with_filters(&dir, &pending, &merger)
         })?;
-        log_structural(&applied, &mut log);
+        log_applied(&applied, &mut log);
         if !applied.conflicts.is_empty() {
             if spec.resolver.is_some() && !ran {
                 link_layers(ctx, head, &dir)?;
@@ -1292,11 +1576,18 @@ fn attempt(
                 return Ok(stop);
             }
         }
-        if spec.test.is_some() && !ran {
-            link_layers(ctx, head, &dir)?;
-            ran = true;
+        if let Some(warning) = stale_warning(
+            &lost_paths(&before, &dir)?,
+            record.name.as_str(),
+            &entry.target,
+            &record.base_commit,
+        ) {
+            if !out.warnings.contains(&warning) {
+                out.warnings.push(warning.clone());
+            }
+            let _ = writeln!(log, "{warning}");
         }
-        if let Some(stop) = gate(ctx, &dir, &shell, &spec, &mut log)? {
+        if let Some(stop) = finish_tree(ctx, head, &dir, &spec, &diffs, &mut ran, &mut log)? {
             return Ok(stop);
         }
         let needed = args.squash
@@ -1307,32 +1598,37 @@ fn attempt(
             commits.push(extra);
         }
         let new = git(&dir, &["rev-parse", "HEAD"])?;
+        let refname = landed_ref(&spec, &entry.target, record);
+        if spec.mode == IntegrateMode::Commit
+            && let Some(stop) =
+                dirty_landing_refusal(ctx, &dir, &refname, &scratch.head, &new, args)?
+        {
+            return Ok(stop);
+        }
+        let count = prepared.originals;
         log.push_str(&describe_commits(
             &commits,
-            args.squash.then_some(originals.len()),
+            args.squash.then_some(count),
             entry.dry_run,
         ));
         if entry.dry_run {
-            let mut outcome = Outcome::passed(IntegrationState::Checked, log, None, &spec);
+            let mut outcome = Outcome::passed(IntegrationState::Checked, log.clone(), None, &spec);
             outcome.commits = commits;
+            outcome.notes = notes_of(&log);
             return Ok(outcome);
         }
         time("integrate: land", || {
             land(ctx, &dir, &start, &new, &entry.target, record, &spec, args)
         })?;
-        let _ = writeln!(
-            log,
-            "landed {} on {}",
-            &new[..12],
-            landed_ref(&spec, &entry.target, record)
-        );
+        let _ = writeln!(log, "landed {} on {refname}", &new[..12]);
         if spec.mode == IntegrateMode::Push {
             publish(ctx, &spec, &entry.target, record, &msg_path, &mut log)?;
         }
-        let mut outcome = Outcome::passed(IntegrationState::Landed, log, Some(new), &spec);
+        let mut outcome = Outcome::passed(IntegrationState::Landed, log.clone(), Some(new), &spec);
         outcome.commits = commits;
+        outcome.notes = notes_of(&log);
         Ok(outcome)
-    })();
+    })(&mut scratch);
     // Reuse only a checkout that holds exactly what just landed on the
     // target, and only in commit mode, where that is the target's head.
     let reusable = !ran
@@ -1349,6 +1645,25 @@ fn attempt(
         scratch.remove()?;
     }
     result
+}
+
+/// Makes the checkout's tree consistent (sidecars, ADR 0054) and runs the
+/// test gate; an [`Outcome`] if the gate stopped the request.
+fn finish_tree(
+    ctx: &Ctx,
+    head: &CommitId,
+    dir: &Path,
+    spec: &IntegrateSpec,
+    diffs: &[FileDiff],
+    ran: &mut bool,
+    log: &mut String,
+) -> anyhow::Result<Option<Outcome>> {
+    drop_sidecars(dir, spec, diffs, log)?;
+    if spec.test.is_some() && !*ran {
+        link_layers(ctx, head, dir)?;
+        *ran = true;
+    }
+    gate(ctx, dir, &gate_shell(spec)?, spec, log)
 }
 
 fn landed_ref(spec: &IntegrateSpec, target: &str, record: &GraftRecord) -> String {
@@ -1420,6 +1735,78 @@ fn publish(
     Ok(())
 }
 
+/// The paths of `dir`'s changes, staged or not, and with `untracked` its
+/// untracked files too.
+fn dirty_paths(dir: &Path, untracked: bool) -> anyhow::Result<Vec<PathBuf>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "status",
+            "--porcelain",
+            "-z",
+            if untracked {
+                "--untracked-files=all"
+            } else {
+                "--untracked-files=no"
+            },
+            "--no-renames",
+        ])
+        .output()
+        .context("running git status")?;
+    if !out.status.success() {
+        bail!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    // Porcelain -z: `XY <path>` records, NUL-terminated.
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|r| r.len() > 3)
+        .map(|r| PathBuf::from(OsStr::from_bytes(&r[3..])))
+        .collect())
+}
+
+/// The paths landing `new` on `head` would write in Root: `dir` is a
+/// checkout that holds both commits.
+fn landing_paths(dir: &Path, head: &str, new: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["diff", "--name-only", "-z", "--no-renames", head, new])
+        .output()
+        .context("running git diff")?;
+    if !out.status.success() {
+        bail!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| PathBuf::from(OsStr::from_bytes(p)))
+        .collect())
+}
+
+/// The paths Root has changed that landing `new` would overwrite: exactly
+/// the paths `--allow-dirty` refuses on.
+fn dirty_overlap(root: &Path, dir: &Path, head: &str, new: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let landing: HashSet<PathBuf> = landing_paths(dir, head, new)?.into_iter().collect();
+    // Untracked files count here too: the fast-forward leaves them alone
+    // unless it lands that very path, which would overwrite one.
+    let mut overlap: Vec<PathBuf> = dirty_paths(root, true)?
+        .into_iter()
+        .filter(|p| landing.contains(p))
+        .collect();
+    overlap.sort();
+    overlap.dedup();
+    Ok(overlap)
+}
+
 /// Why landing on `target`, which Root has checked out, is refused: Root's
 /// working tree would fall behind (no `--update-checkout`), or has
 /// changes so it cannot be fast-forwarded. Checked before any work and
@@ -1446,19 +1833,66 @@ fn checkout_refusal(
     }
     // Untracked files are left alone by a fast-forward, so only tracked
     // changes stop it.
-    let dirty = git(root, &["status", "--porcelain", "--untracked-files=no"])?;
-    if !dirty.is_empty() {
-        return Ok(Some(
-            Outcome::stop(
-                IntegrationState::Failed,
-                format!(
-                    "Root's working tree has changes, so it cannot be fast-forwarded:\n{dirty}"
-                ),
-            )
-            .with_code("root_not_clean"),
-        ));
+    let dirty = dirty_paths(root, false)?;
+    if dirty.is_empty() || args.allow_dirty {
+        return Ok(None);
     }
-    Ok(None)
+    let listed: Vec<String> = dirty.iter().map(|p| format!("  {}", p.display())).collect();
+    let how = crate::agent::suggest(
+        "pass --allow-dirty to land anyway when none of those files is one being landed, or commit or stash them",
+        "pass allow_dirty: true to land anyway when none of those files is one being landed, or commit or stash them",
+    );
+    Ok(Some(
+        Outcome::stop(
+            IntegrationState::Failed,
+            format!(
+                "Root's working tree has changes, so it cannot be fast-forwarded:\n{}\n{how}",
+                listed.join("\n")
+            ),
+        )
+        .with_code("root_not_clean"),
+    ))
+}
+
+/// The half of [`checkout_refusal`] only the landing commit can answer:
+/// with `--allow-dirty`, Root's changes are allowed past the refusal above
+/// only if none of them is a path this integration writes. They are
+/// otherwise left exactly as they were.
+fn dirty_landing_refusal(
+    ctx: &Ctx,
+    dir: &Path,
+    refname: &str,
+    head: &CommitId,
+    new: &str,
+    args: &IntegrateArgs,
+) -> anyhow::Result<Option<Outcome>> {
+    if !args.allow_dirty || ctx.located.repo.head_ref()?.as_deref() != Some(refname) {
+        return Ok(None);
+    }
+    let root = &ctx.located.record.path;
+    let overlap = dirty_overlap(root, dir, head.as_str(), new)?;
+    if overlap.is_empty() {
+        return Ok(None);
+    }
+    let listed: Vec<String> = overlap
+        .iter()
+        .map(|p| format!("  {}", p.display()))
+        .collect();
+    let how = crate::agent::suggest(
+        "commit or stash those files (or leave them out of the graft), then land again; --allow-dirty never discards or merges Root's uncommitted changes",
+        "commit or stash those files (or leave them out of the graft), then integrate again; allow_dirty never discards or merges Root's uncommitted changes",
+    );
+    Ok(Some(
+        Outcome::stop(
+            IntegrationState::Failed,
+            format!(
+                "Root's uncommitted changes include {} this integration lands, so --allow-dirty cannot fast-forward them without overwriting them:\n{}\n{how}",
+                if overlap.len() == 1 { "a file" } else { "files" },
+                listed.join("\n")
+            ),
+        )
+        .with_code("root_dirty_overlap"),
+    ))
 }
 
 /// [`checkout_refusal`] when `entry` lands on the branch Root has checked
@@ -1728,18 +2162,22 @@ pub(crate) fn integrate(
     Ok((out, code))
 }
 
-/// `graft queue`.
+/// `graft queue`, and `graft queue --prune`.
 pub(crate) fn queue(args: &QueueArgs, env: &Environment) -> anyhow::Result<Output> {
-    let ctx = open(env)?;
-    let all = ctx.located.store.integrations(args.limit)?;
+    let mut ctx = open(env)?;
+    let all = ctx.located.store.all_integrations()?;
     if all.is_empty() {
         return Ok(Output::stdout("The integrate queue is empty.\n".to_owned()));
     }
+    if args.prune {
+        return prune(&mut ctx, args, &all);
+    }
+    let recent = &all[all.len().saturating_sub(args.limit as usize)..];
     let mut s = format!(
         "{:>4}  {:<9} {:<20} {:<20} {:<12} WHEN\n",
         "ID", "STATE", "GRAFT", "TARGET", "COMMIT"
     );
-    for i in &all {
+    for i in recent {
         let state = if i.dry_run && i.state == IntegrationState::Queued {
             "queued*"
         } else {
@@ -1777,6 +2215,80 @@ pub(crate) fn queue(args: &QueueArgs, env: &Environment) -> anyhow::Result<Outpu
     Ok(Output::stdout(s))
 }
 
+/// Why request `i` can never run again, or `None` if it still can (or
+/// already did). A request is dead once the graft it names is gone, or is
+/// no longer live: `graft integrate` refuses a graft that is not live, so
+/// nothing will ever pick the request up.
+fn dead_reason(ctx: &Ctx, i: &Integration) -> anyhow::Result<Option<String>> {
+    if matches!(
+        i.state,
+        IntegrationState::Landed | IntegrationState::Checked
+    ) {
+        return Ok(None);
+    }
+    Ok(match ctx.located.store.graft_by_id(i.graft_id)? {
+        None => Some("its graft no longer exists".to_owned()),
+        Some(r) if r.state != GraftState::Live => {
+            Some(format!("its graft is {}, not live", r.state))
+        }
+        Some(_) => None,
+    })
+}
+
+/// `graft queue --prune`: lists what it removes, then removes it.
+fn prune(ctx: &mut Ctx, args: &QueueArgs, all: &[Integration]) -> anyhow::Result<Output> {
+    let mut chosen = Vec::new();
+    for i in all {
+        let reason = if args.all {
+            "cleared by --all".to_owned()
+        } else {
+            match dead_reason(ctx, i)? {
+                Some(reason) => reason,
+                None => continue,
+            }
+        };
+        chosen.push((i, reason));
+    }
+    let mut s = String::new();
+    let (verb, left) = if args.dry_run {
+        ("would remove", all.len())
+    } else {
+        for (i, _) in &chosen {
+            ctx.located.store.delete_integration(i.id)?;
+        }
+        ("removed", all.len() - chosen.len())
+    };
+    if chosen.is_empty() {
+        let _ = writeln!(
+            s,
+            "Nothing to prune: no request's graft is gone or no longer live; {} in the queue.",
+            crate::grafts::plural(all.len(), "request", "requests")
+        );
+        return Ok(Output::stdout(s));
+    }
+    let _ = writeln!(
+        s,
+        "{verb} {}:",
+        crate::grafts::plural(chosen.len(), "request", "requests")
+    );
+    for (i, reason) in &chosen {
+        let _ = writeln!(
+            s,
+            "{:>4}  {:<9} {:<20} {:<20} {reason}",
+            i.id,
+            i.state.as_str(),
+            i.graft_name,
+            i.target
+        );
+    }
+    let _ = writeln!(
+        s,
+        "{} left in the queue.",
+        crate::grafts::plural(left, "request", "requests")
+    );
+    Ok(Output::stdout(s))
+}
+
 /// The files `range` changed in Root (paths relative to the top level).
 fn changed_in_root(root: &Path, from: &CommitId, to: &CommitId) -> anyhow::Result<Vec<PathBuf>> {
     let out = Command::new("git")
@@ -1806,8 +2318,156 @@ fn changed_in_root(root: &Path, from: &CommitId, to: &CommitId) -> anyhow::Resul
         .collect())
 }
 
+/// One line about a delete/modify the merge resolved by keeping the
+/// change, for a rebase (ADR 0054).
+fn kept_line(path: &Path, side: DeletedIn) -> String {
+    format!(
+        "kept {}: {}; {}",
+        path.display(),
+        side.describe(),
+        match side {
+            DeletedIn::Graft => "the graft has Root's version",
+            DeletedIn::Root => "the graft keeps its version",
+        }
+    )
+}
+
+/// One line about a sidecar a rebase's deletions leave behind, named by
+/// what was done with it (ADR 0054).
+fn sidecar_line(policy: SidecarPolicy, sidecar: &Path, file: &Path) -> String {
+    match policy {
+        SidecarPolicy::Drop => format!(
+            "sidecar dropped with {}: {}",
+            file.display(),
+            sidecar.display()
+        ),
+        SidecarPolicy::Report => format!(
+            "sidecar left behind by {}: {} ([integrate] sidecars = \"report\")",
+            file.display(),
+            sidecar.display()
+        ),
+    }
+}
+
+/// The sidecars a rebase of `record` onto `head` leaves stale in `view`:
+/// the files the graft's own deletions and Root's deletions leave behind.
+fn rebase_sidecars(
+    located: &graft_store::registry::Located,
+    record: &GraftRecord,
+    head: &CommitId,
+    diffs: &[FileDiff],
+    view: &Path,
+) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
+    let mut deleted: std::collections::BTreeSet<PathBuf> = diffs
+        .iter()
+        .filter(|d| d.new.is_none())
+        .map(|d| d.change.path.clone())
+        .collect();
+    let changed: std::collections::BTreeSet<PathBuf> =
+        diffs.iter().map(|d| d.change.path.clone()).collect();
+    for path in changed_in_root(&located.record.path, &record.base_commit, head)? {
+        if !changed.contains(&path) && !located.repo.tree_has(head, &path)? {
+            deleted.insert(path);
+        }
+    }
+    Ok(crate::sidecars::left_behind(
+        view,
+        &deleted,
+        &changed,
+        |_| true,
+    ))
+}
+
+/// Drops the sidecars a git-backed rebase's deletions leave behind in
+/// `dir`, only ever a file the index tracks, and says so in `notes`
+/// (ADR 0054).
+fn rebase_drop_sidecars(
+    dir: &Path,
+    policy: SidecarPolicy,
+    root_deleted: &std::collections::BTreeSet<PathBuf>,
+    diffs: &[FileDiff],
+    notes: &mut Vec<String>,
+) -> anyhow::Result<()> {
+    let tracked = tracked_files(dir)?;
+    let mut deleted = root_deleted.clone();
+    for d in diffs {
+        if std::fs::symlink_metadata(dir.join(&d.change.path)).is_err() {
+            deleted.insert(d.change.path.clone());
+        }
+    }
+    let changed: std::collections::BTreeSet<PathBuf> =
+        diffs.iter().map(|d| d.change.path.clone()).collect();
+    for (sidecar, file) in
+        crate::sidecars::left_behind(dir, &deleted, &changed, |p| tracked.contains(p))
+    {
+        notes.push(sidecar_line(policy, &sidecar, &file));
+        if policy == SidecarPolicy::Drop {
+            match std::fs::remove_file(dir.join(&sidecar)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(e).with_context(|| format!("removing {}", sidecar.display()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes what a rebase did to files besides moving the graft: the
+/// delete/modify files it kept, the sidecars it dropped, and any conflict
+/// left to resolve.
+fn rebase_notes(out: &mut Output, notes: &[String]) {
+    let (kept, rest): (Vec<_>, Vec<_>) = notes.iter().partition(|n| n.starts_with("kept "));
+    let (sidecars, conflicts): (Vec<_>, Vec<_>) =
+        rest.into_iter().partition(|n| n.starts_with("sidecar "));
+    if !kept.is_empty() {
+        let _ = writeln!(out.stdout, "Kept (a change wins over a deletion):");
+        for k in kept {
+            let _ = writeln!(out.stdout, "  {k}");
+        }
+    }
+    if !sidecars.is_empty() {
+        let _ = writeln!(out.stdout, "Sidecars:");
+        for s in sidecars {
+            let _ = writeln!(out.stdout, "  {s}");
+        }
+    }
+    if !conflicts.is_empty() {
+        let _ = writeln!(
+            out.stdout,
+            "Conflicts to resolve in the graft (marked with <<<<<<<):"
+        );
+        for c in conflicts {
+            let _ = writeln!(out.stdout, "  {c}");
+        }
+    }
+}
+
+/// The files `dir`'s git index tracks, relative to its top level.
+fn tracked_files(dir: &Path) -> anyhow::Result<std::collections::BTreeSet<PathBuf>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["ls-files", "-z"])
+        .output()
+        .context("running git ls-files")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "git ls-files failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| graft_core::path_from_bytes(p.to_vec()))
+        .collect())
+}
+
 /// Each file `diffs` changed, merged against `head`, as it should be after
-/// a rebase; and the conflicts, for people.
+/// a rebase; and what to tell people about it: kept delete/modify files
+/// and the conflicts that remain.
 fn rebased_files(
     ctx: &Ctx,
     record: &GraftRecord,
@@ -1820,7 +2480,7 @@ fn rebased_files(
     std::fs::create_dir_all(&scratch)?;
     let merger = Merger::detect();
     let mut files = Vec::new();
-    let mut conflicts = Vec::new();
+    let mut notes = Vec::new();
     for d in diffs {
         let path = graft_core::path_to_bytes(&d.change.path);
         let ours = ctx.located.repo.read_file_at(head, &d.change.path)?;
@@ -1831,7 +2491,7 @@ fn rebased_files(
         };
         let contents = if link {
             if ours.as_deref() != d.old.as_deref() && ours.as_deref() != d.new.as_deref() {
-                conflicts.push(format!(
+                notes.push(format!(
                     "{}: a symlink changed in both Root and the graft (the graft's is kept)",
                     d.change.path.display()
                 ));
@@ -1846,8 +2506,12 @@ fn rebased_files(
                 &scratch,
             )? {
                 Merged::Clean { contents, .. } => contents,
+                Merged::Kept { contents, side } => {
+                    notes.push(kept_line(&d.change.path, side));
+                    Some(contents)
+                }
                 Merged::Conflict { markers, reason } => {
-                    conflicts.push(format!("{}: {reason}", d.change.path.display()));
+                    notes.push(format!("{}: {reason}", d.change.path.display()));
                     markers.or_else(|| d.new.clone())
                 }
             }
@@ -1859,7 +2523,7 @@ fn rebased_files(
             mode,
         });
     }
-    Ok((files, conflicts))
+    Ok((files, notes))
 }
 
 /// `graft rebase` of a virtual graft: its changes are merged against the
@@ -1869,6 +2533,7 @@ fn rebase_virtual(
     record: &GraftRecord,
     target: &str,
     head: &CommitId,
+    sidecars: SidecarPolicy,
 ) -> anyhow::Result<Output> {
     let name = &record.name;
     let mut out = Output::default();
@@ -1882,7 +2547,21 @@ fn rebase_virtual(
         client.sync(&root_id, name)?;
     }
     let diffs = changes(ctx, record, &mut out)?;
-    let (files, conflicts) = rebased_files(ctx, record, head, &diffs)?;
+    let (mut files, mut notes) = rebased_files(ctx, record, head, &diffs)?;
+    // Read beside the old view, which is still mounted: the files this
+    // rebase's deletions leave behind (ADR 0054).
+    let view = ctx.backend.path(&record.name);
+    for (sidecar, file) in rebase_sidecars(&ctx.located, record, head, &diffs, &view)? {
+        notes.push(sidecar_line(sidecars, &sidecar, &file));
+        if sidecars == SidecarPolicy::Drop {
+            files.push(graft_fs::RebasedFile {
+                path: graft_core::path_to_bytes(&sidecar),
+                contents: None,
+                link: false,
+                mode: 0o644,
+            });
+        }
+    }
     // The old view must go before the delta changes under it.
     let unmounted = client.unmount(&root_id, name)?;
     if unmounted.lazy {
@@ -1921,15 +2600,7 @@ fn rebase_virtual(
         "Rebased graft {name} onto {target} ({})",
         head.short(7)
     );
-    if !conflicts.is_empty() {
-        let _ = writeln!(
-            out.stdout,
-            "Conflicts to resolve in the graft (marked with <<<<<<<):"
-        );
-        for c in conflicts {
-            let _ = writeln!(out.stdout, "  {c}");
-        }
-    }
+    rebase_notes(&mut out, &notes);
     Ok(out)
 }
 
@@ -1952,8 +2623,9 @@ pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Out
             head.short(7)
         )));
     }
+    let sidecars = spec_at(&ctx.located.repo, &head)?.sidecars;
     if record.backend.is_virtual() {
-        return rebase_virtual(&mut ctx, &record, &target, &head);
+        return rebase_virtual(&mut ctx, &record, &target, &head, sidecars);
     }
     let mut out = Output::default();
     let dir = ctx.backend.path(&name);
@@ -1963,6 +2635,7 @@ pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Out
     // First bring every file Root changed and the graft did not to the new
     // head, then merge the graft's own changes over the new head's files.
     let mut from_head = Vec::new();
+    let mut root_deleted = std::collections::BTreeSet::new();
     for path in changed_in_root(&ctx.located.record.path, &record.base_commit, &head)? {
         if touched.contains(&path) {
             continue;
@@ -1971,6 +2644,7 @@ pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Out
             from_head.push(path);
         } else {
             write_entry(&dir.join(&path), None, false)?;
+            root_deleted.insert(path);
         }
     }
     // git checks them out with their modes, symlinks and filters.
@@ -1983,7 +2657,7 @@ pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Out
     let scratch = ctx.root_dir().join("integrate");
     std::fs::create_dir_all(&scratch)?;
     let merger = Merger::detect();
-    let mut conflicts = Vec::new();
+    let mut notes = Vec::new();
     for d in &diffs {
         let ours = ctx.located.repo.read_file_at(&head, &d.change.path)?;
         let result = merger.merge(
@@ -2001,14 +2675,19 @@ pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Out
             Merged::Clean { contents: None, .. } => {
                 let _ = std::fs::remove_file(&target_path);
             }
+            Merged::Kept { contents, side } => {
+                std::fs::write(&target_path, contents)?;
+                notes.push(kept_line(&d.change.path, side));
+            }
             Merged::Conflict { markers, reason } => {
                 if let Some(m) = markers {
                     std::fs::write(&target_path, m)?;
                 }
-                conflicts.push(format!("{}: {reason}", d.change.path.display()));
+                notes.push(format!("{}: {reason}", d.change.path.display()));
             }
         }
     }
+    rebase_drop_sidecars(&dir, sidecars, &root_deleted, &diffs, &mut notes)?;
     // Move the graft's git state and record to the new base.
     git(&dir, &["reset", "-q", "--mixed", head.as_str()])?;
     ctx.located.repo.pin(record.id, &head, &name)?;
@@ -2018,15 +2697,7 @@ pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Out
         "Rebased graft {name} onto {target} ({})",
         head.short(7)
     );
-    if !conflicts.is_empty() {
-        let _ = writeln!(
-            out.stdout,
-            "Conflicts to resolve in the graft (marked with <<<<<<<):"
-        );
-        for c in conflicts {
-            let _ = writeln!(out.stdout, "  {c}");
-        }
-    }
+    rebase_notes(&mut out, &notes);
     Ok(out)
 }
 

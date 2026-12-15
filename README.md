@@ -160,11 +160,25 @@ every file that would conflict — between two grafts, or with Root.
 
 Land finished grafts as ordinary git history: `graft integrate a b` merges
 each graft onto the target's head in a scratch checkout (line merge, then
-[Mergiraf](https://mergiraf.org) when it is installed), runs the
+[Mergiraf](https://mergiraf.org) when it is installed), warns by name when
+a landing would drop changes the target made since the graft's base, runs the
 `[integrate] test` gate, and commits only if it passes. Before landing it flags live grafts
-that overlap the ones it lands, as Radar sees them. `graft queue` shows
+<<<<<<< HEAD
+that overlap the ones it lands, as Radar sees them. A file one thread
+deleted and another changed lands with the change rather than stopping the
+queue, and a deletion takes the files named after it (a Godot `.uid`, a
+Unity `.meta`) so no landed tree points at a file that is gone; both are
+reported in the landing's output. `graft queue` shows
 what landed and why anything stopped; `graft rebase b` brings a live graft
 up to date.
+=======
+that overlap the ones it lands, as Radar sees them. With `--update-checkout`
+Root's own branch is fast-forwarded too, and `--allow-dirty` lets another
+thread's uncommitted work stay in Root as long as it is not in the files
+being landed. `graft queue` shows what landed and why anything stopped;
+`graft queue --prune` lists the requests that can never run again and
+removes them. `graft rebase b` brings a live graft up to date.
+>>>>>>> origin/main
 
 Split a task before agents start: `graft plan task.md` reads the files and
 symbols the task names, partitions them along the code's dependency graph

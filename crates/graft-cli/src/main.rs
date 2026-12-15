@@ -25,6 +25,7 @@ mod rings;
 mod root;
 mod run;
 mod shell;
+mod sidecars;
 mod stats;
 mod telemetry;
 mod timing;
@@ -134,6 +135,15 @@ docs/blueprint.md.",
     )]
     Integrate(integrate::IntegrateArgs),
     /// Show the integrate queue: what landed, what is waiting, what stopped.
+    #[command(
+        long_about = "Show the integrate queue: what landed, what is waiting, what stopped
+
+A request that can never run again — its graft was pruned, or is no longer
+live, so `graft integrate` would refuse it — stays in the queue until it is
+removed. `--prune` lists those requests, then removes them; landed requests
+stay unless `--all` is given. `--dry-run` lists them and removes nothing.",
+        after_help = "Examples:\n  graft queue --verbose\n  graft queue --prune --dry-run\n  graft queue --prune --all"
+    )]
     Queue(integrate::QueueArgs),
     /// Move a graft onto Root's current head, merging its changes.
     Rebase(integrate::RebaseArgs),

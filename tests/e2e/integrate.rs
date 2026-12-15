@@ -1450,7 +1450,9 @@ fn a_reordering_conflict_is_resolved_structurally() {
             .unwrap();
         let stdout = String::from_utf8_lossy(&o.stdout);
         assert!(
-            stdout.contains("conflict b → land") && stdout.contains("Mergiraf is not installed"),
+            stdout.contains("conflict b → land")
+                && stdout.contains("src/config.rs: conflicts a line merge could not resolve")
+                && stdout.contains("Mergiraf is not installed"),
             "{stdout}"
         );
         return;
@@ -1483,6 +1485,137 @@ fn the_resolver_hook_settles_conflicts() {
     let report = f.ok(&["integrate", "b", "--onto", "land"]);
     assert!(report.contains("landed   b → land"), "{report}");
     assert_eq!(out(f.repo.path(), &["show", "land:v.txt"]), "3\n");
+}
+
+/// A graft whose commits only conflict one at a time merges cleanly as a
+/// whole, as `git merge` of its tip would: integrate lands it instead of
+/// reporting a conflict no merge has.
+#[test]
+fn integrate_lands_a_change_whose_history_replay_conflicts_alone() {
+    let f = Fixture::new("", &[("value", "base\n")]);
+    let dir = f.new_graft("history");
+    std::fs::write(dir.join("value"), "parked\n").unwrap();
+    git(&dir, &["commit", "-qam", "wip: park the value"]);
+    std::fs::write(dir.join("value"), "settled\n").unwrap();
+    git(&dir, &["commit", "-qam", "feat: settle the value"]);
+    let other = f.new_graft("other");
+    std::fs::write(other.join("value"), "settled\n").unwrap();
+    f.ok(&["integrate", "other", "--onto", "land"]);
+    let report = f.ok(&["integrate", "history", "--onto", "land"]);
+    assert!(report.contains("landed   history → land"), "{report}");
+    assert!(!report.contains("conflicts:"), "{report}");
+    assert_eq!(out(f.repo.path(), &["show", "land:value"]), "settled\n");
+    assert!(
+        f.ok(&["queue", "--verbose"])
+            .contains("one at a time conflicted (at "),
+        "the fallback is not recorded"
+    );
+}
+
+/// A conflict's reason says what happened; Mergiraf is named only as a
+/// missing tool, never as the cause of the conflict.
+#[test]
+fn integrate_conflicts_do_not_blame_a_missing_tool() {
+    let f = Fixture::new("", &[("v.txt", "1\n")]);
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    std::fs::write(a.join("v.txt"), "2\n").unwrap();
+    std::fs::write(b.join("v.txt"), "3\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    let o = f
+        .cmd()
+        .args(["integrate", "b", "--onto", "land"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let listed = stdout
+        .lines()
+        .find(|l| l.contains("v.txt: "))
+        .unwrap_or_default()
+        .to_owned();
+    // What happened, in one of two forms depending on whether Mergiraf was
+    // there to try the file; never a claim that something is missing.
+    assert!(
+        listed.contains("conflicts a line merge could not resolve")
+            || listed.contains("conflicts neither a line merge nor Mergiraf resolved"),
+        "{stdout}"
+    );
+    assert!(!listed.contains("is not installed"), "{listed}");
+    let installed = graft_integrate::Merger::detect().mergiraf().is_some();
+    // A note when nothing could try it, and never a claim it is missing
+    // when it is there.
+    assert_eq!(
+        stdout.contains("Mergiraf is not installed"),
+        !installed,
+        "{stdout}"
+    );
+    assert!(!stderr.contains("Mergiraf is not installed"), "{stderr}");
+}
+
+/// A resolver that keeps the graft's side drops changes the target made
+/// since the graft's base: integrate says so, naming the files, and lands
+/// what the merge produced.
+#[test]
+fn integrate_warns_when_it_drops_newer_changes_on_the_target() {
+    let resolver = "[integrate]\nresolver = \"sh resolve.sh\"\n";
+    let script = "for f in $GRAFT_CONFLICTS; do sed -e '/^<<<<<<< /,/^=======$/d' -e '/^>>>>>>> /d' \"$f\" > \"$f.new\" && mv \"$f.new\" \"$f\"; done\n";
+    let f = Fixture::new(resolver, &[("resolve.sh", script), ("v.txt", "one\ntwo\n")]);
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    std::fs::write(a.join("v.txt"), "one changed\ntwo\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    std::fs::write(b.join("v.txt"), "one\ntwo changed\n").unwrap();
+    let o = f
+        .cmd()
+        .args(["integrate", "b", "--onto", "land"])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        stderr.contains("your branch is behind shared files you touch") && stderr.contains("v.txt"),
+        "{stderr}"
+    );
+    // The warning does not change what lands.
+    assert_eq!(
+        out(f.repo.path(), &["show", "land:v.txt"]),
+        "one\ntwo changed\n"
+    );
+    assert!(
+        f.ok(&["queue", "--verbose"])
+            .contains("shared files you touch")
+    );
+    f.assert_root_clean();
+}
+
+/// A merge that keeps the target's newer changes warns about nothing.
+#[test]
+fn integrate_keeps_quiet_when_the_merge_keeps_the_targets_changes() {
+    let f = Fixture::new("", &[("v.txt", "one\ntwo\nthree\n")]);
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    std::fs::write(a.join("v.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    std::fs::write(b.join("v.txt"), "zero\none\ntwo\nthree\n").unwrap();
+    let o = f
+        .cmd()
+        .args(["integrate", "b", "--onto", "land"])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(!stderr.contains("shared files you touch"), "{stderr}");
+    assert_eq!(
+        out(f.repo.path(), &["show", "land:v.txt"]),
+        "zero\none\ntwo\nthree\nfour\n"
+    );
 }
 
 #[test]
@@ -1823,4 +1956,403 @@ fn integrate_flags_overlapping_live_grafts() {
     assert!(!String::from_utf8_lossy(&out.stderr).contains("radar:"));
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["radar"], serde_json::json!([]), "{json}");
+}
+
+#[test]
+fn a_deletion_in_the_graft_loses_to_a_change_in_root() {
+    let f = Fixture::new("", &[("f.txt", "base\n")]);
+    let deleter = f.new_graft("deleter");
+    std::fs::remove_file(deleter.join("f.txt")).unwrap();
+    let changer = f.new_graft("changer");
+    std::fs::write(changer.join("f.txt"), "root changed\n").unwrap();
+    f.ok(&["integrate", "changer", "--onto", "land"]);
+    let report = f.ok(&["integrate", "deleter", "--onto", "land"]);
+    assert!(
+        report.contains("kept f.txt: deleted in the graft, changed in Root"),
+        "{report}"
+    );
+    assert!(
+        report.contains("a change wins over a deletion"),
+        "the rule is stated: {report}"
+    );
+    assert_eq!(
+        out(f.repo.path(), &["show", "land:f.txt"]),
+        "root changed\n"
+    );
+    let queue = f.ok(&["queue", "--verbose"]);
+    assert!(
+        queue.contains("kept f.txt: deleted in the graft, changed in Root"),
+        "{queue}"
+    );
+    f.assert_root_clean();
+}
+
+#[test]
+fn a_change_in_the_graft_survives_a_deletion_in_root() {
+    let f = Fixture::new("", &[("f.txt", "base\n")]);
+    let changer = f.new_graft("changer");
+    std::fs::write(changer.join("f.txt"), "graft changed\n").unwrap();
+    let deleter = f.new_graft("deleter");
+    std::fs::remove_file(deleter.join("f.txt")).unwrap();
+    f.ok(&["integrate", "deleter", "--onto", "land"]);
+    let report = f.ok(&["integrate", "changer", "--onto", "land"]);
+    assert!(
+        report.contains("kept f.txt: deleted in Root, changed in the graft"),
+        "{report}"
+    );
+    assert_eq!(
+        out(f.repo.path(), &["show", "land:f.txt"]),
+        "graft changed\n"
+    );
+    f.assert_root_clean();
+}
+
+/// Deletes only the script, leaving its sidecar: the landing must not leave
+/// `game/foo.gd.uid` pointing at a file that is gone.
+#[test]
+fn a_landed_deletion_drops_the_sidecars_it_leaves_behind() {
+    for committed in [false, true] {
+        let f = Fixture::new(
+            "",
+            &[
+                ("game/foo.gd", "extends Node\n"),
+                ("game/foo.gd.uid", "uid://abc\n"),
+                ("game/bar.gd", "extends Node\n"),
+            ],
+        );
+        let editor = f.new_graft("editor");
+        std::fs::remove_file(editor.join("game/foo.gd")).unwrap();
+        if committed {
+            git(&editor, &["rm", "-q", "--cached", "game/foo.gd"]);
+            git(&editor, &["add", "-A"]);
+            git(&editor, &["commit", "-qm", "chore: drop foo.gd"]);
+        }
+        let report = f.ok(&["integrate", "editor", "--onto", "land"]);
+        assert!(
+            report.contains("sidecar dropped with game/foo.gd: game/foo.gd.uid"),
+            "{report}"
+        );
+        let tree = out(f.repo.path(), &["ls-tree", "-r", "--name-only", "land"]);
+        assert!(!tree.contains("foo.gd"), "{tree}");
+        assert!(tree.contains("game/bar.gd\n"), "{tree}");
+        f.assert_root_clean();
+    }
+}
+
+#[test]
+fn sidecars_report_keeps_them_and_names_the_setting() {
+    let f = Fixture::new(
+        "[integrate]\nsidecars = \"report\"\n",
+        &[
+            ("game/foo.gd", "extends Node\n"),
+            ("game/foo.gd.uid", "uid://abc\n"),
+        ],
+    );
+    let editor = f.new_graft("editor");
+    std::fs::remove_file(editor.join("game/foo.gd")).unwrap();
+    let report = f.ok(&["integrate", "editor", "--onto", "land"]);
+    assert!(
+        report.contains("sidecar left behind by game/foo.gd: game/foo.gd.uid"),
+        "{report}"
+    );
+    let tree = out(f.repo.path(), &["ls-tree", "-r", "--name-only", "land"]);
+    assert!(tree.contains("game/foo.gd.uid\n"), "{tree}");
+}
+
+#[test]
+fn a_sidecar_the_graft_changed_stays() {
+    let f = Fixture::new(
+        "",
+        &[
+            ("game/foo.gd", "extends Node\n"),
+            ("game/foo.gd.uid", "uid://abc\n"),
+        ],
+    );
+    let editor = f.new_graft("editor");
+    std::fs::remove_file(editor.join("game/foo.gd")).unwrap();
+    std::fs::write(editor.join("game/foo.gd.uid"), "uid://kept\n").unwrap();
+    f.ok(&["integrate", "editor", "--onto", "land"]);
+    assert_eq!(
+        out(f.repo.path(), &["show", "land:game/foo.gd.uid"]),
+        "uid://kept\n"
+    );
+}
+
+/// The rows `graft queue` prints, as (state, graft) pairs.
+fn queue_rows(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            words.next()?.parse::<u64>().ok()?;
+            let state = words.next()?.to_owned();
+            let graft = words.next()?.to_owned();
+            Some((state, graft))
+        })
+        .collect()
+}
+
+/// Field report (Andre, 2026-12-15): `graft integrate --update-checkout`
+/// refused while Root had any uncommitted file, even one no other thread
+/// had touched. Root's edits outside the files being landed are allowed
+/// with `--allow-dirty`, and are left exactly as they were.
+#[test]
+fn allow_dirty_lands_when_root_changes_are_outside_the_landed_files() {
+    let f = Fixture::new("", &[("x.txt", "x\n"), ("sibling.txt", "sibling\n")]);
+    let a = f.new_graft("a");
+    std::fs::write(a.join("x.txt"), "graft x\n").unwrap();
+    std::fs::write(
+        f.repo.path().join("sibling.txt"),
+        "uncommitted work from another thread\n",
+    )
+    .unwrap();
+    let before = f.rev("main");
+
+    // Without the flag the refusal names the file and says how to proceed.
+    let o = f
+        .cmd()
+        .args([
+            "integrate",
+            "a",
+            "--onto",
+            "main",
+            "--update-checkout",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(json["results"][0]["code"], "root_not_clean", "{json}");
+    let output = json["results"][0]["output"].as_str().unwrap();
+    assert!(output.contains("sibling.txt"), "{output}");
+    assert!(output.contains("--allow-dirty"), "{output}");
+    assert_eq!(f.rev("main"), before);
+
+    f.ok(&[
+        "integrate",
+        "a",
+        "--onto",
+        "main",
+        "--update-checkout",
+        "--allow-dirty",
+    ]);
+    assert_eq!(
+        std::fs::read_to_string(f.repo.path().join("x.txt")).unwrap(),
+        "graft x\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.path().join("sibling.txt")).unwrap(),
+        "uncommitted work from another thread\n",
+        "Root's own edit was discarded or overwritten"
+    );
+    assert_eq!(
+        out(f.repo.path(), &["status", "--porcelain"]),
+        " M sibling.txt\n"
+    );
+    assert_eq!(out(f.repo.path(), &["show", "main:x.txt"]), "graft x\n");
+}
+
+/// `--allow-dirty` never overwrites Root's uncommitted work: a path the
+/// integration lands is refused, named, and nothing moves.
+#[test]
+fn allow_dirty_refuses_changes_that_overlap_the_landing() {
+    let f = Fixture::new("", &[("x.txt", "x\n")]);
+    let a = f.new_graft("a");
+    std::fs::write(a.join("x.txt"), "graft x\n").unwrap();
+    std::fs::write(f.repo.path().join("x.txt"), "local edit\n").unwrap();
+    let before = f.rev("main");
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let mut args = vec![
+            "integrate",
+            "a",
+            "--onto",
+            "main",
+            "--update-checkout",
+            "--allow-dirty",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let o = f.cmd().args(&args).output().unwrap();
+        assert!(!o.status.success(), "a dry run mispredicted the refusal");
+        let json: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(json["results"][0]["code"], "root_dirty_overlap", "{json}");
+        let output = json["results"][0]["output"].as_str().unwrap();
+        assert!(output.contains("  x.txt"), "{output}");
+        assert!(output.contains("without overwriting them"), "{output}");
+        assert_eq!(f.rev("main"), before);
+        assert_eq!(
+            std::fs::read_to_string(f.repo.path().join("x.txt")).unwrap(),
+            "local edit\n"
+        );
+    }
+}
+
+/// An untracked file Root holds where the integration adds one: the
+/// fast-forward would overwrite it, so even `--allow-dirty` refuses.
+#[test]
+fn allow_dirty_refuses_an_untracked_file_the_landing_would_overwrite() {
+    let f = Fixture::new("", &[("x.txt", "x\n")]);
+    let a = f.new_graft("a");
+    std::fs::write(a.join("added.txt"), "from the graft\n").unwrap();
+    std::fs::write(
+        f.repo.path().join("added.txt"),
+        "someone's untracked work\n",
+    )
+    .unwrap();
+    let before = f.rev("main");
+    let o = f
+        .cmd()
+        .args([
+            "integrate",
+            "a",
+            "--onto",
+            "main",
+            "--update-checkout",
+            "--allow-dirty",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(json["results"][0]["code"], "root_dirty_overlap", "{json}");
+    assert!(
+        json["results"][0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("added.txt"),
+        "{json}"
+    );
+    assert_eq!(f.rev("main"), before);
+    assert_eq!(
+        std::fs::read_to_string(f.repo.path().join("added.txt")).unwrap(),
+        "someone's untracked work\n"
+    );
+}
+
+#[test]
+fn rebasing_drops_the_sidecars_of_the_files_it_deletes() {
+    let f = Fixture::new(
+        "",
+        &[
+            ("game/bar.gd", "extends Node\n"),
+            ("game/bar.gd.uid", "uid://def\n"),
+            ("f.txt", "base\n"),
+        ],
+    );
+    let worker = f.new_graft("worker");
+    std::fs::remove_file(worker.join("game/bar.gd")).unwrap();
+    let other = f.new_graft("other");
+    std::fs::write(other.join("f.txt"), "landed\n").unwrap();
+    f.ok(&["integrate", "other", "--onto", "land"]);
+    let report = f.ok(&["rebase", "worker", "--onto", "land"]);
+    assert!(
+        report.contains("sidecar dropped with game/bar.gd: game/bar.gd.uid"),
+        "{report}"
+    );
+    assert!(
+        !worker.join("game/bar.gd.uid").exists(),
+        "the graft still has the stale sidecar"
+    );
+    let status = f.ok(&["status", "worker"]);
+    assert!(status.contains("D game/bar.gd.uid"), "{status}");
+}
+
+#[test]
+fn a_rebase_keeps_the_file_a_graft_deleted_but_root_changed() {
+    let f = Fixture::new("", &[("f.txt", "base\n")]);
+    let worker = f.new_graft("worker");
+    std::fs::remove_file(worker.join("f.txt")).unwrap();
+    let other = f.new_graft("other");
+    std::fs::write(other.join("f.txt"), "root changed\n").unwrap();
+    f.ok(&["integrate", "other", "--onto", "land"]);
+    let report = f.ok(&["rebase", "worker", "--onto", "land"]);
+    assert!(
+        report.contains("Kept (a change wins over a deletion):"),
+        "{report}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(worker.join("f.txt")).unwrap(),
+        "root changed\n"
+    );
+}
+
+#[test]
+fn allow_dirty_needs_update_checkout() {
+    let f = Fixture::new("", &[("x.txt", "x\n")]);
+    let _ = f.new_graft("a");
+    f.cmd()
+        .args(["integrate", "a", "--onto", "main", "--allow-dirty"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--update-checkout"));
+}
+
+/// Field report (Andre, 2026-12-15): dead conflict requests accumulated in
+/// the queue with no way to remove them. `graft queue --prune` lists the
+/// requests that can never run again, then removes them, and keeps every
+/// request that still can.
+#[test]
+fn queue_prune_removes_only_requests_that_cannot_run() {
+    let f = Fixture::new(GATE, &[("check.sh", CHECK), ("src/a.txt", "a\n")]);
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    let c = f.new_graft("c");
+    std::fs::write(a.join("src/a.txt"), "a changed\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    // Two grafts stopped by the gate stay live: their requests can still run.
+    for g in [&b, &c] {
+        std::fs::write(g.join("broken"), "oops\n").unwrap();
+        f.cmd()
+            .args([
+                "integrate",
+                g.file_name().unwrap().to_str().unwrap(),
+                "--onto",
+                "land",
+            ])
+            .assert()
+            .failure();
+    }
+    let rows = queue_rows(&f.ok(&["queue"]));
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[0].0, "landed", "{rows:?}");
+
+    // Nothing is dead yet, so --prune leaves the queue alone.
+    let nothing = f.ok(&["queue", "--prune"]);
+    assert!(nothing.contains("Nothing to prune"), "{nothing}");
+    assert_eq!(queue_rows(&f.ok(&["queue"])).len(), 3);
+
+    // Once c is pruned, its request can never run: only that one goes.
+    f.ok(&["prune", "c", "--force"]);
+    let dry = f.ok(&["queue", "--prune", "--dry-run"]);
+    assert!(dry.contains("would remove 1 request"), "{dry}");
+    assert!(dry.contains("its graft no longer exists"), "{dry}");
+    assert_eq!(
+        queue_rows(&f.ok(&["queue"])).len(),
+        3,
+        "a dry run removed a request"
+    );
+    let removed = f.ok(&["queue", "--prune"]);
+    assert!(removed.contains("removed 1 request"), "{removed}");
+    assert!(
+        removed.contains("2 requests left in the queue"),
+        "{removed}"
+    );
+    let rows = queue_rows(&f.ok(&["queue"]));
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|(_, g)| g != "c"), "{rows:?}");
+    assert_eq!(rows[0].0, "landed", "{rows:?}");
+    assert_eq!(rows[1].0, "failed", "{rows:?}");
+
+    // --all clears the landed history too, and only when asked.
+    let dry = f.ok(&["queue", "--prune", "--all", "--dry-run"]);
+    assert!(dry.contains("would remove 2 requests"), "{dry}");
+    assert_eq!(queue_rows(&f.ok(&["queue"])).len(), 2);
+    let cleared = f.ok(&["queue", "--prune", "--all"]);
+    assert!(cleared.contains("removed 2 requests"), "{cleared}");
+    assert_eq!(
+        f.ok(&["queue"]),
+        "The integrate queue is empty.\n",
+        "the queue still has requests"
+    );
 }

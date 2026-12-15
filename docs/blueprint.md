@@ -253,6 +253,7 @@ branch = "main"               # the target, if not Root's current branch
 | `remote` | The remote `push` mode pushes to (default `origin`). |
 | `pr` | With `mode = "push"`, open a pull request (default `false`). |
 | `branch` | The target branch. `--onto` overrides it. |
+| `sidecars` | `drop` (default) or `report`: what a deletion does with the files named after it, like `game/foo.gd.uid` beside a deleted `game/foo.gd` ([ADR 0054](decisions/0054-delete-modify-keeps-the-change.md)). `drop` deletes them with the file and lists them; `report` keeps them and lists them. |
 
 Each run of the gate or resolver is confined to the merged checkout and a
 writable home and temp directory of its own, outside the checkout and
@@ -274,5 +275,46 @@ Each file the graft changed is merged in turn: the side that changed it
 wins, then `git merge-file`, then Mergiraf (`$GRAFT_MERGIRAF` or
 `mergiraf` on `PATH`), then the resolver. Root's checked-out branch is
 only moved with `--update-checkout`, which fast-forwards Root's clean
-working tree.
+working tree. `--allow-dirty` (with `--update-checkout`) fast-forwards it
+while it has uncommitted changes too, but only when none of those paths is
+one the integration lands; those still stop it, named, as
+`root_dirty_overlap`. Root's own edits are never discarded, merged or
+committed ([ADR 0048](decisions/0048-allow-dirty-root-when-paths-are-disjoint.md)).
+
+`graft queue` shows the queue; `graft queue --prune` lists the requests
+that can never run again — their graft is gone, or is no longer live, so
+`graft integrate` would refuse them — and removes them. Landed requests
+stay unless `--all` is given, and `--dry-run` lists what would go
+([ADR 0049](decisions/0049-prune-dead-integrate-requests.md)).
+
+A file one side deleted and the other changed is not a conflict: the
+change wins, in both directions ([ADR
+0054](decisions/0054-delete-modify-keeps-the-change.md)). A file the graft
+deleted that Root changed lands with Root's version, and one Root deleted
+that the graft changed lands with the graft's version; the landing says
+which, and the queue keeps the line. To remove such a file, delete it in a
+graft based on the newer target. A deletion also drops the files named
+after the deleted file (`sidecars`), so a landed tree holds no tracked
+`game/foo.gd.uid` without its `game/foo.gd`.
+
+A conflict names the steps that left it (`conflicts a line merge could not
+resolve`, or `conflicts neither a line merge nor Mergiraf resolved`) and
+never blames a tool that was not tried. When Mergiraf is not installed, a
+conflict adds one note saying so, as a hint rather than a cause
+([ADR 0050](decisions/0050-integrate-diagnostics.md)).
+
+Replaying history one commit at a time can conflict on an intermediate
+commit whose final content merges cleanly — a `wip:` state that a later
+commit settles the same way the target did. That is no conflict of the
+graft, so integrate falls back to landing its changes as one commit and
+says so in the output. With a `resolver` that settles the commit, the
+history is kept instead.
+
+A landing that drops changes the target made since the graft's base — the
+graft was behind the shared files it touches — is reported on stderr,
+naming the graft and the files: `your branch is behind shared files you
+touch: landing graft <name> drops changes <target> made since its base
+<commit> to <paths>`. What
+lands is unchanged; rebase onto the target to pick the changes up, or
+check the merge kept them.
 

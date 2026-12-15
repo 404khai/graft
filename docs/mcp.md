@@ -28,7 +28,8 @@ object ([ADR 0025](decisions/0025-mcp-errors-for-agents.md)):
 | `backend_unsupported` | The graft's backend cannot do this (bud, ring and rewind need a virtual graft). |
 | `work_would_be_lost` | `graft_prune` without `force` on a graft with work neither Root nor any branch has. |
 | `checkout_would_fall_behind` | `graft_integrate` onto the branch Root has checked out, without `update_checkout: true` (a dry run reports it too). |
-| `root_not_clean` | `update_checkout`, but Root has changes to tracked files. |
+| `root_not_clean` | `update_checkout` without `allow_dirty`, and Root has changes to tracked files. |
+| `root_dirty_overlap` | `allow_dirty`, but some of Root's uncommitted changes are files this integration lands; the paths are named and nothing is overwritten. |
 | `conflict`, `gate_failed`, `not_approved`, `nothing_to_integrate`, `claimed` | Why a `graft_integrate` request stopped; each request's code is in the results in `output`, and the call's code is the first one's. |
 | `command_failed` | A `graft_run` command exited non-zero or was killed; the error also carries `exit_code`, `signal`, `stdout`, `stderr`, `duration_ms`. |
 | `fsck_failed` | `graft_fsck` found at least one error; the findings are in `output`. |
