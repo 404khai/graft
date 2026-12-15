@@ -124,12 +124,16 @@ fn spec_at(repo: &Repo, commit: &CommitId) -> anyhow::Result<IntegrateSpec> {
 
 /// The trust hashes of the integrate gate and resolver.
 pub(crate) fn approvals(spec: &IntegrateSpec) -> Vec<(graft_core::CommandHash, String)> {
+    let shell = spec
+        .shell
+        .as_ref()
+        .map_or_else(String::new, |s| format!(" under `{s}`"));
     let mut out = Vec::new();
     if let Some(t) = &spec.test {
-        out.push(format!("test `{t}`"));
+        out.push(format!("test `{t}`{shell}"));
     }
     if let Some(r) = &spec.resolver {
-        out.push(format!("resolver `{r}`"));
+        out.push(format!("resolver `{r}`{shell}"));
     }
     out.into_iter()
         .map(|item| {
@@ -779,17 +783,16 @@ impl Outcome {
     }
 }
 
-/// Context the resolver hook gets, as files in the scratch checkout.
+/// Context the resolver hook gets, as files in a directory of its own
+/// outside the checkout, so nothing it leaves behind can be committed.
 fn write_resolver_inputs(
     ctx: &Ctx,
     record: &GraftRecord,
-    dir: &Path,
+    info: &Path,
     head: &CommitId,
     diffs: &[FileDiff],
     task: Option<&Path>,
-) -> anyhow::Result<PathBuf> {
-    let info = dir.join(".graft-integrate");
-    std::fs::create_dir_all(&info)?;
+) -> anyhow::Result<()> {
     let graft_diff: String = diffs.iter().map(graft_root::graft::unified_diff).collect();
     std::fs::write(info.join("graft.diff"), graft_diff)?;
     let root_range = format!("{}..{}", record.base_commit, head);
@@ -815,17 +818,37 @@ fn write_resolver_inputs(
         std::fs::copy(t, info.join("task.md"))
             .with_context(|| format!("reading {}", t.display()))?;
     }
-    Ok(info)
+    Ok(())
 }
 
-/// Runs the test gate in `dir`; an [`Outcome`] if it stopped the entry.
-fn gate(dir: &Path, spec: &IntegrateSpec, log: &mut String) -> anyhow::Result<Option<Outcome>> {
+/// The shell for this request's gate: one named in `graft.toml` must
+/// exist before anything is checked out or run.
+fn gate_shell(spec: &IntegrateSpec) -> anyhow::Result<PathBuf> {
+    crate::shell::resolve(spec.shell.as_deref())
+}
+
+/// Runs the test gate in `dir` under `shell`; an [`Outcome`] if it
+/// stopped the entry.
+fn gate(
+    ctx: &Ctx,
+    dir: &Path,
+    shell: &Path,
+    spec: &IntegrateSpec,
+    log: &mut String,
+) -> anyhow::Result<Option<Outcome>> {
     let Some(test) = &spec.test else {
         log.push_str("no test gate configured ([integrate] test is not set)\n");
         return Ok(None);
     };
     let timeout = Duration::from_secs(spec.timeout_secs);
-    let (status, tail) = crate::run::run_scratch(dir, test, &[("GRAFT_INTEGRATE", "1")], timeout)?;
+    let (status, tail) = crate::run::run_scratch(
+        dir,
+        &scratch_homes(ctx),
+        shell,
+        test,
+        &[("GRAFT_INTEGRATE", "1")],
+        timeout,
+    )?;
     Ok(match status {
         Some(s) if s.success() => {
             let _ = writeln!(log, "test gate `{test}` passed");
@@ -834,7 +857,11 @@ fn gate(dir: &Path, spec: &IntegrateSpec, log: &mut String) -> anyhow::Result<Op
         Some(s) => Some(
             Outcome::stop(
                 IntegrationState::Failed,
-                format!("{log}test gate `{test}` failed ({s}):\n{tail}"),
+                format!(
+                    "{log}test gate `{test}` failed ({s}) under `{}`:\n{tail}{}",
+                    shell.display(),
+                    shell_hint(shell, &tail)
+                ),
             )
             .with_code("gate_failed"),
         ),
@@ -842,13 +869,36 @@ fn gate(dir: &Path, spec: &IntegrateSpec, log: &mut String) -> anyhow::Result<Op
             Outcome::stop(
                 IntegrationState::Failed,
                 format!(
-                    "{log}test gate `{test}` timed out after {}s:\n{tail}",
-                    spec.timeout_secs
+                    "{log}test gate `{test}` timed out after {}s under `{}`:\n{tail}",
+                    spec.timeout_secs,
+                    shell.display()
                 ),
             )
             .with_code("gate_failed"),
         ),
     })
+}
+
+/// Where a scratch run's writable home goes: the Root's `tmp/`, outside
+/// every checkout.
+fn scratch_homes(ctx: &Ctx) -> PathBuf {
+    ctx.root_dir().join("tmp")
+}
+
+/// A line explaining a failed gate's shell, when the output is a shell
+/// syntax error rather than a failing test: the one failure a different
+/// shell fixes, and the one worth naming `[integrate] shell` for.
+fn shell_hint(shell: &Path, output: &str) -> String {
+    if !crate::shell::is_syntax_error(output) {
+        return String::new();
+    }
+    let ran = format!("the gate ran under `{}`", shell.display());
+    let fix = if crate::shell::is_bash(shell) {
+        String::new()
+    } else {
+        "; if the command uses bash syntax, set `[integrate] shell = \"bash\"`".to_owned()
+    };
+    format!("\nhint: that is a shell syntax error, not a failing test: {ran}{fix}\n")
 }
 
 /// Hands remaining conflicts to the resolver hook; an [`Outcome`] if they
@@ -862,6 +912,7 @@ fn resolve(
     diffs: &[FileDiff],
     applied: &Applied,
     spec: &IntegrateSpec,
+    shell: &Path,
     args: &IntegrateArgs,
     log: &mut String,
 ) -> anyhow::Result<Option<Outcome>> {
@@ -878,7 +929,9 @@ fn resolve(
             format!("{log}conflicts:\n{listed}"),
         )));
     };
-    let info = write_resolver_inputs(ctx, record, dir, head, diffs, args.task.as_deref())?;
+    let home = crate::run::ScratchHome::create(&scratch_homes(ctx))?;
+    let info = home.dir("info")?;
+    write_resolver_inputs(ctx, record, &info, head, diffs, args.task.as_deref())?;
     let paths: Vec<String> = applied
         .conflicts
         .iter()
@@ -886,8 +939,10 @@ fn resolve(
         .collect();
     let joined = paths.join("\n");
     let info_s = info.display().to_string();
-    let (status, tail) = crate::run::run_scratch(
+    let (status, tail) = crate::run::run_confined(
         dir,
+        &home,
+        shell,
         resolver,
         &[
             ("GRAFT_CONFLICTS", &joined),
@@ -896,7 +951,6 @@ fn resolve(
         ],
         Duration::from_secs(spec.timeout_secs),
     )?;
-    std::fs::remove_dir_all(&info)?;
     let unresolved = paths
         .iter()
         .any(|p| std::fs::read(dir.join(p)).map_or(true, |b| has_markers(&b)));
@@ -1131,6 +1185,7 @@ fn replay(
         return Ok(Ok((originals.to_vec(), false)));
     }
     let merger = Merger::detect();
+    let shell = gate_shell(spec)?;
     let mut mapped = HashMap::new();
     let mut commits = Vec::new();
     let mut ran = false;
@@ -1144,7 +1199,9 @@ fn replay(
                 link_layers(ctx, head, dir)?;
                 ran = true;
             }
-            if let Some(stop) = resolve(ctx, record, dir, head, &part, &applied, spec, args, log)? {
+            if let Some(stop) = resolve(
+                ctx, record, dir, head, &part, &applied, spec, &shell, args, log,
+            )? {
                 return Ok(Err(stop));
             }
         }
@@ -1167,6 +1224,21 @@ fn replay(
     Ok(Ok((commits, ran)))
 }
 
+/// The changes still uncommitted in a graft that are applied on top of
+/// its replayed commits: the diff since its base, or its working tree when
+/// its history is being preserved as it stands.
+fn pending_changes(
+    source: &Path,
+    diffs: &[FileDiff],
+    originals: &[String],
+    squash: bool,
+) -> anyhow::Result<Vec<FileDiff>> {
+    if squash || originals.is_empty() {
+        return Ok(diffs.to_vec());
+    }
+    Ok(GraftRepo::open(source)?.diff_since(&git(source, &["rev-parse", "HEAD"])?.parse()?)?)
+}
+
 /// Runs one queued request, testing its final tree before landing.
 fn attempt(
     ctx: &mut Ctx,
@@ -1186,6 +1258,7 @@ fn attempt(
     if let Some(stop) = target_refusal(ctx, entry, record, &spec, args)? {
         return Ok(stop);
     }
+    let shell = gate_shell(&spec)?;
     let mut scratch = Scratch::for_head(ctx, kept.take(), head)?;
     // Whether a resolver or test gate ran in the checkout: then it is
     // never reused.
@@ -1202,11 +1275,7 @@ fn attempt(
                 Err(stop) => return Ok(stop),
             };
         ran |= replay_ran;
-        let mut pending = if args.squash || originals.is_empty() {
-            diffs.clone()
-        } else {
-            GraftRepo::open(&source)?.diff_since(&git(&source, &["rev-parse", "HEAD"])?.parse()?)?
-        };
+        let mut pending = pending_changes(&source, &diffs, &originals, args.squash)?;
         clean_with_filters(&source, &mut pending)?;
         let applied = time("integrate: apply changes", || {
             apply_with_filters(&dir, &pending, &merger)
@@ -1218,7 +1287,7 @@ fn attempt(
                 ran = true;
             }
             if let Some(stop) = resolve(
-                ctx, record, &dir, head, &diffs, &applied, &spec, args, &mut log,
+                ctx, record, &dir, head, &diffs, &applied, &spec, &shell, args, &mut log,
             )? {
                 return Ok(stop);
             }
@@ -1227,7 +1296,7 @@ fn attempt(
             link_layers(ctx, head, &dir)?;
             ran = true;
         }
-        if let Some(stop) = gate(&dir, &spec, &mut log)? {
+        if let Some(stop) = gate(ctx, &dir, &shell, &spec, &mut log)? {
             return Ok(stop);
         }
         let needed = args.squash

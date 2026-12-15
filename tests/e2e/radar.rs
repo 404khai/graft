@@ -183,23 +183,7 @@ fn a_seeded_behavioural_conflict_is_detected() {
         ("test_calc.py", "import calc\nassert calc.total(5) == 10\n"),
         ("graft.toml", RADAR_TOML),
     ]);
-    let a = f.new_graft("a");
-    let b = f.new_graft("b");
-    // a renames rate() and updates its caller; b adds a function calling
-    // rate(). Each passes alone; calc.py merges cleanly; merged, b's test
-    // fails.
-    edit(&a, "calc.py", "def rate():", "def unit_rate():");
-    edit(&a, "calc.py", "x * rate()", "x * unit_rate()");
-    std::fs::write(
-        b.join("calc.py"),
-        format!("{CALC}\n\ndef discount(x):\n    return total(x) - rate()\n"),
-    )
-    .unwrap();
-    std::fs::write(
-        b.join("test_discount.py"),
-        "import calc\nassert calc.discount(5) == 8\n",
-    )
-    .unwrap();
+    let (_a, b) = seeded_pair(&f);
 
     // The command needs approval before it runs.
     let v = f.json(&["--check"]);
@@ -240,6 +224,57 @@ fn a_seeded_behavioural_conflict_is_detected() {
         .flatten()
         .collect();
     assert!(left.is_empty(), "radar left {left:?}");
+}
+
+/// Two grafts whose tests pass alone and fail merged: `a` renames
+/// `rate()` and updates its caller, `b` adds a function calling `rate()`.
+/// `calc.py` merges cleanly, and merged, b's test fails.
+fn seeded_pair(f: &Fixture) -> (PathBuf, PathBuf) {
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    edit(&a, "calc.py", "def rate():", "def unit_rate():");
+    edit(&a, "calc.py", "x * rate()", "x * unit_rate()");
+    std::fs::write(
+        b.join("calc.py"),
+        format!("{CALC}\n\n\ndef discount(x):\n    return total(x) - rate()\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        b.join("test_discount.py"),
+        "import calc\nassert calc.discount(5) == 8\n",
+    )
+    .unwrap();
+    (a, b)
+}
+
+/// A behaviour check runs under `bash` when it is available and gets a
+/// writable home of its own, like Integrate's gate (ADR 0048): arrays,
+/// `[[ ... ]]` and a cache under `$HOME` work in `[radar] test`, so the
+/// seeded conflict is still measured rather than reported as a broken
+/// command.
+#[test]
+fn a_behaviour_check_runs_under_bash_with_a_writable_home() {
+    let toml = r#"[radar]
+test = 'files=(test_*.py); for t in ${files[@]}; do [[ -f $t ]] && mkdir -p "$HOME/.cache/godot" && printf x > "$HOME/.cache/godot/hit" && python3 $t || exit 1; done'
+timeout_secs = 120
+"#;
+    let f = Fixture::new(&[
+        ("calc.py", CALC),
+        ("test_calc.py", "import calc\nassert calc.total(5) == 10\n"),
+        ("graft.toml", toml),
+    ]);
+    let _ = seeded_pair(&f);
+    f.ok(&["trust"]);
+    let v = f.json(&["--check"]);
+    assert_eq!(v["overlaps"][0]["level"], "behaviour", "{v}");
+    assert_eq!(v["overlaps"][0]["grafts"], serde_json::json!(["a", "b"]));
+    assert!(
+        v["overlaps"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("NameError"),
+        "{v}"
+    );
 }
 
 #[test]

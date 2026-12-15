@@ -24,6 +24,7 @@ mod reflink_rings;
 mod rings;
 mod root;
 mod run;
+mod shell;
 mod stats;
 mod telemetry;
 mod timing;
@@ -123,9 +124,12 @@ only if its test gate passes. Set the gate once in graft.toml:
   test = \"cargo test -q\"
 
 Commit the file and approve the command with `graft trust` before it runs.
+The gate runs under bash when it is on PATH (else sh) with a writable home
+and TMPDIR of its own outside the checkout; `shell` pins another.
 `--test CMD` uses a gate for one call instead, needing no trust. With no gate
 set, grafts land untested and graft says so. Everything else the table takes
-(`resolver`, `timeout_secs`, `mode`, `branch`) is in docs/blueprint.md.",
+(`resolver`, `timeout_secs`, `shell`, `mode`, `branch`) is in
+docs/blueprint.md.",
         after_help = "Examples:\n  graft integrate auth api\n  graft integrate auth --test \"cargo test -q\" --dry-run"
     )]
     Integrate(integrate::IntegrateArgs),

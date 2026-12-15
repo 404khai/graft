@@ -236,7 +236,7 @@ Merge grafts onto a branch of Root through the integrate queue, preserving order
 | `prune` | boolean | no | Prune each graft once it has landed. |
 | `squash` | boolean | no | Opt in to a single commit instead of preserving commits, messages and authors. |
 | `update_checkout` | boolean | no | Allow landing on the branch Root has checked out: Root's working tree is fast-forwarded, which needs no changes to tracked files (untracked files are left alone). |
-| `test` | string | no | Shell command to use as this call's test gate instead of graft.toml's [integrate] test, e.g. "cargo test". Runs confined to the scratch checkout; needs no graft trust. |
+| `test` | string | no | Shell command to use as this call's test gate instead of graft.toml's [integrate] test, e.g. "cargo test". Runs confined to the scratch checkout plus a writable home and TMPDIR of its own, outside the checkout (docs/sandbox.md); needs no graft trust. |
 
 ### `graft_plan`
 

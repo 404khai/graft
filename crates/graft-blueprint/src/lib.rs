@@ -102,6 +102,7 @@ struct RawSandbox {
 struct RawRadar {
     test: Option<Spanned<String>>,
     timeout_secs: Option<Spanned<u64>>,
+    shell: Option<Spanned<String>>,
 }
 
 /// The `[radar]` table: the fast test command Radar's behaviour checks run
@@ -113,6 +114,9 @@ pub struct RadarSpec {
     pub test: Option<String>,
     /// How long one run may take, in seconds.
     pub timeout_secs: u64,
+    /// The shell that runs the check: a program name or an absolute path.
+    /// `None` uses `bash` when it is on `PATH`, else `sh` (ADR 0048).
+    pub shell: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -121,6 +125,7 @@ struct RawIntegrate {
     test: Option<Spanned<String>>,
     resolver: Option<Spanned<String>>,
     timeout_secs: Option<Spanned<u64>>,
+    shell: Option<Spanned<String>>,
     mode: Option<Spanned<String>>,
     branch: Option<Spanned<String>>,
     remote: Option<Spanned<String>>,
@@ -149,6 +154,10 @@ pub struct IntegrateSpec {
     pub resolver: Option<String>,
     /// How long the gate or resolver may take, in seconds.
     pub timeout_secs: u64,
+    /// The shell that runs the gate and the resolver: a program name or
+    /// an absolute path. `None` uses `bash` when it is on `PATH`, else
+    /// `sh` (ADR 0048).
+    pub shell: Option<String>,
     /// Commit or branch.
     pub mode: IntegrateMode,
     /// The target branch, if not Root's current one.
@@ -159,18 +168,50 @@ pub struct IntegrateSpec {
     pub pr: bool,
 }
 
+/// The `shell` key of a table that runs repository commands: one program
+/// name or absolute path, never a shell command line of its own (ADR
+/// 0048).
+fn shell_program(
+    at: &Locator<'_>,
+    table: &str,
+    raw: Option<Spanned<String>>,
+) -> Result<Option<String>, BlueprintError> {
+    let Some(sh) = raw else {
+        return Ok(None);
+    };
+    let name = sh.get_ref().trim();
+    if name.is_empty() {
+        return Err(at.error(sh.span().start, format!("{table} shell must not be empty")));
+    }
+    if name.starts_with('-') {
+        return Err(at.error(
+            sh.span().start,
+            format!("{table} shell is a program name, not a shell option"),
+        ));
+    }
+    if name.contains(char::is_whitespace) {
+        return Err(at.error(
+            sh.span().start,
+            format!("{table} shell {name:?} must be one program name or path, with no arguments"),
+        ));
+    }
+    Ok(Some(name.to_owned()))
+}
+
 /// Parses the `[integrate]` table of a `graft.toml`.
 ///
 /// # Errors
 ///
 /// A [`BlueprintError`] for invalid TOML, unknown keys, empty commands, a
-/// zero timeout, an unknown mode or an empty branch name.
+/// zero timeout, an unknown mode, an empty branch name or a shell that is
+/// not a single program name.
 pub fn parse_integrate(text: &str, file: &str) -> Result<IntegrateSpec, BlueprintError> {
     let at = Locator { file, text };
     let mut spec = IntegrateSpec {
         test: None,
         resolver: None,
         timeout_secs: DEFAULT_RADAR_TIMEOUT_SECS,
+        shell: None,
         mode: IntegrateMode::Commit,
         branch: None,
         remote: "origin".to_owned(),
@@ -192,6 +233,7 @@ pub fn parse_integrate(text: &str, file: &str) -> Result<IntegrateSpec, Blueprin
         };
     spec.test = command(raw.test, "test")?;
     spec.resolver = command(raw.resolver, "resolver")?;
+    spec.shell = shell_program(&at, "integrate", raw.shell)?;
     if let Some(t) = raw.timeout_secs {
         if *t.get_ref() == 0 {
             return Err(at.error(t.span().start, "integrate timeout_secs must be at least 1"));
@@ -257,6 +299,7 @@ pub fn parse_radar(text: &str, file: &str) -> Result<RadarSpec, BlueprintError> 
     let mut spec = RadarSpec {
         test: None,
         timeout_secs: DEFAULT_RADAR_TIMEOUT_SECS,
+        shell: None,
     };
     let Some(raw) = raw else {
         return Ok(spec);
@@ -274,6 +317,7 @@ pub fn parse_radar(text: &str, file: &str) -> Result<RadarSpec, BlueprintError> 
         }
         spec.timeout_secs = *t.get_ref();
     }
+    spec.shell = shell_program(&at, "radar", raw.shell)?;
     Ok(spec)
 }
 
@@ -511,12 +555,13 @@ mod tests {
     #[test]
     fn parses_the_integrate_table() {
         let s = parse_integrate(
-            "[integrate]\ntest = \"make test\"\nresolver = \"fix\"\ntimeout_secs = 9\nmode = \"branch\"\nbranch = \"main\"\n",
+            "[integrate]\ntest = \"make test\"\nresolver = \"fix\"\ntimeout_secs = 9\nshell = \"bash\"\nmode = \"branch\"\nbranch = \"main\"\n",
             "graft.toml",
         )
         .unwrap();
         assert_eq!(s.test.as_deref(), Some("make test"));
         assert_eq!(s.resolver.as_deref(), Some("fix"));
+        assert_eq!(s.shell.as_deref(), Some("bash"));
         assert_eq!(
             (s.timeout_secs, s.mode, s.branch.as_deref()),
             (9, IntegrateMode::Branch, Some("main"))
@@ -533,14 +578,24 @@ mod tests {
         assert!(parse_integrate("[integrate]\npr = true\n", "graft.toml").is_err());
         let d = parse_integrate("", "graft.toml").unwrap();
         assert_eq!(
-            (d.test, d.mode, d.branch),
-            (None, IntegrateMode::Commit, None)
+            (d.test, d.mode, d.branch, d.shell),
+            (None, IntegrateMode::Commit, None, None)
+        );
+        assert_eq!(
+            parse_integrate("[integrate]\nshell = \" /opt/bash \"\n", "graft.toml")
+                .unwrap()
+                .shell
+                .as_deref(),
+            Some("/opt/bash")
         );
         for (bad, needle) in [
             ("mode = \"rebase\"", "mode"),
             ("test = \" \"", "test command"),
             ("branch = \"a..b\"", "branch"),
             ("timeout_secs = 0", "timeout"),
+            ("shell = \"\"", "must not be empty"),
+            ("shell = \"-x\"", "not a shell option"),
+            ("shell = \"bash -x\"", "no arguments"),
             ("tset = \"x\"", "unknown field"),
         ] {
             let e = parse_integrate(&format!("[integrate]\n{bad}\n"), "graft.toml").unwrap_err();

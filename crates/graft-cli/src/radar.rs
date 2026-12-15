@@ -379,6 +379,8 @@ fn run_check(
         }
         let (status, tail) = crate::run::run_scratch(
             &dir,
+            &ctx.root_dir().join("tmp"),
+            &crate::shell::resolve(spec.shell.as_deref())?,
             test,
             &[("GRAFT_RADAR", "1")],
             Duration::from_secs(spec.timeout_secs),
