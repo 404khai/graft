@@ -12,7 +12,6 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, bail};
 use graft_blueprint::{BLUEPRINT_FILE, SandboxSpec, expand_home, parse_sandbox};
 use graft_core::{CommitId, GraftId, GraftState};
-use graft_fs::FsBackend;
 use graft_root::Repo;
 use graft_sandbox::Policy;
 use graft_store::GraftRecord;
@@ -408,7 +407,7 @@ pub(crate) fn run_in(
     };
     let graft_dir = match &mut client {
         Some(c) => c.mount(&ctx.located.record.id, name)?,
-        None => ctx.backend.path(name),
+        None => ctx.dir(record),
     };
     let tmp = tmp_dir(&ctx.root_dir(), record.id);
     create_private_dir(&tmp)?;

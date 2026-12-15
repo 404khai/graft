@@ -80,6 +80,30 @@ regular files replaced by symlinks; new sides use the resulting attributes.
 Per-side file modes govern cleaning and smudging, preserving concurrent target
 symlinks and avoiding double filtering of pending regular-to-symlink changes.
 
+`graft adopt <path>` registers a directory an agent already made — a git
+worktree of Root, a checkout, or a scratch copy — as a live graft, so
+status, diff, radar, rebase and integrate work on it where it is; the
+directory is recorded on the graft (`grafts.workdir`, format 21, ADR 0051)
+and prune forgets the record without touching the files. A directory with
+no repository of its own gets one written into it, sharing Root's object
+store. `graft reopen <name>` returns a landed graft to live on the branch it
+landed on, so a review round lands as fix commits on top of what already
+landed; a range that landed on the target becomes history, and one that
+landed on the graft's own branch stays its delta (ADR 0052). `locate` finds
+a Root from a linked worktree of it and from inside an adopted directory,
+and `graft init` there reports the existing Root. Tests:
+`adopt_a_worktree_and_land_its_changes`,
+`adopt_measures_from_the_ref_the_worktree_forked_from`,
+`adopt_a_copy_writes_a_repository_and_keeps_its_files`,
+`adopt_refuses_what_it_cannot_register`,
+`prune_leaves_an_adopted_directory_alone`, `adopt_dry_run_writes_nothing`,
+`reopen_lands_a_fix_round_as_new_commits`,
+`reopen_does_not_revert_what_landed_meanwhile`,
+`reopen_keeps_the_range_of_a_graft_that_landed_on_its_own_branch`,
+`reopen_refuses_grafts_that_did_not_land`,
+`registering_a_worktree_finds_the_root_it_belongs_to` (Andre/CAPY-1 report,
+items 7 and 8).
+
 ## Phase 0 — Foundation
 
 Status: done (#1)

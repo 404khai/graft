@@ -500,7 +500,7 @@ pub(crate) fn saved_on(
     git(&scratch.path, &["add", "-A", "--force"])?;
     let tree = git(&scratch.path, &["write-tree"])?;
     let own = graft_root::worktree::live_ref(&record.name);
-    let graft_dir = ctx.backend.path(&record.name);
+    let graft_dir = ctx.dir(record);
     let mut places = vec![(
         ctx.located.record.path.clone(),
         vec!["refs/heads", "refs/remotes"],
@@ -609,7 +609,7 @@ pub(crate) fn import(args: &ImportArgs, env: &Environment) -> anyhow::Result<Out
     let target = if record.backend.is_virtual() {
         daemon(&ctx.home, &mut out)?.mount(&ctx.located.record.id, &name)?
     } else {
-        ctx.backend.path(&name)
+        ctx.dir(&record)
     };
     // What the graft has now: its base's files, with its own adds and
     // deletes. Ignored files and layers are not part of it.

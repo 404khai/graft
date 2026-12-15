@@ -75,6 +75,7 @@ platform. Never arguments, names, paths or identifiers.
 graft doctor              # can this machine reflink?
 graft init                # register this repository as a Root
 graft new auth            # a graft checked out at HEAD
+graft adopt ./scratch     # or register a workspace that already exists
 graft exec auth -- git status   # run one command without changing directories
 graft ls                  # name, base, state, changed files, unshared disk
 graft status auth         # what changed since the base
@@ -163,22 +164,45 @@ each graft onto the target's head in a scratch checkout (line merge, then
 [Mergiraf](https://mergiraf.org) when it is installed), warns by name when
 a landing would drop changes the target made since the graft's base, runs the
 `[integrate] test` gate, and commits only if it passes. Before landing it flags live grafts
-<<<<<<< HEAD
-that overlap the ones it lands, as Radar sees them. A file one thread
-deleted and another changed lands with the change rather than stopping the
-queue, and a deletion takes the files named after it (a Godot `.uid`, a
-Unity `.meta`) so no landed tree points at a file that is gone; both are
-reported in the landing's output. `graft queue` shows
-what landed and why anything stopped; `graft rebase b` brings a live graft
-up to date.
-=======
 that overlap the ones it lands, as Radar sees them. With `--update-checkout`
 Root's own branch is fast-forwarded too, and `--allow-dirty` lets another
 thread's uncommitted work stay in Root as long as it is not in the files
-being landed. `graft queue` shows what landed and why anything stopped;
-`graft queue --prune` lists the requests that can never run again and
-removes them. `graft rebase b` brings a live graft up to date.
->>>>>>> origin/main
+being landed. A file one thread deleted and another changed lands with the
+change rather than stopping the queue, and a deletion takes the files named
+after it (a Godot `.uid`, a Unity `.meta`) so no landed tree points at a file
+that is gone; both are reported in the landing's output. `graft queue` shows
+what landed and why anything stopped; `graft queue --prune` lists the
+requests that can never run again and removes them. `graft rebase b` brings
+a live graft up to date. A graft that has landed can be opened again for a
+review round: `graft reopen b` returns it to `live` on the branch it landed
+on, so the fix commits land on top of what already landed instead of needing
+a new graft ([ADR 0052](docs/decisions/0052-reopen-landed-graft.md)).
+
+### Adopt a workspace that already exists
+
+An agent that made its own checkout — a `git worktree add` by hand, a
+checkout of Root made with git, or a plain copy of one — can be registered
+where it is, instead of copying its files into a new graft:
+
+```sh
+graft adopt ./scratch                 # name it after the directory
+graft adopt /work/wt --name api --from origin/main
+graft status api                      # its changes, since the base it forked from
+graft integrate api                   # lands them like any graft's
+```
+
+`graft adopt` never moves or rewrites files. A directory with no repository
+of its own gets one written into it (a `.git` directory sharing Root's
+object store), because that is what makes `status`, `diff` and `integrate`
+see its changes. It refuses a directory that is Root, is inside Root or
+`$GRAFT_HOME`, nests with another graft, or is a repository unrelated to
+Root, since its commits could not land. `graft prune` on an adopted graft
+removes the record and leaves the directory alone. Inside a confined
+`graft run`, a worktree of Root cannot commit (its git metadata lives in
+Root's `.git`), so commit with `graft exec` or use a directory graft wrote
+its own repository into. See
+[ADR 0051](docs/decisions/0051-adopt-existing-checkout.md).
+
 
 Split a task before agents start: `graft plan task.md` reads the files and
 symbols the task names, partitions them along the code's dependency graph

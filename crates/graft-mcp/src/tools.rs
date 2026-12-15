@@ -258,6 +258,38 @@ pub fn tools() -> Vec<Tool> {
             read_only(),
         ),
         tool(
+            "graft_adopt",
+            "Adopt an existing directory",
+            "Register a directory that already exists — a git worktree of Root, a checkout made by hand, an agent's scratch copy — as a graft, so graft_status, graft_diff, graft_radar, graft_rebase and graft_integrate work on it where it is. A directory with no repository of its own gets one written into it (a .git directory sharing Root's object store); its files are never moved or rewritten. Refused when the directory is Root, is inside Root or another graft, nests with a live graft's directory, or is a repository unrelated to Root (its commits could not land). Returns JSON {name, path, base, branch, changed, attached_git}.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "The directory to adopt; it stays where it is."},
+                    "name": {"type": "string", "description": format!("{NAME} Defaults to the directory's own name.")},
+                    "from": {"type": "string", "description": "The ref the directory's files came from. Defaults to the newest commit it shares with any ref but its own branch (a checkout), or Root's HEAD (no git of its own)."},
+                    "dry_run": {"type": "boolean", "description": "Report what adopting would do without recording anything or writing a .git."}
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            writes(),
+        ),
+        tool(
+            "graft_reopen",
+            "Continue a landed graft",
+            "Return a landed graft to live, moved onto the branch it landed on, so a review round lands as fix commits on top of what already landed instead of as a new graft. Its already-landed range is history: when the target has it, the graft's base moves past it and only later changes are its next delta; when it landed on a branch of its own, that whole range is still its delta and graft_integrate rebuilds the branch. Returns JSON {name, target, base, landed, merged, moved, changed}.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": NAME},
+                    "onto": {"type": "string", "description": "The branch to reopen onto (default: the branch it landed on)."}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+            writes(),
+        ),
+        tool(
             "graft_integrate",
             "Land grafts in Root",
             "Merge grafts onto a branch of Root through the integrate queue, preserving ordered commits, messages and authors by default; squash: true opts into one combined commit. Uncommitted changes become one final commit. Structural merge and the [integrate] test gate run before any Root ref moves. Requires confirm: true unless dry_run. Returns JSON {results: [{graft, target, state, code, commit, commits, commit_count, output}], gated, radar}; commit is the final commit, commits lists every landed (or dry-run candidate) hash. Radar reports overlaps without blocking. Failed requests are tool errors with the first failed request's code and results in output.",
@@ -327,6 +359,15 @@ fn word(args: &JsonObject, key: &str) -> Result<Option<String>, String> {
         Some(Value::String(s)) => Ok(Some(s.clone())),
         Some(_) => Err(format!("{key} must be a string")),
     }
+}
+
+/// Appends `--key VALUE` when the argument is given.
+fn optional(args: &JsonObject, key: &str, a: &mut Vec<String>) -> Result<(), String> {
+    if let Some(v) = word(args, key)? {
+        a.push(format!("--{}", key.replace('_', "-")));
+        a.push(v);
+    }
+    Ok(())
 }
 
 fn required(args: &JsonObject, key: &str) -> Result<String, String> {
@@ -578,6 +619,18 @@ pub fn invocation(name: &str, args: &JsonObject) -> Result<Invocation, String> {
             }
             inv.radar_filter = word(args, "graft")?;
         }
+        "graft_adopt" => {
+            a.extend(["adopt".to_owned(), required(args, "path")?]);
+            optional(args, "name", a)?;
+            optional(args, "from", a)?;
+            if flag(args, "dry_run")? {
+                a.push("--dry-run".to_owned());
+            }
+        }
+        "graft_reopen" => {
+            a.extend(["reopen".to_owned(), required(args, "name")?]);
+            optional(args, "onto", a)?;
+        }
         "graft_integrate" => integrate(args, a)?,
         "graft_plan" => plan(args, &mut inv.task_text, a)?,
         "graft_prune" => {
@@ -604,6 +657,8 @@ pub fn invocation(name: &str, args: &JsonObject) -> Result<Invocation, String> {
             | "graft_rewind"
             | "graft_integrate"
             | "graft_prune"
+            | "graft_adopt"
+            | "graft_reopen"
     ) {
         inv.args.insert(1, "--json".to_owned());
     }

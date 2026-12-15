@@ -18,7 +18,6 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use graft_core::{BackendKind, BlobHash, GraftState};
-use graft_fs::FsBackend as _;
 use graft_root::tree::ObjectStore;
 use graft_store::GraftRecord;
 use graft_store::blobs::BlobStore;
@@ -117,15 +116,12 @@ pub(crate) fn run(args: &Args, env: &Environment) -> anyhow::Result<(Output, Exi
     let mut warnings = Vec::new();
     for g in &grafts {
         if g.backend == BackendKind::Reflink {
-            if !ctx.backend.path(&g.name).is_dir() {
+            if !ctx.dir(g).is_dir() {
                 found.add(
                     Severity::Error,
                     "working_tree",
                     Some(g),
-                    format!(
-                        "its working tree {} is missing",
-                        ctx.backend.path(&g.name).display()
-                    ),
+                    format!("its working tree {} is missing", ctx.dir(g).display()),
                     Some("graft prune --force NAME removes the record; its changes are gone"),
                 );
             }

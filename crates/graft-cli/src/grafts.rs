@@ -228,6 +228,15 @@ impl Ctx {
     pub(crate) fn root_dir(&self) -> std::path::PathBuf {
         self.home.root_dir(&self.located.record.id)
     }
+
+    /// Where graft `record`'s working tree is: the directory it was adopted
+    /// in (ADR 0051), else this Root's mounts directory for its name.
+    pub(crate) fn dir(&self, record: &GraftRecord) -> std::path::PathBuf {
+        record
+            .workdir
+            .clone()
+            .unwrap_or_else(|| self.backend.path(&record.name))
+    }
 }
 
 pub(crate) fn parse_name(name: &str) -> anyhow::Result<GraftName> {
@@ -898,12 +907,7 @@ fn measure(
     if g.state == GraftState::Created {
         return (None, None, Some("creating".to_owned()));
     }
-    let Ctx {
-        home,
-        located,
-        backend,
-        ..
-    } = ctx;
+    let Ctx { home, located, .. } = ctx;
     if g.backend.is_virtual() {
         if mounted.contains(&g.name) {
             let root_dir = ctx.root_dir();
@@ -922,12 +926,17 @@ fn measure(
             (None, None, Some("unmounted".to_owned()))
         }
     } else if path.is_dir() {
-        let changed = backend
-            .diff(&g.name, base)
+        let changed = GraftRepo::open(path)
+            .and_then(|repo| repo.changes_since(base))
             .map(|c| c.len())
             .map_err(|e| format!("error: {e}"));
         let disk = if want_disk {
-            backend.disk_usage(&g.name).map(Some)
+            graft_fs::unshared_bytes(path)
+                .map(Some)
+                .map_err(|e| graft_root::RootError::Io {
+                    path: path.to_owned(),
+                    source: e,
+                })
         } else {
             Ok(None)
         }
@@ -1037,7 +1046,7 @@ fn ls_row(
     want_disk: bool,
     warnings: &mut Vec<String>,
 ) -> ([String; 5], serde_json::Value) {
-    let path = ctx.backend.path(&g.name);
+    let path = ctx.dir(g);
     let EffectiveBase {
         commit: base,
         published_on,
@@ -1080,6 +1089,7 @@ fn ls_row(
         "disk_bytes": disk,
         "note": note.or_else(|| (!want_disk).then(|| "disk not measured".to_owned())),
         "git_worktree": registration.is_some(),
+        "adopted": g.workdir.is_some(),
     });
     (row, json)
 }
@@ -1148,11 +1158,9 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
 /// Prints a graft's working-tree path.
 pub(crate) fn path(args: &PathArgs, env: &Environment) -> anyhow::Result<Output> {
     let name = parse_name(&args.name)?;
-    let Ctx {
-        located, backend, ..
-    } = open(env)?;
-    find(&located.store, &name)?;
-    let path = backend.path(&name);
+    let ctx = open(env)?;
+    let record = find(&ctx.located.store, &name)?;
+    let path = ctx.dir(&record);
     Ok(Output::stdout(format!("{}\n", path.display())).json_if(
         args.json,
         || serde_json::json!({"name": name.to_string(), "path": path}),
@@ -1333,7 +1341,7 @@ fn status_one(
     record: &GraftRecord,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<StatusView> {
-    let path = ctx.backend.path(&record.name);
+    let path = ctx.dir(record);
     let EffectiveBase {
         commit: base,
         published_on,
@@ -1383,9 +1391,8 @@ fn status_one(
         view.ahead_of_recorded = Some(repo.commits_since(&record.base_commit)?);
         view.committed_since_recorded = Some(repo.committed_paths(&record.base_commit)?);
     }
-    view.changes = ctx
-        .backend
-        .diff(&record.name, &base)?
+    view.changes = repo
+        .changes_since(&base)?
         .into_iter()
         .map(|c| (c.kind.code(), c.path.display().to_string()))
         .collect();
@@ -1428,7 +1435,7 @@ fn file_diffs(
     record: &GraftRecord,
     out: &mut Output,
 ) -> anyhow::Result<Vec<graft_root::graft::FileDiff>> {
-    let path = ctx.backend.path(&record.name);
+    let path = ctx.dir(record);
     if record.backend.is_virtual() {
         return crate::virtual_grafts::diffs(
             &ctx.home,
@@ -1567,7 +1574,7 @@ fn note_diff_base(ctx: &Ctx, record: &GraftRecord, out: &mut Output) {
     let recorded = record.base_commit.short(7);
     let mut note =
         format!("diff of {name} against recorded base {recorded}, the base `graft integrate` uses");
-    let shown = display_base(ctx, record, &ctx.backend.path(name), &mut out.warnings);
+    let shown = display_base(ctx, record, &ctx.dir(record), &mut out.warnings);
     if shown.commit != record.base_commit {
         let on = shown
             .published_on
@@ -1693,7 +1700,7 @@ pub(crate) fn prune(args: &PruneArgs, env: &Environment) -> anyhow::Result<Outpu
             .pruned_graft(&name)?
             .with_context(|| format!("no graft named {name}; see `graft ls`"))?,
     };
-    let path = ctx.backend.path(&name);
+    let path = ctx.dir(&record);
     if record.backend.is_virtual() {
         return prune_virtual(&mut ctx, &record, args.force, args.json);
     }
@@ -1721,35 +1728,55 @@ pub(crate) fn prune(args: &PruneArgs, env: &Environment) -> anyhow::Result<Outpu
     }
     let mut out = Output::default();
     crate::blueprints::release(&mut ctx, &record, &mut out)?;
-    // The registration names the working tree's path, so it goes first,
-    // while the tree is still where it names (ADR 0036).
-    unregister(&ctx, &name, checked, &mut out)?;
-    // Deleting a large build tree takes seconds: move it aside, then
-    // delete it after returning.
-    let retired = ctx.backend.retire(&name, record.id)?;
-    if retired && (args.wait || !spawn_trash_sweeper(&ctx)) {
-        sweep_trash(&ctx, true)?;
+    // An adopted graft is not graft's to remove: its directory stays where
+    // the agent put it, and graft only forgets the record (ADR 0051).
+    let adopted = record.workdir.clone();
+    if adopted.is_none() {
+        // The registration names the working tree's path, so it goes first,
+        // while the tree is still where it names (ADR 0036).
+        unregister(&ctx, &name, checked, &mut out)?;
+        // Deleting a large build tree takes seconds: move it aside, then
+        // delete it after returning.
+        let retired = ctx.backend.retire(&name, record.id)?;
+        if retired && (args.wait || !spawn_trash_sweeper(&ctx)) {
+            sweep_trash(&ctx, true)?;
+        }
     }
     remove_tmp(&ctx, record.id)?;
     ctx.located.repo.unpin(record.id)?;
     ctx.located.store.delete_graft(record.id)?;
-    out.stdout = pruned_line(&name, saved.as_deref());
-    Ok(out.json_if(args.json, || pruned_json(&name, saved.as_deref())))
+    out.stdout = pruned_line(&name, saved.as_deref(), adopted.as_deref());
+    Ok(out.json_if(args.json, || {
+        pruned_json(&name, saved.as_deref(), adopted.as_deref())
+    }))
 }
 
-/// What prune prints: the graft, and the branch its work is safe on.
-fn pruned_line(name: &GraftName, saved: Option<&str>) -> String {
-    match saved {
+/// What prune prints: the graft, the branch its work is safe on, and the
+/// directory an adopted graft was left in.
+fn pruned_line(name: &GraftName, saved: Option<&str>, adopted: Option<&Path>) -> String {
+    let mut line = match saved {
         Some(b) => format!("Pruned graft {name}; its files are on branch {b}\n"),
         None => format!("Pruned graft {name}\n"),
+    };
+    if let Some(dir) = adopted {
+        let _ = writeln!(
+            line,
+            "  left {} untouched: it was adopted, so its files are yours",
+            dir.display()
+        );
     }
+    line
 }
 
-/// `{name, pruned}`, with `saved_on` when its work is safe on a branch.
-fn pruned_json(name: &GraftName, saved: Option<&str>) -> serde_json::Value {
+/// `{name, pruned}`, with `saved_on` when its work is safe on a branch and
+/// `left_in_place` for an adopted graft.
+fn pruned_json(name: &GraftName, saved: Option<&str>, adopted: Option<&Path>) -> serde_json::Value {
     let mut v = serde_json::json!({"name": name.as_str(), "pruned": true});
     if let Some(b) = saved {
         v["saved_on"] = serde_json::json!(b);
+    }
+    if let Some(dir) = adopted {
+        v["left_in_place"] = serde_json::json!(dir);
     }
     v
 }
@@ -1872,8 +1899,8 @@ fn prune_virtual(
     remove_tmp(ctx, record.id)?;
     ctx.located.repo.unpin(record.id)?;
     ctx.located.store.delete_graft(record.id)?;
-    out.stdout = pruned_line(name, saved.as_deref());
-    Ok(out.json_if(json, || pruned_json(name, saved.as_deref())))
+    out.stdout = pruned_line(name, saved.as_deref(), None);
+    Ok(out.json_if(json, || pruned_json(name, saved.as_deref(), None)))
 }
 
 /// Arguments for `graft log`.
