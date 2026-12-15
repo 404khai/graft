@@ -211,6 +211,13 @@ trusted command in the graft, without confinement or a shell. E2E tests
 cover paths with spaces, explicit Root selection, process status, refusal
 of unavailable grafts, and on-demand remounting.
 
+Follow-up from the Planx field report: landing a patch made on another
+machine needs no new command. `graft exec <name> -- git apply -` (or
+`git am`) reads it on stdin and fails whole on a conflict;
+`exec_applies_a_patch_from_another_machine_or_fails_whole` covers a
+`graft diff` from a second Root and `$GRAFT_HOME`, `graft status` after
+it, and a rejected patch leaving the graft unchanged. README documents it.
+
 ## Phase 11 — Blueprints
 
 Status: done (PR #23, ADR 0015). Not done: the optional Linux network namespace (apps bind a reserved port instead).

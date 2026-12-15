@@ -61,6 +61,28 @@ contains spaces, and its exit status is returned unchanged. Arguments
 after `--` are passed directly, without a shell. Like changing directories,
 `graft exec` does not restrict writes; use `graft run` to confine an agent.
 
+### Land a patch made elsewhere
+
+When an agent works on another machine, bring its work into a graft under
+this Root with git itself, through `graft exec`. The patch comes in on
+stdin, so the path does not matter and nothing extra is written:
+
+```sh
+graft diff auth > auth.patch                   # on the other machine (or git diff / git format-patch)
+graft exec auth -- git apply - < auth.patch    # here: all or nothing
+graft exec auth -- git am < auth.patch         # a git format-patch series, kept as commits
+```
+
+`git apply` checks every hunk before it writes anything: if one does not
+apply, it exits non-zero, names the file, and leaves the graft as it was.
+Add `--3way` to apply what merges cleanly and leave conflict markers where
+it does not; it needs the graft's own edits staged first
+(`graft exec auth -- git add -A`), or it falls back to the strict apply. Applied files are ordinary
+changes in the graft: `graft status`, `graft log`, `graft radar`,
+`graft materialize` and `graft integrate` see them like any other edit.
+`graft import` is for replacing a graft's files with a whole directory or
+branch instead.
+
 To stay in the graft for several commands, use `cd "$(graft path auth)"`.
 Keep the quotes: older macOS installs may still use
 `~/Library/Application Support/graft` instead of `~/.graft`.
