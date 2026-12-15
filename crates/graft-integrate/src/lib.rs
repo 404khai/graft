@@ -40,9 +40,63 @@ pub enum Merged {
     Conflict {
         /// The file with conflict markers, when both sides still have it.
         markers: Option<Vec<u8>>,
-        /// Why, for people.
+        /// Why, for people. Says only what happened: a tool that was not
+        /// tried is never named as a cause.
         reason: String,
     },
+}
+
+/// How many times each line of `bytes` appears, newline included.
+fn line_counts(bytes: &[u8]) -> std::collections::HashMap<&[u8], usize> {
+    let mut counts = std::collections::HashMap::new();
+    for line in bytes.split_inclusive(|b| *b == b'\n') {
+        *counts.entry(line).or_default() += 1;
+    }
+    counts
+}
+
+/// Whether merging lost what the target ("ours") changed since the base:
+/// lines it added that the merged contents no longer have, lines it removed
+/// that the merge brought back, or a file it deleted that the merge restored.
+///
+/// `None` contents mean the file is absent from that side. Files with NUL
+/// bytes are compared whole, since line counts mean nothing for them.
+#[must_use]
+pub fn lost_target_changes(
+    base: Option<&[u8]>,
+    ours: Option<&[u8]>,
+    merged: Option<&[u8]>,
+) -> bool {
+    if ours == base {
+        return false;
+    }
+    if ours.is_none() {
+        // The target deleted the file; a landing that keeps it drops that.
+        return merged.is_some();
+    }
+    let Some(merged) = merged else {
+        return true;
+    };
+    let ours = ours.unwrap_or_default();
+    let base = base.unwrap_or_default();
+    if merged == ours {
+        return false;
+    }
+    if [base, ours, merged].iter().any(|b| b.contains(&0)) {
+        return true;
+    }
+    let (base, ours, merged) = (line_counts(base), line_counts(ours), line_counts(merged));
+    let look = |m: &std::collections::HashMap<&[u8], usize>, line: &[u8]| {
+        m.get(line).copied().unwrap_or(0)
+    };
+    ours.iter().any(|(line, &have)| {
+        // The target added copies of `line` (or had fewer removed) and the
+        // result does not hold them.
+        have > look(&base, line) && look(&merged, line) < have
+    }) || base.iter().any(|(line, &had)| {
+        // The target removed copies of `line` and the result restored them.
+        had > look(&ours, line) && look(&merged, line) > look(&ours, line)
+    })
 }
 
 /// Errors running the merge tools.
@@ -245,12 +299,12 @@ impl Merger {
             }
             return Ok(Merged::Conflict {
                 markers: Some(markers),
-                reason: "conflicts that neither a line merge nor Mergiraf resolved".to_owned(),
+                reason: "conflicts neither a line merge nor Mergiraf resolved".to_owned(),
             });
         }
         Ok(Merged::Conflict {
             markers: Some(markers),
-            reason: "line merge conflicts (Mergiraf is not installed)".to_owned(),
+            reason: "conflicts a line merge could not resolve".to_owned(),
         })
     }
 }
@@ -314,7 +368,54 @@ mod tests {
             markers.contains("<<<<<<< Root") && markers.contains(">>>>>>> graft"),
             "{markers}"
         );
-        assert!(reason.contains("Mergiraf is not installed"));
+        // The reason says what happened, not which tool was missing.
+        assert_eq!(reason, "conflicts a line merge could not resolve");
+    }
+
+    #[test]
+    fn target_changes_lost_when_a_merge_drops_them() {
+        // Nothing the target changed: never a loss.
+        assert!(!lost_target_changes(
+            Some(b"a\n"),
+            Some(b"a\n"),
+            Some(b"b\n")
+        ));
+        // The target added a line and the merge kept it.
+        assert!(!lost_target_changes(
+            Some(b"a\n"),
+            Some(b"a\nb\n"),
+            Some(b"a\nb\nc\n")
+        ));
+        // The target added a line the merge does not have.
+        assert!(lost_target_changes(
+            Some(b"a\n"),
+            Some(b"a\nb\n"),
+            Some(b"a\nc\n")
+        ));
+        // The target removed a line the merge brought back.
+        assert!(lost_target_changes(
+            Some(b"a\nb\n"),
+            Some(b"a\n"),
+            Some(b"a\nb\nc\n")
+        ));
+        // The merge deleted the file the target changed.
+        assert!(lost_target_changes(Some(b"a\n"), Some(b"a\nb\n"), None));
+        // The target deleted the file and the merge keeps it.
+        assert!(lost_target_changes(Some(b"a\n"), None, Some(b"a\nb\n")));
+        assert!(!lost_target_changes(Some(b"a\n"), None, None));
+        // A new file in the graft, absent on both sides before.
+        assert!(!lost_target_changes(None, None, Some(b"new\n")));
+        // Duplicate lines count by how many copies are left.
+        assert!(!lost_target_changes(
+            Some(b"a\n"),
+            Some(b"a\na\n"),
+            Some(b"a\na\n")
+        ));
+        assert!(lost_target_changes(
+            Some(b"a\n"),
+            Some(b"a\na\n"),
+            Some(b"a\n")
+        ));
     }
 
     /// Runs only where Mergiraf is installed (`$GRAFT_MERGIRAF` or `PATH`).

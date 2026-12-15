@@ -265,3 +265,23 @@ wins, then `git merge-file`, then Mergiraf (`$GRAFT_MERGIRAF` or
 only moved with `--update-checkout`, which fast-forwards Root's clean
 working tree.
 
+A conflict names the steps that left it (`conflicts a line merge could not
+resolve`, or `conflicts neither a line merge nor Mergiraf resolved`) and
+never blames a tool that was not tried. When Mergiraf is not installed, a
+conflict adds one note saying so, as a hint rather than a cause
+([ADR 0048](decisions/0048-integrate-diagnostics.md)).
+
+Replaying history one commit at a time can conflict on an intermediate
+commit whose final content merges cleanly — a `wip:` state that a later
+commit settles the same way the target did. That is no conflict of the
+graft, so integrate falls back to landing its changes as one commit and
+says so in the output. With a `resolver` that settles the commit, the
+history is kept instead.
+
+A landing that drops changes the target made since the graft's base — the
+graft was behind the shared files it touches — is reported on stderr,
+naming the files: `your branch is behind shared files you touch: landing
+drops changes <target> made since your base <commit> to <paths>`. What
+lands is unchanged; rebase onto the target to pick the changes up, or
+check the merge kept them.
+
