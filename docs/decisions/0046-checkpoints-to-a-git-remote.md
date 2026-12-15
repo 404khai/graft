@@ -1,4 +1,4 @@
-# 0045: Checkpoint live grafts to a git remote
+# 0046: Checkpoint live grafts to a git remote
 Status: proposed
 
 ## Context
@@ -261,8 +261,9 @@ carries large files without a host limit.
 2. `graft checkpoint ls [--remote]`, `graft checkpoint prune
    <graft>@<label>` and `graft restore <graft>@<label> [--as]
    [--backend]`; `graft ls` and `graft status` name a graft's newest
-   checkpoint and how many paths it has taken since, the way status already
-   names its diff base.
+   checkpoint, when it was taken and how many paths have changed since, and
+   `graft ls --json` carries them as a `checkpoint` object in the per-graft
+   object it already extends (ADR 0045).
 3. `graft checkpoint push` against Root's remote, and `--to-file` /
    `restore --from-file` for transfer with no network at all.
 4. Exclusion: blueprint env files, `[checkpoint] exclude`,
