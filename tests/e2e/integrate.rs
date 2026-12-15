@@ -1619,3 +1619,235 @@ fn integrate_flags_overlapping_live_grafts() {
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["radar"], serde_json::json!([]), "{json}");
 }
+
+/// The rows `graft queue` prints, as (state, graft) pairs.
+fn queue_rows(text: &str) -> Vec<(String, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            words.next()?.parse::<u64>().ok()?;
+            let state = words.next()?.to_owned();
+            let graft = words.next()?.to_owned();
+            Some((state, graft))
+        })
+        .collect()
+}
+
+/// Field report (Andre, 2026-12-15): `graft integrate --update-checkout`
+/// refused while Root had any uncommitted file, even one no other thread
+/// had touched. Root's edits outside the files being landed are allowed
+/// with `--allow-dirty`, and are left exactly as they were.
+#[test]
+fn allow_dirty_lands_when_root_changes_are_outside_the_landed_files() {
+    let f = Fixture::new("", &[("x.txt", "x\n"), ("sibling.txt", "sibling\n")]);
+    let a = f.new_graft("a");
+    std::fs::write(a.join("x.txt"), "graft x\n").unwrap();
+    std::fs::write(
+        f.repo.path().join("sibling.txt"),
+        "uncommitted work from another thread\n",
+    )
+    .unwrap();
+    let before = f.rev("main");
+
+    // Without the flag the refusal names the file and says how to proceed.
+    let o = f
+        .cmd()
+        .args([
+            "integrate",
+            "a",
+            "--onto",
+            "main",
+            "--update-checkout",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(json["results"][0]["code"], "root_not_clean", "{json}");
+    let output = json["results"][0]["output"].as_str().unwrap();
+    assert!(output.contains("sibling.txt"), "{output}");
+    assert!(output.contains("--allow-dirty"), "{output}");
+    assert_eq!(f.rev("main"), before);
+
+    f.ok(&[
+        "integrate",
+        "a",
+        "--onto",
+        "main",
+        "--update-checkout",
+        "--allow-dirty",
+    ]);
+    assert_eq!(
+        std::fs::read_to_string(f.repo.path().join("x.txt")).unwrap(),
+        "graft x\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(f.repo.path().join("sibling.txt")).unwrap(),
+        "uncommitted work from another thread\n",
+        "Root's own edit was discarded or overwritten"
+    );
+    assert_eq!(
+        out(f.repo.path(), &["status", "--porcelain"]),
+        " M sibling.txt\n"
+    );
+    assert_eq!(out(f.repo.path(), &["show", "main:x.txt"]), "graft x\n");
+}
+
+/// `--allow-dirty` never overwrites Root's uncommitted work: a path the
+/// integration lands is refused, named, and nothing moves.
+#[test]
+fn allow_dirty_refuses_changes_that_overlap_the_landing() {
+    let f = Fixture::new("", &[("x.txt", "x\n")]);
+    let a = f.new_graft("a");
+    std::fs::write(a.join("x.txt"), "graft x\n").unwrap();
+    std::fs::write(f.repo.path().join("x.txt"), "local edit\n").unwrap();
+    let before = f.rev("main");
+    for extra in [&[][..], &["--dry-run"][..]] {
+        let mut args = vec![
+            "integrate",
+            "a",
+            "--onto",
+            "main",
+            "--update-checkout",
+            "--allow-dirty",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let o = f.cmd().args(&args).output().unwrap();
+        assert!(!o.status.success(), "a dry run mispredicted the refusal");
+        let json: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+        assert_eq!(json["results"][0]["code"], "root_dirty_overlap", "{json}");
+        let output = json["results"][0]["output"].as_str().unwrap();
+        assert!(output.contains("  x.txt"), "{output}");
+        assert!(output.contains("without overwriting them"), "{output}");
+        assert_eq!(f.rev("main"), before);
+        assert_eq!(
+            std::fs::read_to_string(f.repo.path().join("x.txt")).unwrap(),
+            "local edit\n"
+        );
+    }
+}
+
+/// An untracked file Root holds where the integration adds one: the
+/// fast-forward would overwrite it, so even `--allow-dirty` refuses.
+#[test]
+fn allow_dirty_refuses_an_untracked_file_the_landing_would_overwrite() {
+    let f = Fixture::new("", &[("x.txt", "x\n")]);
+    let a = f.new_graft("a");
+    std::fs::write(a.join("added.txt"), "from the graft\n").unwrap();
+    std::fs::write(
+        f.repo.path().join("added.txt"),
+        "someone's untracked work\n",
+    )
+    .unwrap();
+    let before = f.rev("main");
+    let o = f
+        .cmd()
+        .args([
+            "integrate",
+            "a",
+            "--onto",
+            "main",
+            "--update-checkout",
+            "--allow-dirty",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(json["results"][0]["code"], "root_dirty_overlap", "{json}");
+    assert!(
+        json["results"][0]["output"]
+            .as_str()
+            .unwrap()
+            .contains("added.txt"),
+        "{json}"
+    );
+    assert_eq!(f.rev("main"), before);
+    assert_eq!(
+        std::fs::read_to_string(f.repo.path().join("added.txt")).unwrap(),
+        "someone's untracked work\n"
+    );
+}
+
+#[test]
+fn allow_dirty_needs_update_checkout() {
+    let f = Fixture::new("", &[("x.txt", "x\n")]);
+    let _ = f.new_graft("a");
+    f.cmd()
+        .args(["integrate", "a", "--onto", "main", "--allow-dirty"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--update-checkout"));
+}
+
+/// Field report (Andre, 2026-12-15): dead conflict requests accumulated in
+/// the queue with no way to remove them. `graft queue --prune` lists the
+/// requests that can never run again, then removes them, and keeps every
+/// request that still can.
+#[test]
+fn queue_prune_removes_only_requests_that_cannot_run() {
+    let f = Fixture::new(GATE, &[("check.sh", CHECK), ("src/a.txt", "a\n")]);
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    let c = f.new_graft("c");
+    std::fs::write(a.join("src/a.txt"), "a changed\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    // Two grafts stopped by the gate stay live: their requests can still run.
+    for g in [&b, &c] {
+        std::fs::write(g.join("broken"), "oops\n").unwrap();
+        f.cmd()
+            .args([
+                "integrate",
+                g.file_name().unwrap().to_str().unwrap(),
+                "--onto",
+                "land",
+            ])
+            .assert()
+            .failure();
+    }
+    let rows = queue_rows(&f.ok(&["queue"]));
+    assert_eq!(rows.len(), 3, "{rows:?}");
+    assert_eq!(rows[0].0, "landed", "{rows:?}");
+
+    // Nothing is dead yet, so --prune leaves the queue alone.
+    let nothing = f.ok(&["queue", "--prune"]);
+    assert!(nothing.contains("Nothing to prune"), "{nothing}");
+    assert_eq!(queue_rows(&f.ok(&["queue"])).len(), 3);
+
+    // Once c is pruned, its request can never run: only that one goes.
+    f.ok(&["prune", "c", "--force"]);
+    let dry = f.ok(&["queue", "--prune", "--dry-run"]);
+    assert!(dry.contains("would remove 1 request"), "{dry}");
+    assert!(dry.contains("its graft no longer exists"), "{dry}");
+    assert_eq!(
+        queue_rows(&f.ok(&["queue"])).len(),
+        3,
+        "a dry run removed a request"
+    );
+    let removed = f.ok(&["queue", "--prune"]);
+    assert!(removed.contains("removed 1 request"), "{removed}");
+    assert!(
+        removed.contains("2 requests left in the queue"),
+        "{removed}"
+    );
+    let rows = queue_rows(&f.ok(&["queue"]));
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert!(rows.iter().all(|(_, g)| g != "c"), "{rows:?}");
+    assert_eq!(rows[0].0, "landed", "{rows:?}");
+    assert_eq!(rows[1].0, "failed", "{rows:?}");
+
+    // --all clears the landed history too, and only when asked.
+    let dry = f.ok(&["queue", "--prune", "--all", "--dry-run"]);
+    assert!(dry.contains("would remove 2 requests"), "{dry}");
+    assert_eq!(queue_rows(&f.ok(&["queue"])).len(), 2);
+    let cleared = f.ok(&["queue", "--prune", "--all"]);
+    assert!(cleared.contains("removed 2 requests"), "{cleared}");
+    assert_eq!(
+        f.ok(&["queue"]),
+        "The integrate queue is empty.\n",
+        "the queue still has requests"
+    );
+}

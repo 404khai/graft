@@ -162,9 +162,12 @@ Land finished grafts as ordinary git history: `graft integrate a b` merges
 each graft onto the target's head in a scratch checkout (line merge, then
 [Mergiraf](https://mergiraf.org) when it is installed), runs the
 `[integrate] test` gate, and commits only if it passes. Before landing it flags live grafts
-that overlap the ones it lands, as Radar sees them. `graft queue` shows
-what landed and why anything stopped; `graft rebase b` brings a live graft
-up to date.
+that overlap the ones it lands, as Radar sees them. With `--update-checkout`
+Root's own branch is fast-forwarded too, and `--allow-dirty` lets another
+thread's uncommitted work stay in Root as long as it is not in the files
+being landed. `graft queue` shows what landed and why anything stopped;
+`graft queue --prune` lists the requests that can never run again and
+removes them. `graft rebase b` brings a live graft up to date.
 
 Split a task before agents start: `graft plan task.md` reads the files and
 symbols the task names, partitions them along the code's dependency graph

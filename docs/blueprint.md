@@ -263,5 +263,15 @@ Each file the graft changed is merged in turn: the side that changed it
 wins, then `git merge-file`, then Mergiraf (`$GRAFT_MERGIRAF` or
 `mergiraf` on `PATH`), then the resolver. Root's checked-out branch is
 only moved with `--update-checkout`, which fast-forwards Root's clean
-working tree.
+working tree. `--allow-dirty` (with `--update-checkout`) fast-forwards it
+while it has uncommitted changes too, but only when none of those paths is
+one the integration lands; those still stop it, named, as
+`root_dirty_overlap`. Root's own edits are never discarded, merged or
+committed ([ADR 0048](decisions/0048-allow-dirty-root-when-paths-are-disjoint.md)).
+
+`graft queue` shows the queue; `graft queue --prune` lists the requests
+that can never run again — their graft is gone, or is no longer live, so
+`graft integrate` would refuse them — and removes them. Landed requests
+stay unless `--all` is given, and `--dry-run` lists what would go
+([ADR 0049](decisions/0049-prune-dead-integrate-requests.md)).
 

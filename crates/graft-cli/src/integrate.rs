@@ -7,7 +7,8 @@
 //! with compare-and-swap. Root's working tree is never written, unless the
 //! operator passes `--update-checkout` for the branch Root has checked out.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
@@ -58,10 +59,17 @@ pub(crate) struct IntegrateArgs {
     /// integrated.
     #[arg(long)]
     prune: bool,
-    /// Allow landing on the branch Root has checked out: if Root's working
-    /// tree is clean, it is fast-forwarded with `git merge --ff-only`.
+    /// Allow landing on the branch Root has checked out: it is
+    /// fast-forwarded with `git merge --ff-only`, which needs a clean
+    /// working tree unless `--allow-dirty` says otherwise.
     #[arg(long)]
     update_checkout: bool,
+    /// With `--update-checkout`, fast-forward Root even when its working
+    /// tree has uncommitted changes, as long as none of those paths is one
+    /// the integration lands. Changes to files being landed still stop it,
+    /// named, with no work lost either way.
+    #[arg(long, requires = "update_checkout")]
+    allow_dirty: bool,
     /// A task description for the resolver hook.
     #[arg(long, value_name = "FILE")]
     task: Option<PathBuf>,
@@ -73,6 +81,7 @@ pub(crate) struct IntegrateArgs {
 
 /// Arguments for `graft queue`.
 #[derive(Debug, clap::Args)]
+#[allow(clippy::struct_excessive_bools)] // independent command-line flags
 pub(crate) struct QueueArgs {
     /// How many recent requests to show.
     #[arg(long, default_value_t = 20)]
@@ -81,6 +90,16 @@ pub(crate) struct QueueArgs {
     /// by default).
     #[arg(long, short)]
     verbose: bool,
+    /// List the requests that can never run again, then remove them: those
+    /// whose graft is gone or is no longer live. Landed requests stay.
+    #[arg(long)]
+    prune: bool,
+    /// With `--prune`, remove every request, landed ones included.
+    #[arg(long, requires = "prune")]
+    all: bool,
+    /// With `--prune`, list what would be removed and remove nothing.
+    #[arg(long, requires = "prune")]
+    dry_run: bool,
 }
 
 /// Arguments for `graft rebase`.
@@ -1167,7 +1186,9 @@ fn replay(
     Ok(Ok((commits, ran)))
 }
 
-/// Runs one queued request, testing its final tree before landing.
+/// Runs one queued request, testing its final tree before landing. The
+/// steps read in the order they run, so it stays one function.
+#[allow(clippy::too_many_lines)]
 fn attempt(
     ctx: &mut Ctx,
     entry: &Integration,
@@ -1238,6 +1259,13 @@ fn attempt(
             commits.push(extra);
         }
         let new = git(&dir, &["rev-parse", "HEAD"])?;
+        let refname = landed_ref(&spec, &entry.target, record);
+        if spec.mode == IntegrateMode::Commit
+            && let Some(stop) =
+                dirty_landing_refusal(ctx, &dir, &refname, &scratch.head, &new, args)?
+        {
+            return Ok(stop);
+        }
         log.push_str(&describe_commits(
             &commits,
             args.squash.then_some(originals.len()),
@@ -1251,12 +1279,7 @@ fn attempt(
         time("integrate: land", || {
             land(ctx, &dir, &start, &new, &entry.target, record, &spec, args)
         })?;
-        let _ = writeln!(
-            log,
-            "landed {} on {}",
-            &new[..12],
-            landed_ref(&spec, &entry.target, record)
-        );
+        let _ = writeln!(log, "landed {} on {refname}", &new[..12]);
         if spec.mode == IntegrateMode::Push {
             publish(ctx, &spec, &entry.target, record, &msg_path, &mut log)?;
         }
@@ -1351,6 +1374,78 @@ fn publish(
     Ok(())
 }
 
+/// The paths of `dir`'s changes, staged or not, and with `untracked` its
+/// untracked files too.
+fn dirty_paths(dir: &Path, untracked: bool) -> anyhow::Result<Vec<PathBuf>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "status",
+            "--porcelain",
+            "-z",
+            if untracked {
+                "--untracked-files=all"
+            } else {
+                "--untracked-files=no"
+            },
+            "--no-renames",
+        ])
+        .output()
+        .context("running git status")?;
+    if !out.status.success() {
+        bail!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    // Porcelain -z: `XY <path>` records, NUL-terminated.
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|r| r.len() > 3)
+        .map(|r| PathBuf::from(OsStr::from_bytes(&r[3..])))
+        .collect())
+}
+
+/// The paths landing `new` on `head` would write in Root: `dir` is a
+/// checkout that holds both commits.
+fn landing_paths(dir: &Path, head: &str, new: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["diff", "--name-only", "-z", "--no-renames", head, new])
+        .output()
+        .context("running git diff")?;
+    if !out.status.success() {
+        bail!(
+            "git diff failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|p| !p.is_empty())
+        .map(|p| PathBuf::from(OsStr::from_bytes(p)))
+        .collect())
+}
+
+/// The paths Root has changed that landing `new` would overwrite: exactly
+/// the paths `--allow-dirty` refuses on.
+fn dirty_overlap(root: &Path, dir: &Path, head: &str, new: &str) -> anyhow::Result<Vec<PathBuf>> {
+    let landing: HashSet<PathBuf> = landing_paths(dir, head, new)?.into_iter().collect();
+    // Untracked files count here too: the fast-forward leaves them alone
+    // unless it lands that very path, which would overwrite one.
+    let mut overlap: Vec<PathBuf> = dirty_paths(root, true)?
+        .into_iter()
+        .filter(|p| landing.contains(p))
+        .collect();
+    overlap.sort();
+    overlap.dedup();
+    Ok(overlap)
+}
+
 /// Why landing on `target`, which Root has checked out, is refused: Root's
 /// working tree would fall behind (no `--update-checkout`), or has
 /// changes so it cannot be fast-forwarded. Checked before any work and
@@ -1377,19 +1472,66 @@ fn checkout_refusal(
     }
     // Untracked files are left alone by a fast-forward, so only tracked
     // changes stop it.
-    let dirty = git(root, &["status", "--porcelain", "--untracked-files=no"])?;
-    if !dirty.is_empty() {
-        return Ok(Some(
-            Outcome::stop(
-                IntegrationState::Failed,
-                format!(
-                    "Root's working tree has changes, so it cannot be fast-forwarded:\n{dirty}"
-                ),
-            )
-            .with_code("root_not_clean"),
-        ));
+    let dirty = dirty_paths(root, false)?;
+    if dirty.is_empty() || args.allow_dirty {
+        return Ok(None);
     }
-    Ok(None)
+    let listed: Vec<String> = dirty.iter().map(|p| format!("  {}", p.display())).collect();
+    let how = crate::agent::suggest(
+        "pass --allow-dirty to land anyway when none of those files is one being landed, or commit or stash them",
+        "pass allow_dirty: true to land anyway when none of those files is one being landed, or commit or stash them",
+    );
+    Ok(Some(
+        Outcome::stop(
+            IntegrationState::Failed,
+            format!(
+                "Root's working tree has changes, so it cannot be fast-forwarded:\n{}\n{how}",
+                listed.join("\n")
+            ),
+        )
+        .with_code("root_not_clean"),
+    ))
+}
+
+/// The half of [`checkout_refusal`] only the landing commit can answer:
+/// with `--allow-dirty`, Root's changes are allowed past the refusal above
+/// only if none of them is a path this integration writes. They are
+/// otherwise left exactly as they were.
+fn dirty_landing_refusal(
+    ctx: &Ctx,
+    dir: &Path,
+    refname: &str,
+    head: &CommitId,
+    new: &str,
+    args: &IntegrateArgs,
+) -> anyhow::Result<Option<Outcome>> {
+    if !args.allow_dirty || ctx.located.repo.head_ref()?.as_deref() != Some(refname) {
+        return Ok(None);
+    }
+    let root = &ctx.located.record.path;
+    let overlap = dirty_overlap(root, dir, head.as_str(), new)?;
+    if overlap.is_empty() {
+        return Ok(None);
+    }
+    let listed: Vec<String> = overlap
+        .iter()
+        .map(|p| format!("  {}", p.display()))
+        .collect();
+    let how = crate::agent::suggest(
+        "commit or stash those files (or leave them out of the graft), then land again; --allow-dirty never discards or merges Root's uncommitted changes",
+        "commit or stash those files (or leave them out of the graft), then integrate again; allow_dirty never discards or merges Root's uncommitted changes",
+    );
+    Ok(Some(
+        Outcome::stop(
+            IntegrationState::Failed,
+            format!(
+                "Root's uncommitted changes include {} this integration lands, so --allow-dirty cannot fast-forward them without overwriting them:\n{}\n{how}",
+                if overlap.len() == 1 { "a file" } else { "files" },
+                listed.join("\n")
+            ),
+        )
+        .with_code("root_dirty_overlap"),
+    ))
 }
 
 /// [`checkout_refusal`] when `entry` lands on the branch Root has checked
@@ -1659,18 +1801,22 @@ pub(crate) fn integrate(
     Ok((out, code))
 }
 
-/// `graft queue`.
+/// `graft queue`, and `graft queue --prune`.
 pub(crate) fn queue(args: &QueueArgs, env: &Environment) -> anyhow::Result<Output> {
-    let ctx = open(env)?;
-    let all = ctx.located.store.integrations(args.limit)?;
+    let mut ctx = open(env)?;
+    let all = ctx.located.store.all_integrations()?;
     if all.is_empty() {
         return Ok(Output::stdout("The integrate queue is empty.\n".to_owned()));
     }
+    if args.prune {
+        return prune(&mut ctx, args, &all);
+    }
+    let recent = &all[all.len().saturating_sub(args.limit as usize)..];
     let mut s = format!(
         "{:>4}  {:<9} {:<20} {:<20} {:<12} WHEN\n",
         "ID", "STATE", "GRAFT", "TARGET", "COMMIT"
     );
-    for i in &all {
+    for i in recent {
         let state = if i.dry_run && i.state == IntegrationState::Queued {
             "queued*"
         } else {
@@ -1705,6 +1851,80 @@ pub(crate) fn queue(args: &QueueArgs, env: &Environment) -> anyhow::Result<Outpu
             }
         }
     }
+    Ok(Output::stdout(s))
+}
+
+/// Why request `i` can never run again, or `None` if it still can (or
+/// already did). A request is dead once the graft it names is gone, or is
+/// no longer live: `graft integrate` refuses a graft that is not live, so
+/// nothing will ever pick the request up.
+fn dead_reason(ctx: &Ctx, i: &Integration) -> anyhow::Result<Option<String>> {
+    if matches!(
+        i.state,
+        IntegrationState::Landed | IntegrationState::Checked
+    ) {
+        return Ok(None);
+    }
+    Ok(match ctx.located.store.graft_by_id(i.graft_id)? {
+        None => Some("its graft no longer exists".to_owned()),
+        Some(r) if r.state != GraftState::Live => {
+            Some(format!("its graft is {}, not live", r.state))
+        }
+        Some(_) => None,
+    })
+}
+
+/// `graft queue --prune`: lists what it removes, then removes it.
+fn prune(ctx: &mut Ctx, args: &QueueArgs, all: &[Integration]) -> anyhow::Result<Output> {
+    let mut chosen = Vec::new();
+    for i in all {
+        let reason = if args.all {
+            "cleared by --all".to_owned()
+        } else {
+            match dead_reason(ctx, i)? {
+                Some(reason) => reason,
+                None => continue,
+            }
+        };
+        chosen.push((i, reason));
+    }
+    let mut s = String::new();
+    let (verb, left) = if args.dry_run {
+        ("would remove", all.len())
+    } else {
+        for (i, _) in &chosen {
+            ctx.located.store.delete_integration(i.id)?;
+        }
+        ("removed", all.len() - chosen.len())
+    };
+    if chosen.is_empty() {
+        let _ = writeln!(
+            s,
+            "Nothing to prune: no request's graft is gone or no longer live; {} in the queue.",
+            crate::grafts::plural(all.len(), "request", "requests")
+        );
+        return Ok(Output::stdout(s));
+    }
+    let _ = writeln!(
+        s,
+        "{verb} {}:",
+        crate::grafts::plural(chosen.len(), "request", "requests")
+    );
+    for (i, reason) in &chosen {
+        let _ = writeln!(
+            s,
+            "{:>4}  {:<9} {:<20} {:<20} {reason}",
+            i.id,
+            i.state.as_str(),
+            i.graft_name,
+            i.target
+        );
+    }
+    let _ = writeln!(
+        s,
+        "{} left in the queue.",
+        crate::grafts::plural(left, "request", "requests")
+    );
     Ok(Output::stdout(s))
 }
 
