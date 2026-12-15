@@ -453,7 +453,7 @@ pub(crate) fn run_in(
 }
 
 /// A writable home and temp area for one scratch run: Integrate's test
-/// gate and resolver, or a Radar behaviour check (ADR 0048).
+/// gate and resolver, or a Radar behaviour check (ADR 0053).
 ///
 /// It is created under the Root's `tmp/`, outside the checkout the run
 /// happens in, and removed when the run ends. A suite that writes its

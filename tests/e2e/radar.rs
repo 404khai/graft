@@ -248,7 +248,7 @@ fn seeded_pair(f: &Fixture) -> (PathBuf, PathBuf) {
 }
 
 /// A behaviour check runs under `bash` when it is available and gets a
-/// writable home of its own, like Integrate's gate (ADR 0048): arrays,
+/// writable home of its own, like Integrate's gate (ADR 0053): arrays,
 /// `[[ ... ]]` and a cache under `$HOME` work in `[radar] test`, so the
 /// seeded conflict is still measured rather than reported as a broken
 /// command.

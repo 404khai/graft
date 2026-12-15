@@ -186,7 +186,7 @@ timeout_secs = 120
 | --- | --- |
 | `test` | Shell command, run confined in the scratch checkout's top level with `GRAFT_RADAR=1` ([the sandbox's environment contract](sandbox.md)). Approve it with `graft trust`. Without it, Radar reports path, symbol and merge-conflict overlaps only. |
 | `timeout_secs` | How long one run may take (default 300). A run past it is killed and counts as failing. |
-| `shell` | The shell that runs `test`: a program name or an absolute path, default `bash` when it is on `PATH` and `sh` otherwise ([ADR 0048](decisions/0048-a-usable-gate-shell-and-home.md)). Changing it needs a new `graft trust`. |
+| `shell` | The shell that runs `test`: a program name or an absolute path, default `bash` when it is on `PATH` and `sh` otherwise ([ADR 0053](decisions/0053-a-usable-gate-shell-and-home.md)). Changing it needs a new `graft trust`. |
 
 Layers already in the cache are cloned into the scratch checkouts; Radar
 never builds one.
@@ -248,7 +248,7 @@ branch = "main"               # the target, if not Root's current branch
 | `test` | Shell command run confined in the merged scratch checkout. Exit 0 lets the graft land; anything else stops it with the output in `graft queue`. Without it grafts land untested, and `graft integrate` says so (`note: no test gate configured; grafts land untested (set [integrate] test in graft.toml)`); `graft integrate --help` shows the snippet. |
 | `resolver` | Shell command run when files still conflict after the line and structural merges, with `GRAFT_CONFLICTS` (newline-separated paths, each holding git conflict markers), `GRAFT_INTEGRATE_INFO` (a directory with `graft.diff`, `root.diff`, `graft.oplog`, and `task.md` from `--task`) and `GRAFT_NAME`. It must leave no conflict markers. |
 | `timeout_secs` | Limit for the gate and the resolver (default 300). |
-| `shell` | The shell that runs `test` and `resolver`: a program name or an absolute path, default `bash` when it is on `PATH` and `sh` otherwise. A shell named here must exist on the machine that lands the graft, and changing it needs a new `graft trust` ([ADR 0048](decisions/0048-a-usable-gate-shell-and-home.md)). |
+| `shell` | The shell that runs `test` and `resolver`: a program name or an absolute path, default `bash` when it is on `PATH` and `sh` otherwise. A shell named here must exist on the machine that lands the graft, and changing it needs a new `graft trust` ([ADR 0053](decisions/0053-a-usable-gate-shell-and-home.md)). |
 | `mode` | `commit` (default), `branch` (land on `refs/heads/graft/<name>` in Root), or `push`: as `branch`, then push it to `remote`, and with `pr = true` open a pull request into the target with `gh`. `push` is the only mode that uses the network. |
 | `remote` | The remote `push` mode pushes to (default `origin`). |
 | `pr` | With `mode = "push"`, open a pull request (default `false`). |

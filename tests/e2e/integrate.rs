@@ -1031,7 +1031,7 @@ fn integrate_toml(script: &str) -> String {
 /// the checkout and removed when the run ends: a suite that writes
 /// `user://` data, caches or logs under `$HOME`, `$XDG_*` or `$TMPDIR`
 /// passes without redirecting them into the tree, so it cannot leak a
-/// `.gate-home/` of its own into what lands (ADR 0048).
+/// `.gate-home/` of its own into what lands (ADR 0053).
 #[test]
 fn a_gate_gets_a_writable_home_outside_the_checkout() {
     let gate = concat!(
@@ -1124,7 +1124,7 @@ fn a_scratch_home_never_reaches_a_landed_commit() {
 
 /// A gate's shell is `bash` when it is on `PATH`: arrays, `[[ ... ]]` and
 /// `local` are what suites and agents write, and on Debian and Ubuntu
-/// `/bin/sh` is dash, which rejects them (ADR 0048).
+/// `/bin/sh` is dash, which rejects them (ADR 0053).
 #[test]
 #[allow(clippy::print_stderr)] // skipping says so in the log
 fn a_gate_runs_under_bash_when_it_is_available() {
@@ -1637,7 +1637,7 @@ impl Fixture {
         (String::from_utf8(o.stdout).unwrap(), o.stderr)
     }
 
-    /// Scratch homes left under `roots/*/tmp/` (ADR 0048).
+    /// Scratch homes left under `roots/*/tmp/` (ADR 0053).
     fn scratch_homes(&self) -> usize {
         let roots = self.home.path().join("roots");
         std::fs::read_dir(roots)

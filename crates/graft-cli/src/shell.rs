@@ -1,4 +1,4 @@
-//! The shell that runs a repository command from `graft.toml` (ADR 0048).
+//! The shell that runs a repository command from `graft.toml` (ADR 0053).
 //!
 //! Integrate's test gate and resolver, and Radar's behaviour checks, are
 //! shell commands belonging to the repository. They run under `bash` when

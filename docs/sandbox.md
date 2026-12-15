@@ -5,7 +5,7 @@ Integrate's `[integrate] test` gate and resolver, and Radar's `[radar] test`
 behaviour checks. This page says exactly what such a command may write,
 what it may not, and what Graft puts in its environment, so a suite that
 needs a home or a temp directory does not have to guess (ADR 0014, ADR
-0048).
+0053).
 
 The mechanism is [Landlock](https://landlock.io/) on Linux and Seatbelt
 (`sandbox-exec`) on macOS. Both restrict **writes** only: reads are

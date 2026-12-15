@@ -115,7 +115,7 @@ pub struct RadarSpec {
     /// How long one run may take, in seconds.
     pub timeout_secs: u64,
     /// The shell that runs the check: a program name or an absolute path.
-    /// `None` uses `bash` when it is on `PATH`, else `sh` (ADR 0048).
+    /// `None` uses `bash` when it is on `PATH`, else `sh` (ADR 0053).
     pub shell: Option<String>,
 }
 
@@ -156,7 +156,7 @@ pub struct IntegrateSpec {
     pub timeout_secs: u64,
     /// The shell that runs the gate and the resolver: a program name or
     /// an absolute path. `None` uses `bash` when it is on `PATH`, else
-    /// `sh` (ADR 0048).
+    /// `sh` (ADR 0053).
     pub shell: Option<String>,
     /// Commit or branch.
     pub mode: IntegrateMode,
@@ -170,7 +170,7 @@ pub struct IntegrateSpec {
 
 /// The `shell` key of a table that runs repository commands: one program
 /// name or absolute path, never a shell command line of its own (ADR
-/// 0048).
+/// 0053).
 fn shell_program(
     at: &Locator<'_>,
     table: &str,
