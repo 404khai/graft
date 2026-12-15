@@ -1,4 +1,4 @@
-# 0046: Checkpoint live grafts to a git remote
+# 0047: Checkpoint live grafts to a git remote
 Status: proposed
 
 ## Context
