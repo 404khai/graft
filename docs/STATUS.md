@@ -66,7 +66,7 @@ Status: done (#3, #4)
   - Removal retries a bounded number of times when a pass leaves a directory not empty (seen on the macOS runner with the 200k-file large fixture), and, between attempts, sweeps what is left by listing it all before deleting any of it (on the macOS runner `remove_dir_all` kept missing the same directory pass after pass); otherwise it names what is left: `backend::tests::*`, `reflink_backend::prunes_a_graft_with_many_files_and_nothing_else` (20,000 files, a read-only directory, a symlink to Root).
 - [x] Copy fallback works on ext4 and prints a single clear warning.
   - `grafts::warns_exactly_once_when_copying_instead_of_reflinking` passes on the Ubuntu runner (ext4); the `bench` run on an ext4 loop mount printed exactly one warning and copied the 1 GiB tree correctly (`graft ls`: 1.0 GiB). `warns_once_when_graft_home_is_on_another_filesystem` covers the cross-filesystem case.
-  - Since ADR 0043 the warning is shown once per Root and reason, not on every `graft new` (`[fs] copy_warning` changes that): `grafts::copy_warning_is_shown_once_per_root_unless_configured`.
+  - Since ADR 0044 the warning is shown once per Root and reason, not on every `graft new` (`[fs] copy_warning` changes that): `grafts::copy_warning_is_shown_once_per_root_unless_configured`.
 - [x] `graft ls` shows `creating` instead of probing disk use or changes before a graft is ready.
   - `grafts::ls_reports_creating_without_measuring_an_incomplete_graft`.
 

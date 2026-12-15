@@ -107,7 +107,7 @@ Entries in `roots/` whose name is not a valid Root ID, or that contain no
 | 16 | Adds `run/graftd.log.1` (ADR 0031) | None: additive; never read by Graft except into a report |
 | 17 | Adds `telemetry/` (ADR 0034) | None: additive; created only on opt-in, deleted on opt-out |
 | 18 | Adds `git.worktrees` to `config.toml`; grafts created with it on are git worktrees of Root: a registration in Root's `.git/worktrees/graft-<name>/`, a `refs/heads/graft-live/<name>/live` branch, `extensions.worktreeConfig` in Root's config, and `grafts/<graft-id>/dotgit` for virtual grafts (ADR 0036) | None: additive and opt-in; a graft's layout is read from disk, so grafts from earlier formats keep their private repositories |
-| 19 | Adds `fs.copy_warning` to `config.toml` and `copy-fallback` (UTF-8 text, the copy reason last warned about) to each Root's directory (ADR 0043) | None: additive; a Root without the file warns once more, and older binaries ignore it |
+| 19 | Adds `fs.copy_warning` to `config.toml` and `copy-fallback` (UTF-8 text, the copy reason last warned about) to each Root's directory (ADR 0044) | None: additive; a Root without the file warns once more, and older binaries ignore it |
 
 ## `config.toml`
 
@@ -117,7 +117,7 @@ TOML. Optional; a missing file means defaults. Unknown keys are an error.
 | --- | --- | --- | --- |
 | `log.filter` | string | `"warn"` | `tracing` filter directive. `$GRAFT_LOG` overrides it. |
 | `fs.backend` | string | `"reflink"` | Backend for new grafts: `reflink`, `fuse` (Linux) or `nfs` (macOS). `$GRAFT_FS` and `graft new --backend` override it. |
-| `fs.copy_warning` | string | `"once"` | (v19) When `graft new` warns that it copied files instead of reflinking them: `once` per Root and reason (recorded in `copy-fallback`), `always`, or `never`. The counts line on stdout and `graft doctor` report copies either way (ADR 0043). |
+| `fs.copy_warning` | string | `"once"` | (v19) When `graft new` warns that it copied files instead of reflinking them: `once` per Root and reason (recorded in `copy-fallback`), `always`, or `never`. The counts line on stdout and `graft doctor` report copies either way (ADR 0044). |
 | `git.worktrees` | bool | `false` | (v18) Register grafts created from now on as git worktrees of Root, so `git worktree list`, editors and git clients list them (ADR 0036). Existing grafts keep their layout. |
 
 ## Identifiers
