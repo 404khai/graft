@@ -212,12 +212,14 @@ Restore a graft's changes to a ring made with graft_ring (on a reflink graft: it
 
 ### `graft_radar`
 
-Overlaps between live grafts, as JSON: same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour). To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all). (read-only)
+Overlaps between live grafts, as JSON: same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour). With forecast: true, instead merge a set of grafts onto the target's head in memory, in the order given, and report every file whose changes two of them (or Root and one of them) would have to resolve by hand before integrate: JSON {target, order, conflicts, overlaps, notes}. To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all). (read-only)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `check` | boolean | no | Run the behaviour checks (speculative merges with the [radar] test) first. |
+| `forecast` | boolean | no | Forecast merge conflicts across names (default: every live graft) instead of listing overlaps. |
 | `graft` | string | no | Only overlaps involving this graft. |
+| `names` | array of string | no | Grafts to forecast, in the order they would land. |
 
 ### `graft_integrate`
 

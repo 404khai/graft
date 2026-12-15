@@ -168,6 +168,8 @@ fn watch_reports_a_symbol_overlap_within_five_seconds() {
     assert!(latency < Duration::from_secs(5), "took {latency:?}");
 }
 
+const PY: &str = "def one():\n    return 1\n\n\ndef two():\n    return 2\n";
+
 const CALC: &str = "def rate():\n    return 2\n\n\ndef total(x):\n    return x * rate()\n\n\ndef tax(x):\n    return x // 10\n";
 const RADAR_TOML: &str =
     "[radar]\ntest = \"for t in test_*.py; do python3 $t || exit 1; done\"\ntimeout_secs = 120\n";
@@ -346,4 +348,140 @@ fn notice_prints_the_snippet_for_the_project_type_until_init_radar_adds_it() {
     );
     assert!(!notes.contains("c + d: different bases"), "{notes}");
     assert!(!notes.contains("not approved"), "{notes}");
+}
+
+/// The paths of the conflict rows, as `(grafts, path)`.
+fn conflicts(v: &serde_json::Value) -> Vec<(String, String)> {
+    v["overlaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            (
+                format!(
+                    "{}+{}",
+                    o["grafts"][0].as_str().unwrap(),
+                    o["grafts"][1].as_str().unwrap()
+                ),
+                o["path"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+/// Andre's (CAPY-1) ask, 2026-12-15: which of a set of grafts would
+/// conflict if integrated, before integrating them. No `[radar] test`, no
+/// `graft trust`, and nothing written.
+#[test]
+#[allow(clippy::many_single_char_names)] // f, a, b, c, v: the fixture's grafts
+fn forecast_names_the_pairs_that_would_conflict() {
+    let f = Fixture::new(&[("lib.py", PY), ("calc.py", CALC)]);
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    let c = f.new_graft("c");
+    edit(&a, "lib.py", "return 1", "return 10");
+    edit(&b, "lib.py", "return 1", "return 11");
+    edit(&c, "calc.py", "x // 10", "x // 5");
+
+    let v = f.json(&["--forecast"]);
+    assert_eq!(
+        conflicts(&v),
+        [("a+b".to_owned(), "lib.py".to_owned())],
+        "{v}"
+    );
+    assert_eq!(v["conflicts"], 1);
+    assert_eq!(v["order"], serde_json::json!(["a", "b", "c"]));
+    assert_eq!(v["target"]["branch"], "main");
+    assert!(
+        !v["overlaps"][0]["detail"].as_str().unwrap().is_empty(),
+        "{v}"
+    );
+
+    // A given set: only these grafts, in this order.
+    let v = f.json(&["--forecast", "c", "b"]);
+    assert_eq!(v["order"], serde_json::json!(["c", "b"]));
+    assert!(conflicts(&v).is_empty(), "{v}");
+    let v = f.json(&["--forecast", "b", "a"]);
+    assert_eq!(
+        conflicts(&v),
+        [("b+a".to_owned(), "lib.py".to_owned())],
+        "{v}"
+    );
+
+    // Text, too, and nothing was written: no scratch, no changed graft.
+    let text = f.ok(&["radar", "--forecast"]);
+    assert!(
+        text.contains("conflict") && text.contains("lib.py"),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(a.join("lib.py"))
+            .unwrap()
+            .matches("return 10")
+            .count(),
+        1
+    );
+    let root_dir = std::fs::read_dir(f.home.path().join("roots"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert!(!root_dir.join("forecast").exists(), "forecast left scratch");
+    let dirty = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(f.repo.path())
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&dirty.stdout), "");
+}
+
+#[test]
+fn forecast_reports_a_conflict_with_root_when_root_moved() {
+    let f = Fixture::new(&[("lib.py", PY)]);
+    let a = f.new_graft("a");
+    edit(&a, "lib.py", "return 1", "return 10");
+    // Root moves under the graft: the graft's base is no longer Root's head.
+    edit(f.repo.path(), "lib.py", "return 1", "return 99");
+    git(f.repo.path(), &["add", "-A"]);
+    git(f.repo.path(), &["commit", "-qm", "root moves"]);
+    let v = f.json(&["--forecast"]);
+    assert_eq!(
+        conflicts(&v),
+        [("Root (main)+a".to_owned(), "lib.py".to_owned())],
+        "{v}"
+    );
+}
+
+#[test]
+fn forecast_says_so_when_a_set_merges_cleanly() {
+    let f = Fixture::new(&[("lib.py", PY)]);
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    edit(&a, "lib.py", "return 1", "return 10");
+    edit(&b, "lib.py", "def two", "def second");
+    let v = f.json(&["--forecast"]);
+    assert_eq!(v["conflicts"], 0);
+    assert!(f.ok(&["radar", "--forecast"]).contains("No conflicts"));
+    // A never-committed graft is forecast from its working tree, and so is
+    // one with nothing changed yet.
+    let v = f.json(&["--forecast", "a", "b"]);
+    assert_eq!(v["order"], serde_json::json!(["a", "b"]));
+}
+
+#[test]
+fn forecast_refuses_grafts_it_cannot_forecast() {
+    let f = Fixture::new(&[("lib.py", PY)]);
+    f.new_graft("a");
+    let out = f
+        .cmd()
+        .args(["radar", "--forecast", "nope"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("no graft named nope"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
