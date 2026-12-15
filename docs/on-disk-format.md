@@ -1,6 +1,6 @@
 # On-disk format
 
-**Format version: 20** (metadata schema v11)
+**Format version: 21** (metadata schema v11)
 
 This file describes everything Graft persists. Any change to a structure
 below bumps the format version, adds a migration, and updates this file in
@@ -64,8 +64,12 @@ $GRAFT_HOME/
         ├── radar/              mode 0700, Radar's scratch checkouts (ADR 0016);
         │                       each is removed when its check ends
         ├── tmp/                mode 0700, created by `graft run` (ADR 0014)
-        │   └── <graft-id>/     a graft's private TMPDIR, mode 0700;
-        │                       removed when the graft is pruned
+        │   ├── <graft-id>/     a graft's private TMPDIR, mode 0700;
+        │   │                   removed when the graft is pruned
+        │   └── scratch-<pid>-<nanos>/  (v20) the home, TMPDIR and XDG
+        │                       directories of one gate, resolver or Radar
+        │                       check, mode 0700, removed when it ends
+        │                       (ADR 0053)
         ├── logs/               mode 0700, created by the first layer build
         │   └── layer-<layer-key>.log  mode 0600, output of the build that
         │                       made the layer; removed with the layer by
@@ -108,7 +112,8 @@ Entries in `roots/` whose name is not a valid Root ID, or that contain no
 | 17 | Adds `telemetry/` (ADR 0034) | None: additive; created only on opt-in, deleted on opt-out |
 | 18 | Adds `git.worktrees` to `config.toml`; grafts created with it on are git worktrees of Root: a registration in Root's `.git/worktrees/graft-<name>/`, a `refs/heads/graft-live/<name>/live` branch, `extensions.worktreeConfig` in Root's config, and `grafts/<graft-id>/dotgit` for virtual grafts (ADR 0036) | None: additive and opt-in; a graft's layout is read from disk, so grafts from earlier formats keep their private repositories |
 | 19 | Adds `fs.copy_warning` to `config.toml` and `copy-fallback` (UTF-8 text, the copy reason last warned about) to each Root's directory (ADR 0044) | None: additive; a Root without the file warns once more, and older binaries ignore it |
-| 20 | Schema v11: `grafts.workdir`, the directory an adopted graft lives in (ADR 0051); a graft with no `workdir` keeps its working tree under `mounts/` | Schema v10 → v11 runs automatically on open; one nullable column added |
+| 20 | Adds `tmp/scratch-<pid>-<nanos>/`, the writable home of one gate, resolver or Radar run (ADR 0053) | None: additive and transient; one left by a killed process is small and never read back |
+| 21 | Schema v11: `grafts.workdir`, the directory an adopted graft lives in (ADR 0051); a graft with no `workdir` keeps its working tree under `mounts/` | Schema v10 → v11 runs automatically on open; one nullable column added |
 
 ## `config.toml`
 

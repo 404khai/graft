@@ -1161,7 +1161,7 @@ fn short(id: &str) -> &str {
     &id[..7.min(id.len())]
 }
 
-fn plural(n: usize, one: &str, many: &str) -> String {
+pub(crate) fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 

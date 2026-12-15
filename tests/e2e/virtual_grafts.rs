@@ -507,7 +507,8 @@ mod fuse {
         let out = graft_d(home).current_dir(repo).args(args).output().unwrap();
         assert!(
             out.status.success(),
-            "graft {args:?} failed: {}",
+            "graft {args:?} failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).unwrap()
@@ -781,6 +782,44 @@ mod fuse {
         assert!(String::from_utf8_lossy(&o.stderr).contains("predates its last rebase"));
         // And it integrates cleanly on top.
         run(h, r, &["integrate", "v", "--onto", "land"]);
+    }
+
+    /// ADR 0054: a rebase tombstones the sidecar a deleted file leaves
+    /// behind, so the graft's view matches the target's intent.
+    #[test]
+    fn a_virtual_rebase_drops_the_sidecar_of_a_deleted_script() {
+        require_fuse();
+        let home = tempfile::tempdir().unwrap();
+        let _daemon = Daemon(home.path());
+        let repo = crate::git_repo();
+        let (h, r) = (home.path(), repo.path());
+        std::fs::create_dir(r.join("game")).unwrap();
+        std::fs::write(r.join("game/foo.gd"), "extends Node\n").unwrap();
+        std::fs::write(r.join("game/foo.gd.uid"), "uid://abc\n").unwrap();
+        std::fs::write(r.join("b.txt"), "b\n").unwrap();
+        crate::git(r, &["add", "-A"]);
+        crate::git(r, &["commit", "-qm", "game"]);
+        crate::git(r, &["branch", "land"]);
+        init(h, r);
+        let v = new_fuse(h, r, "v");
+        std::fs::remove_file(v.join("game/foo.gd")).unwrap();
+        // Root moves the target under v while v is mounted.
+        crate::git(r, &["checkout", "-q", "land"]);
+        std::fs::write(r.join("b.txt"), "b from Root\n").unwrap();
+        crate::git(r, &["commit", "-qam", "chore: move the target"]);
+        crate::git(r, &["checkout", "-q", "main"]);
+
+        let out = run(h, r, &["rebase", "v", "--onto", "land"]);
+        assert!(
+            out.contains("sidecar dropped with game/foo.gd: game/foo.gd.uid"),
+            "{out}"
+        );
+        assert!(
+            !v.join("game/foo.gd.uid").exists(),
+            "the stale sidecar is gone"
+        );
+        let status = run(h, r, &["status", "v"]);
+        assert!(status.contains("D game/foo.gd.uid"), "{status}");
     }
 
     /// AGENTS.md Phase 14: admission rejects a write to a symbol another

@@ -28,7 +28,8 @@ object ([ADR 0025](decisions/0025-mcp-errors-for-agents.md)):
 | `backend_unsupported` | The graft's backend cannot do this (bud, ring and rewind need a virtual graft). |
 | `work_would_be_lost` | `graft_prune` without `force` on a graft with work neither Root nor any branch has. |
 | `checkout_would_fall_behind` | `graft_integrate` onto the branch Root has checked out, without `update_checkout: true` (a dry run reports it too). |
-| `root_not_clean` | `update_checkout`, but Root has changes to tracked files. |
+| `root_not_clean` | `update_checkout` without `allow_dirty`, and Root has changes to tracked files. |
+| `root_dirty_overlap` | `allow_dirty`, but some of Root's uncommitted changes are files this integration lands; the paths are named and nothing is overwritten. |
 | `conflict`, `gate_failed`, `not_approved`, `nothing_to_integrate`, `claimed` | Why a `graft_integrate` request stopped; each request's code is in the results in `output`, and the call's code is the first one's. |
 | `command_failed` | A `graft_run` command exited non-zero or was killed; the error also carries `exit_code`, `signal`, `stdout`, `stderr`, `duration_ms`. |
 | `fsck_failed` | `graft_fsck` found at least one error; the findings are in `output`. |
@@ -247,7 +248,7 @@ Merge grafts onto a branch of Root through the integrate queue, preserving order
 | `prune` | boolean | no | Prune each graft once it has landed. |
 | `squash` | boolean | no | Opt in to a single commit instead of preserving commits, messages and authors. |
 | `update_checkout` | boolean | no | Allow landing on the branch Root has checked out: Root's working tree is fast-forwarded, which needs no changes to tracked files (untracked files are left alone). |
-| `test` | string | no | Shell command to use as this call's test gate instead of graft.toml's [integrate] test, e.g. "cargo test". Runs confined to the scratch checkout; needs no graft trust. |
+| `test` | string | no | Shell command to use as this call's test gate instead of graft.toml's [integrate] test, e.g. "cargo test". Runs confined to the scratch checkout plus a writable home and TMPDIR of its own, outside the checkout (docs/sandbox.md); needs no graft trust. |
 
 ### `graft_plan`
 

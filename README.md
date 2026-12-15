@@ -164,12 +164,19 @@ each graft onto the target's head in a scratch checkout (line merge, then
 [Mergiraf](https://mergiraf.org) when it is installed), warns by name when
 a landing would drop changes the target made since the graft's base, runs the
 `[integrate] test` gate, and commits only if it passes. Before landing it flags live grafts
-that overlap the ones it lands, as Radar sees them. `graft queue` shows
-what landed and why anything stopped; `graft rebase b` brings a live graft
-up to date. A graft that has landed can be opened again for a review round:
-`graft reopen b` returns it to `live` on the branch it landed on, so the fix
-commits land on top of what already landed instead of needing a new graft
-([ADR 0052](docs/decisions/0052-reopen-landed-graft.md)).
+that overlap the ones it lands, as Radar sees them. With `--update-checkout`
+Root's own branch is fast-forwarded too, and `--allow-dirty` lets another
+thread's uncommitted work stay in Root as long as it is not in the files
+being landed. A file one thread deleted and another changed lands with the
+change rather than stopping the queue, and a deletion takes the files named
+after it (a Godot `.uid`, a Unity `.meta`) so no landed tree points at a file
+that is gone; both are reported in the landing's output. `graft queue` shows
+what landed and why anything stopped; `graft queue --prune` lists the
+requests that can never run again and removes them. `graft rebase b` brings
+a live graft up to date. A graft that has landed can be opened again for a
+review round: `graft reopen b` returns it to `live` on the branch it landed
+on, so the fix commits land on top of what already landed instead of needing
+a new graft ([ADR 0052](docs/decisions/0052-reopen-landed-graft.md)).
 
 ### Adopt a workspace that already exists
 
@@ -195,6 +202,7 @@ removes the record and leaves the directory alone. Inside a confined
 Root's `.git`), so commit with `graft exec` or use a directory graft wrote
 its own repository into. See
 [ADR 0051](docs/decisions/0051-adopt-existing-checkout.md).
+
 
 Split a task before agents start: `graft plan task.md` reads the files and
 symbols the task names, partitions them along the code's dependency graph
@@ -259,7 +267,11 @@ removes layers no graft uses.
 
 `graft integrate` lands grafts as ordinary commits. Without an
 `[integrate] test` in `graft.toml` grafts land untested, and it says so and
-names the setting; `graft integrate --help` shows the snippet.
+names the setting; `graft integrate --help` shows the snippet. The gate and
+the resolver run under `bash` when it is on `PATH` (`[integrate] shell`
+pins another), confined to the merged checkout plus a writable home and
+temp directory of their own that never reach the commit; see
+[docs/sandbox.md](docs/sandbox.md) for the whole environment contract.
 
 `graft doctor` reports the platform, the filesystem the repository is on,
 whether it supports reflinks (tested by cloning a scratch file), where

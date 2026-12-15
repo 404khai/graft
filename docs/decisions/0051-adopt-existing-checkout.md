@@ -54,7 +54,7 @@ repository unrelated to Root (its commits cannot be replayed, so
 `graft integrate` could never land them). A live graft's claims on files the
 adopted tree changes are reported as a warning.
 ## Consequences
-The on-disk format gains format 20 / schema v11; older binaries refuse the
+The on-disk format gains format 21 / schema v11; older binaries refuse the
 newer schema as usual, and the column is additive for this one.
 
 An adopted graft is not graft's to delete: `prune` removes the record, the

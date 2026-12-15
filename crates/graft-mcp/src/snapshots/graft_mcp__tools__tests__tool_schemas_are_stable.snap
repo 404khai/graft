@@ -461,6 +461,10 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
+        "allow_dirty": {
+          "description": "With update_checkout: fast-forward Root even when it has uncommitted changes, as long as none of those paths is one the integration lands (those still stop it, named, as root_dirty_overlap). Root's own edits are never discarded or merged.",
+          "type": "boolean"
+        },
         "confirm": {
           "description": "Required (true) to land anything.",
           "type": "boolean"

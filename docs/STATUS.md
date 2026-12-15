@@ -30,12 +30,35 @@ that published its base, and a stale flag for a live or integrated graft
 whose files are unreachable, so an orchestrating agent reads graft state
 from `graft ls --json` instead of parsing tables (ADR 0045).
 
+A file one side deleted and the other changed no longer stops a landing:
+the change wins in both directions, the landing names the side that
+deleted and the side that changed, and `graft rebase` and `graft radar
+--forecast` report the same decision as a note (ADR 0054, Andre field
+report pains 8 and 9). A deletion also drops the files named after it
+(`game/foo.gd.uid` beside a deleted `game/foo.gd`) in integrate and in
+rebase, on reflink and virtual grafts, or lists them under `[integrate]
+sidecars = "report"`. Tests: `a_deletion_in_the_graft_loses_to_a_change_in_root`,
+`a_change_in_the_graft_survives_a_deletion_in_root`,
+`a_landed_deletion_drops_the_sidecars_it_leaves_behind`,
+`sidecars_report_keeps_them_and_names_the_setting`,
+`a_sidecar_the_graft_changed_stays`,
+`rebasing_drops_the_sidecars_of_the_files_it_deletes`,
+`a_rebase_keeps_the_file_a_graft_deleted_but_root_changed`,
+`a_virtual_rebase_drops_the_sidecar_of_a_deleted_script`.
+
 `graft radar --forecast [GRAFTS]...` replays a set of grafts onto the
 target's head in memory with integrate's merger and reports each pair whose
 changes would conflict, plus any that conflict with Root, without a
 scratch checkout, a `[radar] test` or `graft trust` (Andre/CAPY-1 report).
 `graft_radar` takes `forecast`/`names` for the same answer over MCP.
 
+Integrate's test gate and resolver get a writable `HOME`, XDG directories
+and `TMPDIR` of their own under the Root's `tmp/`, outside the checkout
+and removed afterwards, so a suite that writes a `user://` cache or logs
+passes and cannot leak a `.gate-home/` into a landed commit; repository
+commands run under `bash` when it is on `PATH` (else `sh`), `[integrate]
+shell`/`[radar] shell` pin one, and a failing command names the shell that
+ran it (ADR 0053, docs/sandbox.md; André/CAPY-1 report wave 2).
 Integrate applies the target's filter attributes, not the graft's, when it
 replays commits and applies pending or squashed changes, so a target that
 removed a filter lands the graft's clean contents.
@@ -47,7 +70,7 @@ symlinks and avoiding double filtering of pending regular-to-symlink changes.
 `graft adopt <path>` registers a directory an agent already made — a git
 worktree of Root, a checkout, or a scratch copy — as a live graft, so
 status, diff, radar, rebase and integrate work on it where it is; the
-directory is recorded on the graft (`grafts.workdir`, format 20, ADR 0051)
+directory is recorded on the graft (`grafts.workdir`, format 21, ADR 0051)
 and prune forgets the record without touching the files. A directory with
 no repository of its own gets one written into it, sharing Root's object
 store. `graft reopen <name>` returns a landed graft to live on the branch it
@@ -303,6 +326,10 @@ Diagnostics (ADR 0050): a conflict reason names the merge steps that left it and
   - Same test: the target ref and Root's object count are unchanged after the failed gate and after a `--dry-run`; replay candidates remain in scratch until the final-tree gate passes.
 - [x] Output is plain git history: `git log` and `git fsck` are clean.
   - Every landing test runs `git fsck --strict` and checks Root's working tree is untouched; no staging refs are left.
+- [x] Another thread's uncommitted work in Root does not block a landing that does not touch those files (ADR 0048).
+  - `allow_dirty_lands_when_root_changes_are_outside_the_landed_files`: with `--update-checkout --allow-dirty`, the landing fast-forwards Root while a disjoint file stays modified with its uncommitted content; `allow_dirty_refuses_changes_that_overlap_the_landing` refuses (also under `--dry-run`) with code `root_dirty_overlap`, naming the path, and moves nothing; `allow_dirty_refuses_an_untracked_file_the_landing_would_overwrite` covers an untracked file in the way; `allow_dirty_needs_update_checkout`.
+- [x] Requests that can never run again can be cleared from the queue, and nothing else (ADR 0049).
+  - `queue_prune_removes_only_requests_that_cannot_run`: `graft queue --prune` leaves a landed request and a failed-but-live graft's request alone, removes the request whose graft was pruned (after listing it, and not under `--dry-run`), and `--all` clears the rest.
 
 ## Phase 14 — Scheduler
 

@@ -305,6 +305,7 @@ pub fn tools() -> Vec<Tool> {
                     "dry_run": {"type": "boolean", "description": "Run every step and check except landing, including the checked-out-branch rule, so a passing dry run predicts the real one."},
                     "prune": {"type": "boolean", "description": "Prune each graft once it has landed."},
                     "update_checkout": {"type": "boolean", "description": "Allow landing on the branch Root has checked out: Root's working tree is fast-forwarded, which needs no changes to tracked files (untracked files are left alone)."},
+                    "allow_dirty": {"type": "boolean", "description": "With update_checkout: fast-forward Root even when it has uncommitted changes, as long as none of those paths is one the integration lands (those still stop it, named, as root_dirty_overlap). Root's own edits are never discarded or merged."},
                     "confirm": {"type": "boolean", "description": "Required (true) to land anything."}
                 },
                 "required": ["names"],
@@ -437,6 +438,7 @@ fn integrate(args: &JsonObject, a: &mut Vec<String>) -> Result<(), String> {
         ("create_branch", "--create-branch"),
         ("prune", "--prune"),
         ("update_checkout", "--update-checkout"),
+        ("allow_dirty", "--allow-dirty"),
     ] {
         if flag(args, key)? {
             a.push(f.to_owned());
@@ -790,6 +792,26 @@ mod tests {
         let plan = invocation("graft_plan", &object(json!({"task": "Change `x`"}))).unwrap();
         assert_eq!(plan.args, ["plan", "{task}", "--json"]);
         assert_eq!(plan.task_text.as_deref(), Some("Change `x`"));
+    }
+
+    #[test]
+    fn integrate_allow_dirty_builds_the_flag() {
+        assert_eq!(
+            call(
+                "graft_integrate",
+                json!({"names": ["a"], "onto": "main", "update_checkout": true, "allow_dirty": true, "confirm": true})
+            )
+            .unwrap(),
+            [
+                "integrate",
+                "--json",
+                "a",
+                "--onto",
+                "main",
+                "--update-checkout",
+                "--allow-dirty"
+            ]
+        );
     }
 
     #[test]
