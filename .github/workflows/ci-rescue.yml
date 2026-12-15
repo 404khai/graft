@@ -1,0 +1,52 @@
+name: CI rescue
+
+# Hosted macOS runners are capacity constrained: GitHub sometimes gives up on
+# a queued macOS job ("The job was not acquired by Runner of type hosted even
+# after multiple attempts") without running a step of it, which fails a
+# required check and blocks the pull request until someone reruns it by hand
+# (one PR needed six attempts). This reruns the failed jobs of such a run by
+# itself, once capacity is back, and never touches a run that failed for a
+# real reason. The decision lives in scripts/ci-rescue-macos.sh and is covered
+# by scripts/test-ci-rescue-macos.sh in CI's `ci scripts` job.
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: CI run id to consider (defaults to the triggering run)
+        required: false
+      dry_run:
+        description: Report what would happen without rerunning anything
+        type: boolean
+        default: false
+
+permissions:
+  actions: write
+  contents: read
+  pull-requests: read
+
+concurrency:
+  group: ci-rescue-${{ github.event.workflow_run.id || inputs.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  rescue:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Rerun jobs whose macOS runners were never provisioned
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            bash scripts/ci-rescue-macos.sh "$RUN_ID" --dry-run
+          else
+            bash scripts/ci-rescue-macos.sh "$RUN_ID"
+          fi
