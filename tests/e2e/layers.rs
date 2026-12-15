@@ -750,9 +750,12 @@ fn a_build_command_runs_under_bash() {
 /// whose `sh` is `dash`, and it is part of what `graft trust` approves.
 #[test]
 fn a_named_shell_runs_the_build_and_is_approved() {
+    // An unterminated `if` is a syntax error under dash and under bash in
+    // sh mode alike (macOS's `/bin/sh` is bash), so the failure is checked
+    // on every platform.
     let toml = format!(
         "[shell]\nprogram = \"sh\"\n\n{}",
-        graft_toml("arr=(x) && mkdir deps && echo x > deps/copy", None)
+        graft_toml("if true; then printf open", None)
     );
     let f = Fixture::with_toml(&toml);
     let approved = f.stdout(&["trust"]);
