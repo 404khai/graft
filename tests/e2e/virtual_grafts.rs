@@ -507,7 +507,8 @@ mod fuse {
         let out = graft_d(home).current_dir(repo).args(args).output().unwrap();
         assert!(
             out.status.success(),
-            "graft {args:?} failed: {}",
+            "graft {args:?} failed: {}{}",
+            String::from_utf8_lossy(&out.stdout),
             String::from_utf8_lossy(&out.stderr)
         );
         String::from_utf8(out.stdout).unwrap()
@@ -802,15 +803,11 @@ mod fuse {
         init(h, r);
         let v = new_fuse(h, r, "v");
         std::fs::remove_file(v.join("game/foo.gd")).unwrap();
-        // Another graft moves the target under v.
-        run(
-            h,
-            r,
-            &["new", "w", "--backend", "reflink", "--from", "land"],
-        );
-        let other = std::path::PathBuf::from(run(h, r, &["path", "w"]).trim());
-        std::fs::write(other.join("b.txt"), "b from w\n").unwrap();
-        run(h, r, &["integrate", "w", "--onto", "land"]);
+        // Root moves the target under v while v is mounted.
+        crate::git(r, &["checkout", "-q", "land"]);
+        std::fs::write(r.join("b.txt"), "b from Root\n").unwrap();
+        crate::git(r, &["commit", "-qam", "chore: move the target"]);
+        crate::git(r, &["checkout", "-q", "main"]);
 
         let out = run(h, r, &["rebase", "v", "--onto", "land"]);
         assert!(
