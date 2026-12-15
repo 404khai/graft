@@ -19,6 +19,7 @@ use graft_root::Repo;
 use graft_root::layer::{CacheEntry, KeyInputs, LayerCache, command_hash, layer_key};
 use graft_store::Store;
 
+use crate::copy_warning::Gate;
 use crate::timing::{time, time_layer};
 use crate::{Environment, Output};
 
@@ -38,7 +39,6 @@ pub(crate) struct Applied {
     pub path: PathBuf,
     pub key: LayerKey,
     pub built: bool,
-    pub copied_reason: Option<String>,
 }
 
 /// Reads and parses `graft.toml` at `rev`. `None` if there is none.
@@ -320,9 +320,10 @@ fn build(
     }
 }
 
-/// Builds missing layers and, if `materialize`, reflinks every layer into
-/// the new graft, recording its references. Virtual grafts pass
-/// `materialize = false`: graftd serves layers from the cache, and
+/// Builds missing layers and, if `materialize` (the gate that decides
+/// whether a copied layer is warned about), reflinks every layer into the
+/// new graft, recording its references. Virtual grafts pass
+/// `materialize = None`: graftd serves layers from the cache, and
 /// `graft_dir` is only used to build missing layers. Holds each layer's lock from the readiness
 /// check until its reference is recorded, so `graft gc` cannot remove it in
 /// between.
@@ -334,7 +335,7 @@ pub(crate) fn apply(
     graft_dir: &Path,
     name: &GraftName,
     id: GraftId,
-    materialize: bool,
+    materialize: Option<&Gate>,
     output: BuildOutput,
 ) -> anyhow::Result<Vec<Applied>> {
     let mut applied = Vec::with_capacity(planned.len());
@@ -356,22 +357,23 @@ pub(crate) fn apply(
             store.add_layer_ref(id, &p.key)?;
             Ok(())
         })?;
-        if !materialize {
+        let Some(gate) = materialize else {
             drop(lock);
             applied.push(Applied {
                 path: p.spec.path.clone(),
                 key: p.key,
                 built,
-                copied_reason: None,
             });
             continue;
-        }
+        };
         let cloner = match graft_fs::same_filesystem(cache.dir(), graft_dir) {
             Ok(true) => ReflinkCloner::new(),
             _ => ReflinkCloner::copy_only(
                 "the layer cache and the graft are on different filesystems",
             ),
         };
+        let what = format!("layer {}", p.spec.path.display());
+        let cloner = cloner.notify(gate.notifier(Some(what)));
         let target = graft_dir.join(&p.spec.path);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
@@ -386,10 +388,9 @@ pub(crate) fn apply(
             path: p.spec.path.clone(),
             key: p.key,
             built,
-            copied_reason: cloner.report().fallback,
         });
     }
-    if materialize {
+    if materialize.is_some() {
         let paths: Vec<&Path> = planned.iter().map(|p| p.spec.path.as_path()).collect();
         time("exclude layers", || {
             graft_root::graft::exclude_paths(graft_dir, &paths)
