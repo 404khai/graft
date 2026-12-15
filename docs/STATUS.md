@@ -20,6 +20,10 @@ Status names the reference that published the effective base, what each
 base is for, commits ahead of each base, and paths committed since the
 recorded base, so work pushed from a graft stays visible; diff says on
 stderr which base it compares against (Planx wave 3).
+List names each graft's branch and HEAD, commits ahead of each base, the ref
+that published its base, and a stale flag for a live or integrated graft
+whose files are unreachable, so an orchestrating agent reads graft state
+from `graft ls --json` instead of parsing tables (ADR 0045).
 
 Integrate applies the target's filter attributes, not the graft's, when it
 replays commits and applies pending or squashed changes, so a target that

@@ -123,6 +123,10 @@ fn ls_reports_creating_without_measuring_an_incomplete_graft() {
             assert!(row["changed"].is_null(), "{row}");
             assert!(row["disk_bytes"].is_null(), "{row}");
             assert_eq!(row["note"], "creating", "{row}");
+            assert_eq!(row["stale"], false, "{row}");
+            assert!(row["branch"].is_null(), "{row}");
+            assert!(row["head"].is_null(), "{row}");
+            assert!(row["ahead"].is_null(), "{row}");
         }
     }
 }
@@ -352,6 +356,87 @@ fn ls_no_disk_skips_measuring() {
     assert_eq!(v["grafts"][0]["note"], "disk not measured", "{v}");
     let v: serde_json::Value = serde_json::from_str(&s.stdout(&["ls", "--json"])).unwrap();
     assert!(v["grafts"][0]["disk_bytes"].is_u64(), "{v}");
+}
+
+/// `graft ls --json` carries what an orchestration agent polls: each
+/// graft's branch and HEAD, commits ahead of each base, and whether its
+/// files are reachable.
+#[test]
+fn ls_json_reports_head_ahead_and_staleness() {
+    let s = Setup::new();
+    s.run(&["new", "a"]).success();
+    s.run(&["new", "gone"]).success();
+    let a = s.path("a");
+    git(&a, &["checkout", "-q", "-b", "work"]);
+    std::fs::write(a.join("src/lib.rs"), "pub fn b() {}\n").unwrap();
+    git(&a, &["commit", "-qam", "feat: b"]);
+    let head = git_out(&a, &["rev-parse", "HEAD"]).trim().to_owned();
+    let base = git_out(&a, &["rev-parse", "HEAD~1"]).trim().to_owned();
+    std::fs::remove_dir_all(s.path("gone")).unwrap();
+
+    let v: serde_json::Value =
+        serde_json::from_str(&s.stdout(&["ls", "--json", "--no-disk"])).unwrap();
+    let row = v["grafts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "a")
+        .unwrap();
+    assert_eq!(row["branch"], "work", "{row}");
+    assert_eq!(row["head"], head.as_str(), "{row}");
+    assert_eq!(row["base"], base.as_str(), "{row}");
+    assert_eq!(row["recorded_base"], base.as_str(), "{row}");
+    assert_eq!(row["published_on"], serde_json::Value::Null, "{row}");
+    assert_eq!(row["ahead"], 1, "{row}");
+    assert_eq!(row["ahead_of_recorded"], 1, "{row}");
+    assert_eq!(row["stale"], false, "{row}");
+
+    // A detached HEAD has no branch; its commit still counts.
+    git(&a, &["checkout", "-q", "--detach"]);
+    let v: serde_json::Value =
+        serde_json::from_str(&s.stdout(&["ls", "--json", "--no-disk"])).unwrap();
+    let row = &v["grafts"][0];
+    assert_eq!(row["branch"], serde_json::Value::Null, "{row}");
+    assert_eq!(row["head"], head.as_str(), "{row}");
+
+    // A graft whose record says live but whose files are gone is stale,
+    // and git facts about it are unknown rather than made up.
+    let row = v["grafts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "gone")
+        .unwrap();
+    assert_eq!(row["state"], "live", "{row}");
+    assert_eq!(row["stale"], true, "{row}");
+    assert_eq!(row["note"], "missing", "{row}");
+    assert_eq!(row["branch"], serde_json::Value::Null, "{row}");
+    assert_eq!(row["head"], serde_json::Value::Null, "{row}");
+    assert_eq!(row["ahead"], serde_json::Value::Null, "{row}");
+}
+
+/// `graft ls` names the ref that published a graft's base, as `graft
+/// status` does, once HEAD's ancestry reaches a published commit.
+#[test]
+fn ls_json_names_the_published_base() {
+    let s = Setup::new();
+    s.run(&["new", "a"]).success();
+    let a = s.path("a");
+    let base = git_out(&a, &["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(a.join("docs.md"), "docs\n").unwrap();
+    git(&a, &["add", "-A"]);
+    git(&a, &["commit", "-qm", "docs"]);
+    let head = git_out(&a, &["rev-parse", "HEAD"]).trim().to_owned();
+    git(&a, &["update-ref", "refs/remotes/origin/docs", &head]);
+
+    let v: serde_json::Value =
+        serde_json::from_str(&s.stdout(&["ls", "--json", "--no-disk"])).unwrap();
+    let row = &v["grafts"][0];
+    assert_eq!(row["base"], head.as_str(), "{row}");
+    assert_eq!(row["recorded_base"], base.as_str(), "{row}");
+    assert_eq!(row["published_on"], "origin/docs", "{row}");
+    assert_eq!(row["ahead"], 0, "{row}");
+    assert_eq!(row["ahead_of_recorded"], 1, "{row}");
 }
 
 /// `--clone-ignored` brings Root's ignored build outputs into a new graft

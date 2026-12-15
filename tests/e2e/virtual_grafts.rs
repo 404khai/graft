@@ -232,6 +232,32 @@ mod fuse {
         String::from_utf8(o.stdout).unwrap()
     }
 
+    /// `graft ls --json` reports the mounted graft's HEAD and commits
+    /// ahead, and does not call it stale.
+    fn assert_ls_json(home: &Path, repo: &Path, path: &Path) {
+        let out = graft_d(home)
+            .current_dir(repo)
+            .args(["ls", "--json", "--no-disk"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let ls: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let row = &ls["grafts"][0];
+        assert_eq!(row["backend"], BACKEND, "{row}");
+        assert_eq!(row["branch"], "graft/v", "{row}");
+        assert_eq!(
+            row["head"],
+            git_ok(path, &["rev-parse", "HEAD"]).trim(),
+            "{row}"
+        );
+        assert_eq!(row["ahead"], 0, "{row}");
+        assert_eq!(row["stale"], false, "{row}");
+    }
+
     /// ADR 0036: with `[git] worktrees = true`, a virtual graft is a locked
     /// git worktree of Root whose `.git` is a file served by the mount.
     #[test]
@@ -405,6 +431,7 @@ mod fuse {
             .assert()
             .success()
             .stdout(predicate::str::is_match(r"v\s+[0-9a-f]{7}\s+live\s+2\s").unwrap());
+        assert_ls_json(home.path(), repo.path(), &path);
         graft_d(home.path())
             .current_dir(repo.path())
             .args(["status", "v"])
