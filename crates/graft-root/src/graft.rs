@@ -418,6 +418,8 @@ fn plan(root: &Repo, index: &gix::index::File) -> Result<Vec<Job>> {
         }
     }
 
+    let changed_attributes = changed_attribute_dirs(&root_index, &dirty, index);
+
     let mut jobs = Vec::with_capacity(index.entries().len());
     for entry in index.entries() {
         let path = entry.path(index);
@@ -426,7 +428,8 @@ fn plan(root: &Repo, index: &gix::index::File) -> Result<Vec<Job>> {
             Some(&(id, mode, stat))
                 if id == entry.id
                     && mode == entry.mode
-                    && matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE) =>
+                    && matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE)
+                    && !changed_attributes.iter().any(|dir| path.starts_with(dir)) =>
             {
                 Some((root.workdir.join(rel_to_path(path)?), stat))
             }
@@ -440,6 +443,43 @@ fn plan(root: &Repo, index: &gix::index::File) -> Result<Vec<Job>> {
         });
     }
     Ok(jobs)
+}
+
+/// Directories whose `.gitattributes` differs between Root's working tree
+/// and `index`. Root's copies of files below them were converted under
+/// other attributes, so they may not hold what `index` checks out. Each
+/// directory is empty for the top level or ends in `/`.
+fn changed_attribute_dirs<'a>(
+    root_index: &'a gix::index::File,
+    dirty: &HashSet<BString>,
+    index: &'a gix::index::File,
+) -> Vec<&'a BStr> {
+    let attributes = |index: &'a gix::index::File| -> HashMap<&'a BStr, gix::ObjectId> {
+        index
+            .entries()
+            .iter()
+            .map(|e| (e.path(index), e))
+            .filter(|(path, e)| {
+                e.stage() == Stage::Unconflicted
+                    && (*path == ".gitattributes" || path.ends_with(b"/.gitattributes"))
+            })
+            .map(|(path, e)| (path, e.id))
+            .collect()
+    };
+    let in_root = attributes(root_index);
+    let in_base = attributes(index);
+    in_root
+        .iter()
+        .filter(|&(path, id)| dirty.contains(*path) || in_base.get(path) != Some(id))
+        .map(|(path, _)| *path)
+        .chain(
+            in_base
+                .keys()
+                .filter(|path| !in_root.contains_key(*path))
+                .copied(),
+        )
+        .map(|path| path[..path.len() - ".gitattributes".len()].as_bstr())
+        .collect()
 }
 
 fn create_dirs(dest: &Path, jobs: &[Job]) -> Result<()> {

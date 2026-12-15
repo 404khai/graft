@@ -216,6 +216,44 @@ fn applies_git_filters_when_writing_from_objects() {
 }
 
 #[test]
+fn files_under_changed_attributes_come_from_the_object_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    git(p, &["init", "-q", "-b", "main"]);
+    git(p, &["config", "filter.caps.clean", "tr A-Z a-z"]);
+    git(p, &["config", "filter.caps.smudge", "tr a-z A-Z"]);
+    std::fs::create_dir(p.join("sub")).unwrap();
+    std::fs::write(p.join(".gitattributes"), "*.md text\n").unwrap();
+    std::fs::write(p.join("top.txt"), "top\n").unwrap();
+    std::fs::write(p.join("sub/.gitattributes"), "*.txt filter=caps\n").unwrap();
+    std::fs::write(p.join("sub/file.txt"), "ONE\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-q", "-m", "filtered"]);
+    git(p, &["rm", "-q", "--cached", "sub/.gitattributes"]);
+    git(p, &["commit", "-q", "-m", "drop filter"]);
+    let base: CommitId = git(p, &["rev-parse", "HEAD"]).parse().unwrap();
+    // Root goes back to the filtered commit, so its copy of sub/file.txt
+    // is smudged and does not hold what the base checks out.
+    git(p, &["reset", "-q", "--hard", "HEAD^"]);
+    assert_eq!(
+        std::fs::read_to_string(p.join("sub/file.txt")).unwrap(),
+        "ONE\n"
+    );
+
+    let (_home, dest, copier) = make_graft(p, &base, "attrs");
+    assert_eq!(
+        std::fs::read_to_string(dest.join("sub/file.txt")).unwrap(),
+        "one\n"
+    );
+    assert_eq!(
+        copier.0.load(Ordering::Relaxed),
+        2,
+        "only files outside sub/ are cloned"
+    );
+    assert_eq!(git(&dest, &["status", "--porcelain"]), "");
+}
+
+#[test]
 fn refuses_trees_with_paths_that_escape() {
     let (root_dir, _) = root_repo();
     let p = root_dir.path();
