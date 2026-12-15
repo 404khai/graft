@@ -22,6 +22,22 @@ fn help_lists_doctor() {
         .stdout(predicate::str::contains("doctor"));
 }
 
+/// `graft integrate --help` documents the `[integrate] test` gate, so the
+/// note on an ungated landing is discoverable from the command itself.
+#[test]
+fn integrate_help_documents_the_test_gate() {
+    let home = tempfile::tempdir().unwrap();
+    graft(home.path())
+        .args(["integrate", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "[integrate]\n  test = \"cargo test -q\"",
+        ))
+        .stdout(predicate::str::contains("graft trust"))
+        .stdout(predicate::str::contains("graft integrate auth api"));
+}
+
 #[test]
 fn no_arguments_prints_help_and_fails() {
     let home = tempfile::tempdir().unwrap();
