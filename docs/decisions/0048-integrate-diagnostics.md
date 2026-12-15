@@ -67,10 +67,11 @@ For the stale branch:
   the entry stops on the conflict of the whole change.
 - At integrate time, for each incoming path the target advanced since the
   graft's base, the final landed content (after any resolver) is compared
-  with the target's: if lines the target added are gone, or lines it removed
-  came back, the landing dropped newer shared changes. One warning names the
-  paths, the target and the base, on stderr and in the queue record. The
-  merge result and the exit status do not change.
+  with the target's: if lines the target added are gone, lines it removed
+  came back, or a file it deleted survived, the landing dropped newer shared
+  changes. One warning names the graft, the paths, the target and the base,
+  on stderr and in the queue record. The merge result and the exit status do
+  not change.
 
 ## Consequences
 - Grafts whose intermediate commits conflict but whose change is clean land

@@ -280,8 +280,9 @@ history is kept instead.
 
 A landing that drops changes the target made since the graft's base — the
 graft was behind the shared files it touches — is reported on stderr,
-naming the files: `your branch is behind shared files you touch: landing
-drops changes <target> made since your base <commit> to <paths>`. What
+naming the graft and the files: `your branch is behind shared files you
+touch: landing graft <name> drops changes <target> made since its base
+<commit> to <paths>`. What
 lands is unchanged; rebase onto the target to pick the changes up, or
 check the merge kept them.
 

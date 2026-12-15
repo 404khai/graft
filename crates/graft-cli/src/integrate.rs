@@ -292,8 +292,8 @@ const NO_MERGIRAF_NOTE: &str = "note: Mergiraf is not installed (set GRAFT_MERGI
 or put it on PATH); where it supports the language, it merges some conflicts structurally";
 
 /// The warning for a landing that drops newer changes on the target,
-/// naming the files.
-fn stale_warning(lost: &[PathBuf], target: &str, base: &CommitId) -> Option<String> {
+/// naming the graft and the files.
+fn stale_warning(lost: &[PathBuf], graft: &str, target: &str, base: &CommitId) -> Option<String> {
     const SHOWN: usize = 5;
     if lost.is_empty() {
         return None;
@@ -308,8 +308,8 @@ fn stale_warning(lost: &[PathBuf], target: &str, base: &CommitId) -> Option<Stri
         let _ = write!(paths, " and {} more", lost.len() - SHOWN);
     }
     Some(format!(
-        "your branch is behind shared files you touch: landing drops changes {target} made \
-since your base {} to {paths}; rebase onto {target}, or check the merge kept them",
+        "your branch is behind shared files you touch: landing graft {graft} drops changes \
+{target} made since its base {} to {paths}; rebase onto {target}, or check the merge kept them",
         base.short(7)
     ))
 }
@@ -1408,10 +1408,13 @@ fn attempt(
         }
         if let Some(warning) = stale_warning(
             &lost_paths(&before, &dir)?,
+            record.name.as_str(),
             &entry.target,
             &record.base_commit,
         ) {
-            out.warnings.push(warning.clone());
+            if !out.warnings.contains(&warning) {
+                out.warnings.push(warning.clone());
+            }
             let _ = writeln!(log, "{warning}");
         }
         if spec.test.is_some() && !ran {
