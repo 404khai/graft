@@ -262,7 +262,7 @@ Split a task into an ordered DAG of grafts along the code's dependency graph, as
 
 ### `graft_reopen`
 
-Return a landed graft to live, moved onto the branch it landed on, so a review round lands as fix commits on top of what already landed instead of needing a new graft (ADR 0049). If the target has the landed commit, the graft's base moves past it and only later changes are its next delta; if it landed on a branch of its own, that whole range stays its delta and `graft_integrate` rebuilds the branch. A live graft is refused (it is already open), and so is one that never landed. Returns JSON {name, target, base, landed, merged, moved, changed}.
+Return a landed graft to live, moved onto the branch it landed on, so a review round lands as fix commits on top of what already landed instead of needing a new graft (ADR 0052). If the target has the landed commit, the graft's base moves past it and only later changes are its next delta; if it landed on a branch of its own, that whole range stays its delta and `graft_integrate` rebuilds the branch. A live graft is refused (it is already open), and so is one that never landed. Returns JSON {name, target, base, landed, merged, moved, changed}.
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |

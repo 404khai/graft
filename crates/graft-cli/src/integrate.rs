@@ -1887,7 +1887,7 @@ fn is_ancestor(ctx: &Ctx, commit: &str, head: &CommitId) -> bool {
 
 /// `graft reopen`: returns a landed graft to `Live` and moves it onto the
 /// branch it landed on, so the next `graft integrate` lands only what
-/// changed since (ADR 0049).
+/// changed since (ADR 0052).
 pub(crate) fn reopen(args: &ReopenArgs, env: &Environment) -> anyhow::Result<Output> {
     let name = parse_name(&args.name)?;
     let mut ctx = open(env)?;

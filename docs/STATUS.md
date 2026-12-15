@@ -47,13 +47,13 @@ symlinks and avoiding double filtering of pending regular-to-symlink changes.
 `graft adopt <path>` registers a directory an agent already made — a git
 worktree of Root, a checkout, or a scratch copy — as a live graft, so
 status, diff, radar, rebase and integrate work on it where it is; the
-directory is recorded on the graft (`grafts.workdir`, format 20, ADR 0048)
+directory is recorded on the graft (`grafts.workdir`, format 20, ADR 0051)
 and prune forgets the record without touching the files. A directory with
 no repository of its own gets one written into it, sharing Root's object
 store. `graft reopen <name>` returns a landed graft to live on the branch it
 landed on, so a review round lands as fix commits on top of what already
 landed; a range that landed on the target becomes history, and one that
-landed on the graft's own branch stays its delta (ADR 0049). `locate` finds
+landed on the graft's own branch stays its delta (ADR 0052). `locate` finds
 a Root from a linked worktree of it and from inside an adopted directory,
 and `graft init` there reports the existing Root. Tests:
 `adopt_a_worktree_and_land_its_changes`,

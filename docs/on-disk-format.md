@@ -108,7 +108,7 @@ Entries in `roots/` whose name is not a valid Root ID, or that contain no
 | 17 | Adds `telemetry/` (ADR 0034) | None: additive; created only on opt-in, deleted on opt-out |
 | 18 | Adds `git.worktrees` to `config.toml`; grafts created with it on are git worktrees of Root: a registration in Root's `.git/worktrees/graft-<name>/`, a `refs/heads/graft-live/<name>/live` branch, `extensions.worktreeConfig` in Root's config, and `grafts/<graft-id>/dotgit` for virtual grafts (ADR 0036) | None: additive and opt-in; a graft's layout is read from disk, so grafts from earlier formats keep their private repositories |
 | 19 | Adds `fs.copy_warning` to `config.toml` and `copy-fallback` (UTF-8 text, the copy reason last warned about) to each Root's directory (ADR 0044) | None: additive; a Root without the file warns once more, and older binaries ignore it |
-| 20 | Schema v11: `grafts.workdir`, the directory an adopted graft lives in (ADR 0048); a graft with no `workdir` keeps its working tree under `mounts/` | Schema v10 → v11 runs automatically on open; one nullable column added |
+| 20 | Schema v11: `grafts.workdir`, the directory an adopted graft lives in (ADR 0051); a graft with no `workdir` keeps its working tree under `mounts/` | Schema v10 → v11 runs automatically on open; one nullable column added |
 
 ## `config.toml`
 
@@ -214,7 +214,7 @@ The Root this database belongs to. Exactly one row.
 | `backend` | TEXT | (v3) `reflink` or `fuse`, (v5) or `nfs`; default `reflink` (ADRs 0006, 0009) |
 | `budded_from` | TEXT | (v6) `GraftId` of the graft this one was budded from, or `NULL`. Not a foreign key: the source may be pruned first |
 | `blueprint` | TEXT | (v7) Blueprint the graft was created with, or `NULL` (ADR 0015) |
-| `workdir` | BLOB | (v11) Absolute path of an adopted graft's working tree, outside `$GRAFT_HOME`; `NULL` for a graft whose working tree graft created (ADR 0048) |
+| `workdir` | BLOB | (v11) Absolute path of an adopted graft's working tree, outside `$GRAFT_HOME`; `NULL` for a graft whose working tree graft created (ADR 0051) |
 
 Index `grafts_name_unique`: unique `name` where `state <> 'pruned'`.
 
@@ -557,7 +557,7 @@ leftover `.tmp-*` installs. Lock files are left in place.
 A prune interrupted part-way is resumed by running `graft prune <name>`
 again.
 
-`graft adopt <path>` (ADR 0048) writes in this order: for a directory with
+`graft adopt <path>` (ADR 0051) writes in this order: for a directory with
 no repository of its own, a `.git` directory there (base commit, Root's
 objects through `objects/info/alternates`, an index built from the base
 tree); the `grafts` row in state `live` with `workdir` set; and
@@ -566,7 +566,7 @@ removes the `.git` it wrote and the pin. `graft prune` of an adopted graft
 deletes the pin, any staging and the row, and leaves the directory — and
 the `.git` adopt wrote — in place.
 
-`graft reopen <name>` (ADR 0049) moves an `integrated` graft's
+`graft reopen <name>` (ADR 0052) moves an `integrated` graft's
 `base_commit` to the head of the branch its last landed request names
 (rebasing its working tree like `graft rebase`) and sets its state to
 `live`; a graft whose landing is not in that branch's history keeps its base

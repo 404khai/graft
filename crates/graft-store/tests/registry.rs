@@ -46,7 +46,7 @@ fn setup() -> (tempfile::TempDir, GraftHome, tempfile::TempDir) {
     (home_dir, home, repo_dir)
 }
 
-/// A worktree of a Root is that Root, not a second one (ADR 0048).
+/// A worktree of a Root is that Root, not a second one (ADR 0051).
 #[test]
 fn registering_a_worktree_finds_the_root_it_belongs_to() {
     let (_h, home, repo_dir) = setup();

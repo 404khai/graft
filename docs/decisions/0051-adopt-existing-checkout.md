@@ -1,4 +1,4 @@
-# 0048: Adopt an existing directory as a graft
+# 0051: Adopt an existing directory as a graft
 Status: accepted
 ## Context
 Agents often make their workspace before graft sees it: `git worktree add`

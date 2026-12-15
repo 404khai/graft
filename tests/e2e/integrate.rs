@@ -1621,7 +1621,7 @@ fn integrate_flags_overlapping_live_grafts() {
 }
 
 /// A landed graft reopens, takes a fix, and lands it as a new commit on top
-/// of what already landed (ADR 0049).
+/// of what already landed (ADR 0052).
 #[test]
 fn reopen_lands_a_fix_round_as_new_commits() {
     let f = Fixture::new("", &[("a.txt", "a\n")]);

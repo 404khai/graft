@@ -168,7 +168,7 @@ what landed and why anything stopped; `graft rebase b` brings a live graft
 up to date. A graft that has landed can be opened again for a review round:
 `graft reopen b` returns it to `live` on the branch it landed on, so the fix
 commits land on top of what already landed instead of needing a new graft
-([ADR 0049](docs/decisions/0049-reopening-a-landed-graft.md)).
+([ADR 0052](docs/decisions/0052-reopen-landed-graft.md)).
 
 ### Adopt a workspace that already exists
 
@@ -193,7 +193,7 @@ removes the record and leaves the directory alone. Inside a confined
 `graft run`, a worktree of Root cannot commit (its git metadata lives in
 Root's `.git`), so commit with `graft exec` or use a directory graft wrote
 its own repository into. See
-[ADR 0048](docs/decisions/0048-adopting-existing-checkouts.md).
+[ADR 0051](docs/decisions/0051-adopt-existing-checkout.md).
 
 Split a task before agents start: `graft plan task.md` reads the files and
 symbols the task names, partitions them along the code's dependency graph

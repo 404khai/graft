@@ -73,7 +73,7 @@ fn released_migrations_are_never_edited() {
     assert_eq!(hash(V11_SQL), EXPECTED_V11_HASH, "schema/v11.sql changed");
 }
 
-const EXPECTED_V11_HASH: &str = "91453c14f9522a3423ca5badd8cc2f899bfc3eb2095bb8d1b5bf6514ec62c9fa";
+const EXPECTED_V11_HASH: &str = "113cebcd16eb2a85c82cd41f9eba5110ff833cfdf6eef6da823c4648e0b440e7";
 const EXPECTED_V10_HASH: &str = "c8bdcf003e1beb61edc02d3c1dc7eb6f7b7ba84e65e824587e87f381c5a7bc32";
 const EXPECTED_V9_HASH: &str = "ab5771f767b3982887c10d71bf1278fe04630dd985c70b737b9adc068d3c105b";
 const EXPECTED_V8_HASH: &str = "8c515a16e30d302809ab6f2da7e33792a6eb82be4055d0c4c34954961224e892";

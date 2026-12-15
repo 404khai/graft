@@ -104,7 +104,7 @@ pub struct GraftRecord {
     pub blueprint: Option<String>,
     /// An adopted graft's working tree, where `graft adopt` found it; `None`
     /// for a graft whose working tree graft created under its mounts
-    /// directory (ADR 0048).
+    /// directory (ADR 0051).
     pub workdir: Option<PathBuf>,
 }
 
@@ -441,7 +441,7 @@ impl Store {
 
     /// Records an adopted graft: an existing working tree at `workdir`,
     /// registered where it already is rather than created under this Root's
-    /// mounts directory (ADR 0048). It is `Live` from the start, because its
+    /// mounts directory (ADR 0051). It is `Live` from the start, because its
     /// files exist.
     ///
     /// # Errors

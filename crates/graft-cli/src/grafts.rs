@@ -229,7 +229,7 @@ impl Ctx {
     }
 
     /// Where graft `record`'s working tree is: the directory it was adopted
-    /// in (ADR 0048), else this Root's mounts directory for its name.
+    /// in (ADR 0051), else this Root's mounts directory for its name.
     pub(crate) fn dir(&self, record: &GraftRecord) -> std::path::PathBuf {
         record
             .workdir
@@ -1696,7 +1696,7 @@ pub(crate) fn prune(args: &PruneArgs, env: &Environment) -> anyhow::Result<Outpu
     let mut out = Output::default();
     crate::blueprints::release(&mut ctx, &record, &mut out)?;
     // An adopted graft is not graft's to remove: its directory stays where
-    // the agent put it, and graft only forgets the record (ADR 0048).
+    // the agent put it, and graft only forgets the record (ADR 0051).
     let adopted = record.workdir.clone();
     if adopted.is_none() {
         // The registration names the working tree's path, so it goes first,

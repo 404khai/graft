@@ -102,7 +102,7 @@ pub fn register(home: &GraftHome, repo: &Repo) -> Result<(RootRecord, Store, Reg
         return Ok((record, store, Registration::Existing));
     }
     // Registering from inside a worktree of a Root, or an adopted graft, is
-    // that Root again, not a new one (ADR 0048).
+    // that Root again, not a new one (ADR 0051).
     if let Some((record, store)) =
         find_by_common_dir(home, repo)?
             .or(find_adopted(home, repo.workdir())?.map(|found| (found.record, found.store)))
@@ -213,7 +213,7 @@ pub fn locate(home: &GraftHome, start: &Path) -> Result<Located> {
 }
 
 /// The Root whose repository shares `repo`'s git directory: the one `repo`
-/// is a linked worktree of (ADR 0048).
+/// is a linked worktree of (ADR 0051).
 fn find_by_common_dir(home: &GraftHome, repo: &Repo) -> Result<Option<(RootRecord, Store)>> {
     let Ok(common) = repo.common_dir().canonicalize() else {
         return Ok(None);

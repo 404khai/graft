@@ -1,4 +1,4 @@
-//! `graft adopt`: registering a directory that already exists (ADR 0048),
+//! `graft adopt`: registering a directory that already exists (ADR 0051),
 //! and what prune does with it.
 
 use std::path::{Path, PathBuf};

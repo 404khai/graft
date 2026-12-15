@@ -1,4 +1,4 @@
-//! `graft adopt`: register an existing directory as a graft (ADR 0048).
+//! `graft adopt`: register an existing directory as a graft (ADR 0051).
 //!
 //! An agent's hand-made worktree, a checkout of Root made with git, or a
 //! scratch copy of one can be adopted instead of re-created: the directory

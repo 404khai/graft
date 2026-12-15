@@ -324,7 +324,7 @@ fn init_git_dir_at(root: &Repo, git_dir: &Path, branch: &str, base: &CommitId) -
 }
 
 /// Attaches a graft's private repository to `dest`, a working tree that
-/// already exists with files of its own (ADR 0048: `graft adopt`).
+/// already exists with files of its own (ADR 0051: `graft adopt`).
 ///
 /// The repository is the one [`create_worktree`] would build — the base
 /// commit on `branch`, sharing Root's object store — but no file is written

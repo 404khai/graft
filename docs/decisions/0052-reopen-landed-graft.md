@@ -1,4 +1,4 @@
-# 0049: Reopen a landed graft
+# 0052: Reopen a landed graft
 Status: accepted
 ## Context
 `graft integrate` marks a graft `integrated` and refuses to land it again.
