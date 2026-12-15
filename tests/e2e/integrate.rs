@@ -1508,7 +1508,9 @@ fn ungated_queue_runs_share_one_scratch_and_skip_layers() {
     assert_eq!(steps(&stderr, "integrate: link layers"), 0);
     assert_eq!(f.scratch_dirs(), 0, "scratch checkout left behind");
     assert!(
-        report.contains("note: no test gate ran: set [integrate] test in graft.toml"),
+        report.contains(
+            "note: no test gate configured; grafts land untested (set [integrate] test in graft.toml)"
+        ),
         "{report}"
     );
     f.assert_root_clean();
@@ -1546,16 +1548,22 @@ fn gated_requests_get_layers_and_a_fresh_scratch_each() {
     f.assert_root_clean();
 }
 
-/// A dry run with no gate says so too, and leaves no scratch behind.
+/// A dry run with no gate says so, names the setting, and leaves no scratch
+/// behind.
 #[test]
-fn a_dry_run_without_a_gate_says_none_ran() {
+fn a_dry_run_without_a_gate_points_at_the_setting() {
     let f = Fixture::new("", &[("src/a.txt", "a\n")]);
     let a = f.new_graft("a");
     std::fs::write(a.join("src/a.txt"), "a changed\n").unwrap();
     let before = f.rev("land");
     let report = f.ok(&["integrate", "a", "--onto", "land", "--dry-run"]);
     assert!(report.contains("checked  a → land"), "{report}");
-    assert!(report.contains("note: no test gate ran"), "{report}");
+    assert!(
+        report.contains(
+            "note: no test gate configured; grafts land untested (set [integrate] test in graft.toml)"
+        ),
+        "{report}"
+    );
     assert_eq!(f.rev("land"), before);
     assert_eq!(f.scratch_dirs(), 0);
 }
