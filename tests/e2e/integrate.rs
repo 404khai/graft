@@ -1342,11 +1342,14 @@ fn integrate_conflicts_do_not_blame_a_missing_tool() {
         .find(|l| l.contains("v.txt: "))
         .unwrap_or_default()
         .to_owned();
+    // What happened, in one of two forms depending on whether Mergiraf was
+    // there to try the file; never a claim that something is missing.
     assert!(
-        listed.contains("conflicts a line merge could not resolve"),
+        listed.contains("conflicts a line merge could not resolve")
+            || listed.contains("conflicts neither a line merge nor Mergiraf resolved"),
         "{stdout}"
     );
-    assert!(!listed.contains("Mergiraf"), "{listed}");
+    assert!(!listed.contains("is not installed"), "{listed}");
     let installed = graft_integrate::Merger::detect().mergiraf().is_some();
     // A note when nothing could try it, and never a claim it is missing
     // when it is there.
