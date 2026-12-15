@@ -1148,8 +1148,13 @@ fn a_gate_runs_under_bash_when_it_is_available() {
 /// setting that changes it.
 #[test]
 fn a_gate_names_its_shell_and_how_to_change_it() {
+    // An unterminated `if` is a syntax error under dash and under bash in
+    // sh mode alike, so the hint is checked on every platform.
     let f = Fixture::new(
-        &format!("{}shell = \"sh\"\n", integrate_toml("files=(a b)")),
+        &format!(
+            "{}shell = \"sh\"\n",
+            integrate_toml("if true; then printf open")
+        ),
         &[],
     );
     let dir = f.new_graft("dash");
@@ -1168,7 +1173,7 @@ fn a_gate_names_its_shell_and_how_to_change_it() {
         String::from_utf8_lossy(&o.stderr)
     );
     assert!(
-        log.contains("test gate `files=(a b)` failed") && log.contains(" under `"),
+        log.contains("test gate `if true; then printf open` failed") && log.contains(" under `"),
         "{log}"
     );
     assert!(
