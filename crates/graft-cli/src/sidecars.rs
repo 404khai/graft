@@ -1,4 +1,4 @@
-//! Sidecar files a deletion leaves behind (ADR 0048).
+//! Sidecar files a deletion leaves behind (ADR 0054).
 //!
 //! Deleting `game/foo.gd` does not delete `game/foo.gd.uid`, so a landing
 //! or a rebase that removes a file leaves the tree holding a tracked file

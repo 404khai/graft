@@ -1,4 +1,4 @@
-# 0048: A change wins over a deletion, and deletions drop their sidecars
+# 0054: A change wins over a deletion, and deletions drop their sidecars
 Status: accepted
 ## Context
 

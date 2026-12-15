@@ -236,7 +236,7 @@ struct Applied {
 }
 
 /// Logs the merges worth knowing about: structural ones, and the
-/// delete/modify resolutions (ADR 0048).
+/// delete/modify resolutions (ADR 0054).
 fn log_applied(applied: &Applied, log: &mut String) {
     if !applied.structural.is_empty() {
         let paths: Vec<_> = applied
@@ -268,7 +268,7 @@ fn log_applied(applied: &Applied, log: &mut String) {
 const KEPT_HINT: &str = "note: a change wins over a deletion; to remove a file another thread changed, delete it in a graft based on the newer target\n";
 
 /// Drops the files the landing's deletions leave behind in `dir`
-/// (ADR 0048): `game/foo.gd` gone, `game/foo.gd.uid` still there. Under
+/// (ADR 0054): `game/foo.gd` gone, `game/foo.gd.uid` still there. Under
 /// `sidecars = "report"` it lists them instead.
 fn drop_sidecars(
     dir: &Path,
@@ -1373,7 +1373,7 @@ fn attempt(
     result
 }
 
-/// Makes the checkout's tree consistent (sidecars, ADR 0048) and runs the
+/// Makes the checkout's tree consistent (sidecars, ADR 0054) and runs the
 /// test gate; an [`Outcome`] if the gate stopped the request.
 fn finish_tree(
     ctx: &Ctx,
@@ -1848,7 +1848,7 @@ fn changed_in_root(root: &Path, from: &CommitId, to: &CommitId) -> anyhow::Resul
 }
 
 /// One line about a delete/modify the merge resolved by keeping the
-/// change, for a rebase (ADR 0048).
+/// change, for a rebase (ADR 0054).
 fn kept_line(path: &Path, side: DeletedIn) -> String {
     format!(
         "kept {}: {}; {}",
@@ -1862,7 +1862,7 @@ fn kept_line(path: &Path, side: DeletedIn) -> String {
 }
 
 /// One line about a sidecar a rebase's deletions leave behind, named by
-/// what was done with it (ADR 0048).
+/// what was done with it (ADR 0054).
 fn sidecar_line(policy: SidecarPolicy, sidecar: &Path, file: &Path) -> String {
     match policy {
         SidecarPolicy::Drop => format!(
@@ -1909,7 +1909,7 @@ fn rebase_sidecars(
 
 /// Drops the sidecars a git-backed rebase's deletions leave behind in
 /// `dir`, only ever a file the index tracks, and says so in `notes`
-/// (ADR 0048).
+/// (ADR 0054).
 fn rebase_drop_sidecars(
     dir: &Path,
     policy: SidecarPolicy,
@@ -2078,7 +2078,7 @@ fn rebase_virtual(
     let diffs = changes(ctx, record, &mut out)?;
     let (mut files, mut notes) = rebased_files(ctx, record, head, &diffs)?;
     // Read beside the old view, which is still mounted: the files this
-    // rebase's deletions leave behind (ADR 0048).
+    // rebase's deletions leave behind (ADR 0054).
     let view = ctx.backend.path(&record.name);
     for (sidecar, file) in rebase_sidecars(&ctx.located, record, head, &diffs, &view)? {
         notes.push(sidecar_line(sidecars, &sidecar, &file));

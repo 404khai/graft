@@ -7,7 +7,7 @@
 //! changed, then `git merge-file`, then Mergiraf's structural merge.
 //! Anything left is a conflict, with git's conflict markers when both
 //! sides still have the file. A file one side deleted and the other
-//! changed keeps the change ([`Merged::Kept`], ADR 0048).
+//! changed keeps the change ([`Merged::Kept`], ADR 0054).
 //!
 //! The queue itself, the test gate and landing live in the CLI.
 
@@ -38,7 +38,7 @@ pub enum Merged {
         method: Method,
     },
     /// One side deleted the file and the other changed it: the change was
-    /// kept (ADR 0048), so this is a merge rather than a conflict.
+    /// kept (ADR 0054), so this is a merge rather than a conflict.
     Kept {
         /// The surviving, changed version.
         contents: Vec<u8>,
@@ -141,7 +141,7 @@ impl Merger {
     /// in `scratch`, which must exist and is left empty.
     ///
     /// A file one side deleted and the other changed is not a conflict: the
-    /// change wins ([`Merged::Kept`], ADR 0048). It is only reached when
+    /// change wins ([`Merged::Kept`], ADR 0054). It is only reached when
     /// the surviving side really changed the file, since a deletion against
     /// an untouched file takes the deletion above.
     ///

@@ -33,7 +33,7 @@ from `graft ls --json` instead of parsing tables (ADR 0045).
 A file one side deleted and the other changed no longer stops a landing:
 the change wins in both directions, the landing names the side that
 deleted and the side that changed, and `graft rebase` and `graft radar
---forecast` report the same decision as a note (ADR 0048, Andre field
+--forecast` report the same decision as a note (ADR 0054, Andre field
 report pains 8 and 9). A deletion also drops the files named after it
 (`game/foo.gd.uid` beside a deleted `game/foo.gd`) in integrate and in
 rebase, on reflink and virtual grafts, or lists them under `[integrate]

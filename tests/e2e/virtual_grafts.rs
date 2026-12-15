@@ -784,7 +784,7 @@ mod fuse {
         run(h, r, &["integrate", "v", "--onto", "land"]);
     }
 
-    /// ADR 0048: a rebase tombstones the sidecar a deleted file leaves
+    /// ADR 0054: a rebase tombstones the sidecar a deleted file leaves
     /// behind, so the graft's view matches the target's intent.
     #[test]
     fn a_virtual_rebase_drops_the_sidecar_of_a_deleted_script() {

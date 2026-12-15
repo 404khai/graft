@@ -143,7 +143,7 @@ pub enum IntegrateMode {
 
 /// What `graft integrate` and `graft rebase` do with the sidecar files a
 /// deletion leaves behind: `game/foo.gd` deleted, `game/foo.gd.uid` still
-/// there (ADR 0048).
+/// there (ADR 0054).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SidecarPolicy {
     /// Delete them with the file they belong to.
