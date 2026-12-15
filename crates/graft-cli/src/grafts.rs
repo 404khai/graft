@@ -154,8 +154,11 @@ pub(crate) struct StatusArgs {
 /// Arguments for `graft ls`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct LsArgs {
-    /// Print JSON: one object per graft (`changed` and `disk_bytes` are
-    /// null when unknown, with the reason in `note`).
+    /// Print JSON: `{root, version, grafts: [{name, path, backend, state,
+    /// base, recorded_base, published_on, branch, head, ahead,
+    /// ahead_of_recorded, changed, stale, disk_bytes, note, git_worktree}]}`
+    /// (`changed` and `disk_bytes` are null when unknown, with the reason in
+    /// `note`; see docs/mcp.md).
     #[arg(long)]
     json: bool,
     /// Skip measuring disk use, which walks every file (slow for a large
@@ -946,13 +949,112 @@ fn mounted_names(ctx: &Ctx, out: &mut Output) -> Vec<GraftName> {
     }
 }
 
+/// A graft's git HEAD, as `graft ls --json` reports it. Every field is
+/// `None` when the graft is still being created, its files are
+/// unreachable, or git cannot read them (with a warning).
+#[derive(Default)]
+struct HeadState {
+    /// The branch HEAD is on (`graft/<name>`), or `None` when detached.
+    branch: Option<String>,
+    /// The commit HEAD resolves to, or `None` when its branch is unborn.
+    commit: Option<String>,
+    /// Commits in HEAD's ancestry since `base` and since the recorded base.
+    ahead: Option<usize>,
+    ahead_of_recorded: Option<usize>,
+}
+
+fn head_state(
+    g: &GraftRecord,
+    base: &CommitId,
+    path: &Path,
+    reachable: bool,
+    warnings: &mut Vec<String>,
+) -> HeadState {
+    if g.state == GraftState::Created || !reachable {
+        return HeadState::default();
+    }
+    let read = || {
+        let repo = GraftRepo::open(path)?;
+        let head = repo.head()?;
+        let ahead = repo.commits_since(base)?;
+        let ahead_of_recorded = repo.commits_since(&g.base_commit)?;
+        Ok::<_, graft_root::RootError>((head, ahead, ahead_of_recorded))
+    };
+    match read() {
+        Ok((head, ahead, ahead_of_recorded)) => HeadState {
+            branch: head
+                .branch
+                .map(|b| b.strip_prefix("refs/heads/").unwrap_or(&b).to_owned()),
+            commit: head.commit.map(|c| c.to_string()),
+            ahead: Some(ahead),
+            ahead_of_recorded: Some(ahead_of_recorded),
+        },
+        Err(e) => {
+            warnings.push(format!("graft {}: cannot read its HEAD ({e})", g.name));
+            HeadState::default()
+        }
+    }
+}
+
+/// One graft's `graft ls` row and `graft ls --json` object.
+fn ls_row(
+    ctx: &Ctx,
+    g: &GraftRecord,
+    mounted: &[GraftName],
+    want_disk: bool,
+    warnings: &mut Vec<String>,
+) -> ([String; 5], serde_json::Value) {
+    let path = ctx.backend.path(&g.name);
+    let EffectiveBase {
+        commit: base,
+        published_on,
+    } = display_base(ctx, g, &path, warnings);
+    let reachable = if g.backend.is_virtual() {
+        mounted.contains(&g.name)
+    } else {
+        path.is_dir()
+    };
+    let stale = matches!(g.state, GraftState::Live | GraftState::Integrated) && !reachable;
+    let head = head_state(g, &base, &path, reachable, warnings);
+    let (changed, disk, note) = measure(ctx, g, &base, &path, mounted, want_disk, warnings);
+    let (registration, disk) = with_registration(&ctx.located.repo, g, &path, disk);
+    let shown = |v: Option<String>| v.or_else(|| note.clone()).unwrap_or_default();
+    let row = [
+        g.name.to_string(),
+        base.short(7).to_owned(),
+        g.state.to_string(),
+        changed.map_or_else(|| "-".to_owned(), |c| c.to_string()),
+        if want_disk {
+            shown(disk.map(human_bytes))
+        } else {
+            "-".to_owned()
+        },
+    ];
+    let json = serde_json::json!({
+        "name": g.name.as_str(),
+        "base": base.as_str(),
+        "recorded_base": g.base_commit.as_str(),
+        "published_on": published_on,
+        "branch": head.branch,
+        "head": head.commit,
+        "ahead": head.ahead,
+        "ahead_of_recorded": head.ahead_of_recorded,
+        "state": g.state.to_string(),
+        "stale": stale,
+        "backend": g.backend.to_string(),
+        "path": path,
+        "changed": changed,
+        "disk_bytes": disk,
+        "note": note.or_else(|| (!want_disk).then(|| "disk not measured".to_owned())),
+        "git_worktree": registration.is_some(),
+    });
+    (row, json)
+}
+
 /// Lists grafts.
 pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
     let ctx = open(env)?;
-    let Ctx {
-        located, backend, ..
-    } = &ctx;
-    let grafts = located.store.grafts()?;
+    let grafts = ctx.located.store.grafts()?;
     let mut out = Output::default();
     let mounted = if grafts
         .iter()
@@ -979,42 +1081,9 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
         "DISK".to_owned(),
     ]];
     for g in &grafts {
-        let path = backend.path(&g.name);
-        let base = display_base(&ctx, g, &path, &mut out.warnings).commit;
-        let (changed, disk, note) = measure(
-            &ctx,
-            g,
-            &base,
-            &path,
-            &mounted,
-            !args.no_disk,
-            &mut out.warnings,
-        );
-        let (registration, disk) = with_registration(&located.repo, g, &path, disk);
-        let shown = |v: Option<String>| v.or_else(|| note.clone()).unwrap_or_default();
-        rows.push([
-            g.name.to_string(),
-            base.short(7).to_owned(),
-            g.state.to_string(),
-            changed.map_or_else(|| "-".to_owned(), |c| c.to_string()),
-            if args.no_disk {
-                "-".to_owned()
-            } else {
-                shown(disk.map(human_bytes))
-            },
-        ]);
-        listed.push(serde_json::json!({
-            "name": g.name.as_str(),
-            "base": base.as_str(),
-            "recorded_base": g.base_commit.as_str(),
-            "state": g.state.to_string(),
-            "backend": g.backend.to_string(),
-            "path": path,
-            "changed": changed,
-            "disk_bytes": disk,
-            "note": note.clone().or_else(|| args.no_disk.then(|| "disk not measured".to_owned())),
-            "git_worktree": registration.is_some(),
-        }));
+        let (row, json) = ls_row(&ctx, g, &mounted, !args.no_disk, &mut out.warnings);
+        rows.push(row);
+        listed.push(json);
     }
     if args.json {
         out.json = Some(listing_json(&ctx, listed));
@@ -1089,6 +1158,47 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 impl StatusView {
+    /// The committed/uncommitted summary. A graft nobody has committed in
+    /// says so rather than reporting zeroes, which read like a failure; with
+    /// a base that has moved to HEAD there is nothing to count, and the lines
+    /// above already say why.
+    fn counts(&self) -> Option<String> {
+        let (ahead, committed, uncommitted) = (self.ahead?, self.committed?, self.uncommitted?);
+        if self.base != self.recorded_base && committed == 0 && uncommitted == 0 {
+            return None;
+        }
+        let head = if committed > 0 {
+            format!(
+                "{} committed since base",
+                plural(committed, "file", "files")
+            )
+        } else if ahead == 0 && self.base == self.recorded_base {
+            "nothing committed yet".to_owned()
+        } else {
+            "no files changed since base".to_owned()
+        };
+        let fresh = ahead == 0 && self.base == self.recorded_base;
+        let rest = if uncommitted == 0 && fresh {
+            "working tree clean".to_owned()
+        } else if uncommitted == 0 {
+            "nothing uncommitted".to_owned()
+        } else if fresh {
+            format!("{} changed vs base", plural(uncommitted, "file", "files"))
+        } else {
+            format!("{} uncommitted", plural(uncommitted, "file", "files"))
+        };
+        Some(format!("{head}; {rest}"))
+    }
+
+    /// Whether [`Self::counts`] already said nothing changed since base, so
+    /// the empty change list needs no second line.
+    fn counts_say_nothing_changed(&self) -> bool {
+        self.base == self.recorded_base
+            && self.ahead == Some(0)
+            && self.committed == Some(0)
+            && self.uncommitted == Some(0)
+    }
+
     fn text(&self) -> String {
         let base = short(&self.base);
         let recorded = short(&self.recorded_base);
@@ -1130,7 +1240,7 @@ impl StatusView {
                     plural(ahead_of_recorded, "commit", "commits"),
                     plural(since_recorded, "path", "paths"),
                 );
-            } else {
+            } else if ahead > 0 {
                 let _ = writeln!(
                     out,
                     "  HEAD is {} ahead of base",
@@ -1138,15 +1248,12 @@ impl StatusView {
                 );
             }
         }
-        if let (Some(committed), Some(uncommitted)) = (self.committed, self.uncommitted) {
-            let _ = writeln!(
-                out,
-                "  committed since base: {committed}; uncommitted: {uncommitted}"
-            );
+        if let Some(counts) = self.counts() {
+            let _ = writeln!(out, "  {counts}");
         }
         if let Some(note) = self.note {
             let _ = writeln!(out, "  {note}");
-        } else if self.changes.is_empty() {
+        } else if self.changes.is_empty() && !self.counts_say_nothing_changed() {
             match self.committed_since_recorded {
                 Some(n) if advanced && n > 0 => {
                     let _ = writeln!(

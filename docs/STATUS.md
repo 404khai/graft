@@ -20,6 +20,15 @@ Status names the reference that published the effective base, what each
 base is for, commits ahead of each base, and paths committed since the
 recorded base, so work pushed from a graft stays visible; diff says on
 stderr which base it compares against (Planx wave 3).
+Status reads naturally on a graft nobody has committed in: "nothing
+committed yet; N files changed vs base" replaces a zero that looked like a
+failure, and a clean graft says "working tree clean". Landing without a test
+gate points at the setting, and `graft integrate --help` documents
+`[integrate] test` with a short example (Andre field report).
+List names each graft's branch and HEAD, commits ahead of each base, the ref
+that published its base, and a stale flag for a live or integrated graft
+whose files are unreachable, so an orchestrating agent reads graft state
+from `graft ls --json` instead of parsing tables (ADR 0045).
 
 Integrate applies the target's filter attributes, not the graft's, when it
 replays commits and applies pending or squashed changes, so a target that
