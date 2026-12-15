@@ -117,7 +117,7 @@ pub(crate) fn run(args: &RunArgs, env: &Environment) -> anyhow::Result<(Output, 
     }
     let started = std::time::Instant::now();
     let command = command_or_shell(&args.command);
-    let ended = run_in(&ctx, &record, &write, &command, &mut out)?;
+    let ended = run_in(&ctx, &record, &write, &command, &mut out, None)?;
     let took = started.elapsed();
     let sandbox = report_sandbox(&ended, &command, took);
     out.warnings.extend(sandbox.note());
@@ -338,17 +338,14 @@ fn registered_writes(
     })
 }
 
-/// Runs `command` confined to graft `record`, with its blueprint's
-/// environment, and waits for it. `extra_write` paths are writable too.
-pub(crate) fn run_in(
+/// The extra writable paths `graft run` and blueprint setup get from the
+/// `[sandbox] write` table at the graft's base, refusing any that have not
+/// been approved.
+pub(crate) fn sandbox_writes(
     ctx: &Ctx,
     record: &GraftRecord,
-    extra_write: &[PathBuf],
-    command: &[OsString],
     out: &mut Output,
-) -> anyhow::Result<Ended> {
-    let name = &record.name;
-    // Extra paths from graft.toml at the base must be approved.
+) -> anyhow::Result<Vec<PathBuf>> {
     let spec = sandbox_at(&ctx.located.repo, &record.base_commit)?;
     let mut unapproved = Vec::new();
     for p in &spec.write {
@@ -383,6 +380,24 @@ pub(crate) fn run_in(
             ));
         }
     }
+    Ok(extra)
+}
+
+/// Runs `command` confined to graft `record`, with its blueprint's
+/// environment, and waits for it. `extra_write` paths are writable too.
+/// `scratch`, when given, is the home and temp directory the command gets
+/// instead of the operator's home, and is added to what it may write
+/// (blueprint setup commands, ADR 0055).
+pub(crate) fn run_in(
+    ctx: &Ctx,
+    record: &GraftRecord,
+    extra_write: &[PathBuf],
+    command: &[OsString],
+    out: &mut Output,
+    scratch: Option<&ScratchHome>,
+) -> anyhow::Result<Ended> {
+    let name = &record.name;
+    let mut extra = sandbox_writes(ctx, record, out)?;
     extra.extend(extra_write.iter().cloned());
 
     // Where the graft is, mounting a virtual one if needed.
@@ -399,6 +414,9 @@ pub(crate) fn run_in(
     create_private_dir(&tmp)?;
     let mut writable = vec![graft_dir.clone(), tmp.clone()];
     writable.extend(extra);
+    if let Some(home) = scratch {
+        writable.push(home.path().to_path_buf());
+    }
     let git = registered_writes(ctx, name, &graft_dir)?;
     writable.extend(git.writable);
     let session = GraftId::random()?.to_string();
@@ -416,14 +434,18 @@ pub(crate) fn run_in(
         .split_first()
         .context("graft run needs a command after --")?;
     let mut cmd = confined(&policy, program, rest)?;
-    cmd.current_dir(&cwd)
-        .envs(blueprint_env)
-        .env("GRAFT_NAME", name.as_str())
+    cmd.current_dir(&cwd).envs(blueprint_env);
+    if let Some(home) = scratch {
+        // `HOME`, `XDG_*`, `TMPDIR` and the rest point into the scratch
+        // area, and `GRAFT_SANDBOX_REAL_HOME` at the operator's home.
+        cmd.envs(home.env());
+    } else {
+        let tmp = &policy.writable()[1];
+        cmd.env("TMPDIR", tmp).env("TMP", tmp).env("TEMP", tmp);
+    }
+    cmd.env("GRAFT_NAME", name.as_str())
         .env("GRAFT_ID", record.id.to_string())
-        .env("GRAFT_RUN", &session)
-        .env("TMPDIR", &policy.writable()[1])
-        .env("TMP", &policy.writable()[1])
-        .env("TEMP", &policy.writable()[1]);
+        .env("GRAFT_RUN", &session);
 
     let actor = format!("run:{session}");
     if let Some(c) = &mut client {
@@ -453,7 +475,8 @@ pub(crate) fn run_in(
 }
 
 /// A writable home and temp area for one scratch run: Integrate's test
-/// gate and resolver, or a Radar behaviour check (ADR 0053).
+/// gate and resolver, a Radar behaviour check (ADR 0053), a layer build or
+/// a blueprint's setup commands (ADR 0055).
 ///
 /// It is created under the Root's `tmp/`, outside the checkout the run
 /// happens in, and removed when the run ends. A suite that writes its

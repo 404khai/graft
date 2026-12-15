@@ -243,10 +243,12 @@ removes layers no graft uses.
 
 `graft integrate` lands grafts as ordinary commits. Without an
 `[integrate] test` in `graft.toml` grafts land untested, and it says so and
-names the setting; `graft integrate --help` shows the snippet. The gate and
-the resolver run under `bash` when it is on `PATH` (`[integrate] shell`
-pins another), confined to the merged checkout plus a writable home and
-temp directory of their own that never reach the commit; see
+names the setting; `graft integrate --help` shows the snippet. Every
+command `graft.toml` declares — layer builds, blueprint setup, the gate,
+the resolver, Radar's check — runs under `bash` when it is on `PATH`
+(`[shell] program` sets it for all of them, `[integrate] shell` and
+`[radar] shell` narrow it), confined to its checkout plus a writable home
+and temp directory of its own that never reach the commit; see
 [docs/sandbox.md](docs/sandbox.md) for the whole environment contract.
 
 `graft doctor` reports the platform, the filesystem the repository is on,

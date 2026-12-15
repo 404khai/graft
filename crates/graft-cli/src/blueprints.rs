@@ -19,6 +19,7 @@ use graft_root::Repo;
 use graft_store::{GraftRecord, Resource, ResourceKind, Store};
 
 use crate::grafts::{Ctx, find, open, parse_name};
+use crate::run::ScratchHome;
 use crate::{Environment, Output};
 
 /// Every blueprint in `graft.toml` at `base`.
@@ -51,11 +52,16 @@ pub(crate) fn spec_at(repo: &Repo, base: &CommitId, name: &str) -> anyhow::Resul
 }
 
 /// What `graft trust` approves in a blueprint: each setup command, each
-/// service, and each env file copied from Root's working tree.
-pub(crate) fn approvals(spec: &BlueprintSpec) -> Vec<(CommandHash, String)> {
+/// service, and each env file copied from Root's working tree. A setup
+/// command runs under a shell, so the shell is part of what is approved
+/// (ADR 0055).
+pub(crate) fn approvals(
+    spec: &BlueprintSpec,
+    shell: &crate::shell::Shell,
+) -> Vec<(CommandHash, String)> {
     let mut items = Vec::new();
     for cmd in &spec.setup {
-        items.push(format!("setup `{cmd}`"));
+        items.push(format!("setup `{cmd}`{}", shell.note()));
     }
     for s in &spec.services {
         let mut d = format!("service {} ({}", s.name, s.kind.as_str());
@@ -86,9 +92,10 @@ pub(crate) fn check_approved(
     store: &Store,
     spec: &BlueprintSpec,
     from: Option<&str>,
+    shell: &crate::shell::Shell,
 ) -> anyhow::Result<()> {
     let mut missing = Vec::new();
-    for (hash, what) in approvals(spec) {
+    for (hash, what) in approvals(spec, shell) {
         if !store.is_trusted(&hash)? {
             missing.push(what);
         }
@@ -245,11 +252,26 @@ pub(crate) fn provision(
     for f in &spec.env_files {
         write_env_file(ctx, f, graft_dir, &vars)?;
     }
+    // Setup commands are the repository's shell commands: they run under
+    // its shell and share one scratch home and temp directory, so a
+    // command that writes `$HOME` or `$TMPDIR` works and nothing it writes
+    // outside the graft can land (ADR 0055).
+    let shell = crate::shell::for_graft(&ctx.located.repo, &record.base_commit)?;
+    let home = ScratchHome::create(&crate::run::tmp_dir(&ctx.root_dir(), record.id))?;
     for cmd in &spec.setup {
-        let command = ["sh", "-c", cmd.as_str()].map(std::ffi::OsString::from);
-        let status = crate::run::run_in(ctx, record, &[], &command, out)?.status;
-        if !status.success() {
-            bail!("setup command `{cmd}` failed ({status})");
+        let command = vec![
+            shell.program().as_os_str().to_owned(),
+            "-c".into(),
+            cmd.as_str().into(),
+        ];
+        let ended = crate::run::run_in(ctx, record, &[], &command, out, Some(&home))?;
+        if !ended.status.success() {
+            let shell = shell.program().display();
+            bail!(
+                "setup command `{cmd}` failed ({}) under `{shell}`; \
+                 set [shell] program to change the shell it runs under",
+                ended.status
+            );
         }
     }
     Ok(())
