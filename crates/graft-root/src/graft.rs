@@ -20,6 +20,20 @@ use graft_core::{CommitId, GraftId, GraftName};
 
 use crate::{Repo, Result, RootError, git_err, to_commit_id};
 
+/// A file a [`FileCloner`] just created, with its source still open.
+///
+/// Both are handed back open so the caller can read their stats with
+/// `fstat` instead of walking both paths again: `dest` for the index entry
+/// the graft will record, `source` to prove the file did not change while
+/// it was being copied.
+#[derive(Debug)]
+pub struct Cloned {
+    /// The new file.
+    pub dest: std::fs::File,
+    /// The file it was cloned from.
+    pub source: std::fs::File,
+}
+
 /// Clones a file sharing data blocks where the filesystem allows. Supplied
 /// by the filesystem backend so this crate stays free of platform code.
 pub trait FileCloner: Sync {
@@ -29,7 +43,7 @@ pub trait FileCloner: Sync {
     /// # Errors
     ///
     /// Any I/O error; the caller falls back to writing from the object store.
-    fn clone_file(&self, src: &Path, dst: &Path) -> std::io::Result<()>;
+    fn clone_file(&self, src: &Path, dst: &Path) -> std::io::Result<Cloned>;
 
     /// Called once before the first [`FileCloner::clone_file`] with how
     /// many files are about to be cloned and their total size in bytes, so
@@ -380,14 +394,23 @@ pub fn create_worktree(
             (n + 1, b + u64::from(stat.size))
         });
     cloner.will_clone(files, bytes);
-    let stats = materialize(&graft, dest, &jobs, cloner)?;
+    let (stats, file_stats) = materialize(&graft, dest, &jobs, cloner)?;
+    // One stat slot per entry: `jobs` is built in index order, and the
+    // stats are matched to entries below by position.
+    debug_assert_eq!(file_stats.len(), index.entries().len());
     lap("files materialized");
 
     // Record real stats so `git status` in the graft is clean without
-    // rehashing every file.
+    // rehashing every file. `materialize` took each stat from the open
+    // descriptor it wrote through, so only files it did not create (a
+    // collision, a symlink, a skipped special file) are stat'd here.
     let skipped: HashSet<&str> = stats.collisions.iter().map(String::as_str).collect();
-    for (entry, path) in index.entries_mut_with_paths() {
+    for (i, (entry, path)) in index.entries_mut_with_paths().enumerate() {
         if skipped.contains(path.to_str_lossy().as_ref()) {
+            continue;
+        }
+        if let Some(stat) = file_stats.get(i).copied().flatten() {
+            entry.stat = stat;
             continue;
         }
         let file = dest.join(rel_to_path(path)?);
@@ -482,6 +505,34 @@ fn changed_attribute_dirs<'a>(
         .collect()
 }
 
+/// Jobs paired with the position of their entry in the graft's index, so a
+/// stat produced while creating one lands in the right entry.
+type IndexedJobs<'a> = Vec<(usize, &'a Job)>;
+
+/// Files per group ceiling, so one huge flat directory still spreads
+/// across workers.
+const FILES_PER_GROUP: usize = 256;
+
+/// Splits `files` (in index order, which is path order) into runs of at
+/// most [`FILES_PER_GROUP`] files that stay inside one directory.
+///
+/// Handing whole directories to a worker is what makes copying fast on
+/// filesystems that serialize dentry inserts per directory (ext4): two
+/// threads creating files in the same directory contend, and the copy
+/// loses most of the parallelism it was given.
+fn directory_groups(files: &IndexedJobs<'_>) -> Vec<std::ops::Range<usize>> {
+    let parent = |i: usize| files[i].1.path.as_bstr().rfind_byte(b'/');
+    let mut groups = Vec::new();
+    let mut start = 0;
+    for i in 1..=files.len() {
+        if i == files.len() || i - start >= FILES_PER_GROUP || parent(i) != parent(start) {
+            groups.push(start..i);
+            start = i;
+        }
+    }
+    groups
+}
+
 fn create_dirs(dest: &Path, jobs: &[Job]) -> Result<()> {
     let mut dirs: Vec<&BStr> = Vec::new();
     let mut seen: HashSet<&BStr> = HashSet::new();
@@ -517,15 +568,9 @@ fn create_dirs(dest: &Path, jobs: &[Job]) -> Result<()> {
     Ok(())
 }
 
-/// Whether Root's working-tree file still has the stat Root's index has.
-fn source_unchanged(src: &Path, expected: &Stat) -> bool {
-    let Ok(meta) = gix::index::fs::Metadata::from_path_no_follow(src) else {
-        return false;
-    };
-    let Ok(now) = Stat::from_fs(&meta) else {
-        return false;
-    };
-    now.matches(expected, gix::index::entry::stat::Options::default())
+/// How a working-tree stat must match the index's, as `git status` does.
+fn stat_options() -> gix::index::entry::stat::Options {
+    gix::index::entry::stat::Options::default()
 }
 
 fn open_new_file(dst: &Path, executable: bool) -> std::io::Result<std::fs::File> {
@@ -544,9 +589,10 @@ fn open_new_file(dst: &Path, executable: bool) -> std::io::Result<std::fs::File>
     opts.open(dst)
 }
 
+#[derive(Clone, Copy)]
 enum Outcome {
-    Cloned,
-    Written,
+    Cloned(Stat),
+    Written(Stat),
     Symlink,
     Submodule,
     Collision,
@@ -572,7 +618,14 @@ fn write_from_object(
         Err(e) => return Err(io_err(dst)(e)),
     };
     std::io::Write::write_all(&mut file, &data).map_err(io_err(dst))?;
-    Ok(Outcome::Written)
+    let stat = stat_of(&file, dst)?;
+    Ok(Outcome::Written(stat))
+}
+
+/// The index stat of an open file.
+fn stat_of(file: &std::fs::File, path: &Path) -> Result<Stat> {
+    let meta = gix::index::fs::Metadata::from_file(file).map_err(|e| io_err(path)(e))?;
+    Stat::from_fs(&meta).map_err(|e| git_err("reading file times")(boxed(e)))
 }
 
 fn run_job(
@@ -583,12 +636,20 @@ fn run_job(
     job: &Job,
 ) -> Result<Outcome> {
     let target = dest.join(rel_to_path(job.path.as_bstr())?);
-    if let Some((source, stat)) = &job.clone_from
-        && source_unchanged(source, stat)
-    {
+    if let Some((source, expected)) = &job.clone_from {
         match cloner.clone_file(source, &target) {
-            Ok(()) if source_unchanged(source, stat) => return Ok(Outcome::Cloned),
-            Ok(()) => {
+            Ok(clone) => {
+                // Stats come from the descriptors the copy itself used, so
+                // neither path is walked again: the destination's becomes
+                // the index entry, and the source's proves Root did not
+                // rewrite the file while it was being copied.
+                let dest_stat = stat_of(&clone.dest, &target);
+                let source_changed = stat_of(&clone.source, source)
+                    .map_or(true, |now| !now.matches(expected, stat_options()));
+                drop(clone);
+                if let (Ok(stat), false) = (dest_stat, source_changed) {
+                    return Ok(Outcome::Cloned(stat));
+                }
                 // Root's copy changed while we cloned it; fall back.
                 std::fs::remove_file(&target).map_err(io_err(&target))?;
             }
@@ -639,11 +700,16 @@ fn materialize(
     dest: &Path,
     jobs: &[Job],
     cloner: &dyn FileCloner,
-) -> Result<CheckoutStats> {
+) -> Result<(CheckoutStats, Vec<Option<Stat>>)> {
     create_dirs(dest, jobs)?;
-    let (files, late): (Vec<&Job>, Vec<&Job>) = jobs
+    // Regular files keep their job index so the stat each one produces
+    // lands in the index entry it belongs to.
+    let (files, late): (IndexedJobs, IndexedJobs) = jobs
         .iter()
-        .partition(|j| matches!(j.mode, Mode::FILE | Mode::FILE_EXECUTABLE));
+        .enumerate()
+        .partition(|(_, j)| matches!(j.mode, Mode::FILE | Mode::FILE_EXECUTABLE));
+    let mut file_stats: Vec<Option<Stat>> =
+        std::iter::repeat_with(|| None).take(jobs.len()).collect();
 
     let stats = Mutex::new(CheckoutStats::default());
     let record = |job: &Job, outcome: Outcome| {
@@ -651,27 +717,54 @@ fn materialize(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match outcome {
-            Outcome::Cloned => s.cloned += 1,
-            Outcome::Written => s.written += 1,
+            Outcome::Cloned(_) => s.cloned += 1,
+            Outcome::Written(_) => s.written += 1,
             Outcome::Symlink => s.symlinks += 1,
             Outcome::Submodule => s.submodules += 1,
             Outcome::Collision => s.collisions.push(job.path.to_string()),
         }
     };
 
+    let groups = directory_groups(&files);
+    for (at, stat) in create_files(graft, dest, cloner, &files, &groups, &record)? {
+        file_stats[at] = Some(stat);
+    }
+    for (_, job) in late {
+        let outcome = run_late_job(graft, dest, job)?;
+        record(job, outcome);
+    }
+    Ok((
+        stats
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+        file_stats,
+    ))
+}
+
+/// Creates every file in `files`, one directory group at a time on each of
+/// up to 8 threads, and returns the index position and stat of each one it
+/// made. Stops at the first error.
+fn create_files(
+    graft: &gix::Repository,
+    dest: &Path,
+    cloner: &dyn FileCloner,
+    files: &IndexedJobs<'_>,
+    groups: &[std::ops::Range<usize>],
+    record: &(impl Fn(&Job, Outcome) + Sync),
+) -> Result<Vec<(usize, Stat)>> {
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let first_error: Mutex<Option<RootError>> = Mutex::new(None);
+    let found: Mutex<Vec<(usize, Stat)>> = Mutex::new(Vec::new());
     let workers = std::thread::available_parallelism()
         .map_or(4, std::num::NonZero::get)
         .min(8)
-        .min(files.len().div_ceil(64).max(1));
+        .min(groups.len().max(1));
 
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let repo = graft.clone();
-            let (next, failed, first_error, files, record) =
-                (&next, &failed, &first_error, &files, &record);
+            let (next, failed, first_error, found) = (&next, &failed, &first_error, &found);
             scope.spawn(move || {
                 let fail = |e: RootError| {
                     failed.store(true, Ordering::Relaxed);
@@ -684,33 +777,46 @@ fn materialize(
                     Ok((p, _)) => p,
                     Err(e) => return fail(git_err("loading git filters")(boxed(e))),
                 };
-                loop {
-                    if failed.load(Ordering::Relaxed) {
-                        return;
+                let mut made: Vec<(usize, Stat)> = Vec::new();
+                while !failed.load(Ordering::Relaxed) {
+                    let Some(range) = groups.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                        break;
+                    };
+                    let mut stopped = false;
+                    for &(at, job) in &files[range.clone()] {
+                        match run_job(&mut pipeline, &repo, cloner, dest, job) {
+                            Ok(outcome @ (Outcome::Cloned(stat) | Outcome::Written(stat))) => {
+                                record(job, outcome);
+                                made.push((at, stat));
+                            }
+                            Ok(other) => record(job, other),
+                            Err(e) => {
+                                fail(e);
+                                stopped = true;
+                                break;
+                            }
+                        }
                     }
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(job) = files.get(i) else { return };
-                    match run_job(&mut pipeline, &repo, cloner, dest, job) {
-                        Ok(outcome) => record(job, outcome),
-                        Err(e) => return fail(e),
+                    if stopped {
+                        break;
                     }
                 }
+                found
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .extend(made);
             });
         }
     });
-    if let Some(e) = first_error
+    match first_error
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
     {
-        return Err(e);
+        Some(e) => Err(e),
+        None => Ok(found
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)),
     }
-    for job in late {
-        let outcome = run_late_job(graft, dest, job)?;
-        record(job, outcome);
-    }
-    Ok(stats
-        .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner))
 }
 
 /// Adds `paths` to the graft's `.git/info/exclude`, so layers (shared
@@ -1711,6 +1817,72 @@ fn with_cache_tree(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A job for `path` that clones nothing, so grouping can be tested
+    /// without a repository.
+    fn jobs(paths: &[&str]) -> Vec<Job> {
+        paths
+            .iter()
+            .map(|p| Job {
+                path: BString::from(*p),
+                mode: Mode::FILE,
+                id: gix::ObjectId::null(gix::hash::Kind::Sha1),
+                clone_from: None,
+            })
+            .collect()
+    }
+
+    fn file_indexes(jobs: &[Job]) -> Vec<(usize, &Job)> {
+        jobs.iter().enumerate().collect()
+    }
+
+    #[test]
+    fn groups_stay_inside_one_directory() {
+        let jobs = jobs(&["a/1", "a/2", "b/3", "c/d/4", "c/d/5", "c/e/6", "top"]);
+        let groups = directory_groups(&file_indexes(&jobs));
+        assert_eq!(
+            groups.iter().map(std::ops::Range::len).sum::<usize>(),
+            jobs.len(),
+            "every file lands in exactly one group"
+        );
+        let parent = |i: usize| jobs[i].path.rfind_byte(b'/');
+        for group in &groups {
+            let first = parent(group.start);
+            assert!(
+                group.clone().all(|i| parent(i) == first),
+                "group {group:?} spans more than one directory"
+            );
+        }
+    }
+
+    #[test]
+    fn groups_split_a_flat_directory_into_balanced_pieces() {
+        let flat: Vec<String> = (0..(FILES_PER_GROUP * 2 + 7))
+            .map(|i| format!("d/{i}"))
+            .collect();
+        let refs: Vec<&str> = flat.iter().map(String::as_str).collect();
+        let jobs = jobs(&refs);
+        let groups = directory_groups(&file_indexes(&jobs));
+        assert!(
+            groups.len() >= 3,
+            "a flat directory must spread over workers"
+        );
+        assert!(
+            groups.iter().all(|g| g.len() <= FILES_PER_GROUP),
+            "no group may exceed the ceiling"
+        );
+        assert_eq!(
+            groups.iter().map(std::ops::Range::len).sum::<usize>(),
+            jobs.len()
+        );
+    }
+
+    #[test]
+    fn an_empty_plan_has_no_groups() {
+        let none: IndexedJobs<'_> = Vec::new();
+        let groups: Vec<std::ops::Range<usize>> = directory_groups(&none);
+        assert!(groups.is_empty(), "no files, no groups");
+    }
 
     #[test]
     fn validate_path_rejects_escapes() {
