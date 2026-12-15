@@ -59,6 +59,19 @@ passes and cannot leak a `.gate-home/` into a landed commit; repository
 commands run under `bash` when it is on `PATH` (else `sh`), `[integrate]
 shell`/`[radar] shell` pin one, and a failing command names the shell that
 ran it (ADR 0053, docs/sandbox.md; André/CAPY-1 report wave 2).
+
+`[[layer]]` `build` and `toolchain` commands and `[blueprint.<name>]`
+`setup` commands get the same home and temp directory as the gate, and
+the same shell: `[shell] program` sets it for every command in
+`graft.toml`, `[integrate] shell`/`[radar] shell` narrow it, and the shell
+is part of what `graft trust` approves (ADR 0055). A build or setup
+command that writes `$HOME` or `$TMPDIR` — `cargo`'s registry, `npm`'s
+cache, an engine's `user://` data — passes and leaves nothing in the
+operator's home. Tests:
+`a_layer_build_gets_a_writable_home_and_temp_dir`,
+`a_build_command_runs_under_bash`, `a_named_shell_runs_the_build_and_is_approved`,
+`a_setup_command_gets_a_writable_home_and_temp_dir`,
+`a_setup_command_runs_under_bash`.
 Integrate applies the target's filter attributes, not the graft's, when it
 replays commits and applies pending or squashed changes, so a target that
 removed a filter lands the graft's clean contents.

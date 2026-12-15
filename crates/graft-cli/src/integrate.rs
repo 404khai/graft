@@ -1009,8 +1009,8 @@ fn write_resolver_inputs(
 
 /// The shell for this request's gate: one named in `graft.toml` must
 /// exist before anything is checked out or run.
-fn gate_shell(spec: &IntegrateSpec) -> anyhow::Result<PathBuf> {
-    crate::shell::resolve(spec.shell.as_deref())
+fn gate_shell(spec: &IntegrateSpec) -> anyhow::Result<crate::shell::Shell> {
+    crate::shell::resolve("[integrate] shell", spec.shell.as_deref())
 }
 
 /// Runs the test gate in `dir` under `shell`; an [`Outcome`] if it
@@ -1018,7 +1018,7 @@ fn gate_shell(spec: &IntegrateSpec) -> anyhow::Result<PathBuf> {
 fn gate(
     ctx: &Ctx,
     dir: &Path,
-    shell: &Path,
+    shell: &crate::shell::Shell,
     spec: &IntegrateSpec,
     log: &mut String,
 ) -> anyhow::Result<Option<Outcome>> {
@@ -1030,7 +1030,7 @@ fn gate(
     let (status, tail) = crate::run::run_scratch(
         dir,
         &scratch_homes(ctx),
-        shell,
+        shell.program(),
         test,
         &[("GRAFT_INTEGRATE", "1")],
         timeout,
@@ -1045,8 +1045,8 @@ fn gate(
                 IntegrationState::Failed,
                 format!(
                     "{log}test gate `{test}` failed ({s}) under `{}`:\n{tail}{}",
-                    shell.display(),
-                    shell_hint(shell, &tail)
+                    shell.program().display(),
+                    crate::shell::syntax_hint(shell, "test", "[integrate] shell", &tail)
                 ),
             )
             .with_code("gate_failed"),
@@ -1057,7 +1057,7 @@ fn gate(
                 format!(
                     "{log}test gate `{test}` timed out after {}s under `{}`:\n{tail}",
                     spec.timeout_secs,
-                    shell.display()
+                    shell.program().display()
                 ),
             )
             .with_code("gate_failed"),
@@ -1071,22 +1071,6 @@ fn scratch_homes(ctx: &Ctx) -> PathBuf {
     ctx.root_dir().join("tmp")
 }
 
-/// A line explaining a failed gate's shell, when the output is a shell
-/// syntax error rather than a failing test: the one failure a different
-/// shell fixes, and the one worth naming `[integrate] shell` for.
-fn shell_hint(shell: &Path, output: &str) -> String {
-    if !crate::shell::is_syntax_error(output) {
-        return String::new();
-    }
-    let ran = format!("the gate ran under `{}`", shell.display());
-    let fix = if crate::shell::is_bash(shell) {
-        String::new()
-    } else {
-        "; if the command uses bash syntax, set `[integrate] shell = \"bash\"`".to_owned()
-    };
-    format!("\nhint: that is a shell syntax error, not a failing test: {ran}{fix}\n")
-}
-
 /// Hands remaining conflicts to the resolver hook; an [`Outcome`] if they
 /// stop the entry.
 #[allow(clippy::too_many_arguments)] // one call site
@@ -1098,7 +1082,7 @@ fn resolve(
     diffs: &[FileDiff],
     applied: &Applied,
     spec: &IntegrateSpec,
-    shell: &Path,
+    shell: &crate::shell::Shell,
     args: &IntegrateArgs,
     log: &mut String,
 ) -> anyhow::Result<Option<Outcome>> {
@@ -1133,7 +1117,7 @@ fn resolve(
     let (status, tail) = crate::run::run_confined(
         dir,
         &home,
-        shell,
+        shell.program(),
         resolver,
         &[
             ("GRAFT_CONFLICTS", &joined),
@@ -1291,15 +1275,21 @@ impl Drop for Scratch {
 /// Clones Root's cached layers into a scratch checkout, for a resolver or
 /// test gate to use. Missing layers are not built.
 fn link_layers(ctx: &Ctx, head: &CommitId, dir: &Path) -> anyhow::Result<()> {
-    if let Ok(planned) = crate::layers::plan(
-        &ctx.located.repo,
-        &ctx.located.store,
-        &ctx.layers,
-        head,
-        None,
-        None,
-        &[],
-    ) {
+    let planned = crate::layers::Commands::new(&ctx.located.repo, head, &ctx.root_dir()).and_then(
+        |commands| {
+            crate::layers::plan(
+                &ctx.located.repo,
+                &ctx.located.store,
+                &ctx.layers,
+                head,
+                None,
+                None,
+                &[],
+                &commands,
+            )
+        },
+    );
+    if let Ok(planned) = planned {
         time("integrate: link layers", || {
             crate::layers::link_ready(&planned, &ctx.layers, dir)
         })?;
