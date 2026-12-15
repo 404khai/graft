@@ -20,6 +20,11 @@ Status names the reference that published the effective base, what each
 base is for, commits ahead of each base, and paths committed since the
 recorded base, so work pushed from a graft stays visible; diff says on
 stderr which base it compares against (Planx wave 3).
+Status reads naturally on a graft nobody has committed in: "nothing
+committed yet; N files changed vs base" replaces a zero that looked like a
+failure, and a clean graft says "working tree clean". Landing without a test
+gate points at the setting, and `graft integrate --help` documents
+`[integrate] test` with a short example (Andre field report).
 
 `graft radar --forecast [GRAFTS]...` replays a set of grafts onto the
 target's head in memory with integrate's merger and reports each pair whose

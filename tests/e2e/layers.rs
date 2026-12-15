@@ -231,7 +231,10 @@ fn layers_are_not_changes_and_do_not_block_prune() {
     f.stdout(&["new", "a"]);
     std::fs::write(f.path("a").join("deps/copy"), "edited\n").unwrap();
     let status = f.stdout(&["status", "a"]);
-    assert!(status.contains("nothing changed since base"), "{status}");
+    assert!(
+        status.contains("nothing committed yet; working tree clean"),
+        "{status}"
+    );
     let exclude = std::fs::read_to_string(f.path("a").join(".git/info/exclude")).unwrap();
     assert!(exclude.contains("/deps/"), "{exclude}");
     f.run(&["prune", "a"]).success();

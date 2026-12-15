@@ -113,6 +113,21 @@ enum Command {
     #[command(name = "__confine", hide = true)]
     Confine(run::ConfineArgs),
     /// Land grafts in Root through the queue: merge, test, commit.
+    #[command(
+        long_about = "Land grafts in Root through the queue: merge, test, commit
+
+Each graft is merged onto the target's head in a scratch checkout and lands
+only if its test gate passes. Set the gate once in graft.toml:
+
+  [integrate]
+  test = \"cargo test -q\"
+
+Commit the file and approve the command with `graft trust` before it runs.
+`--test CMD` uses a gate for one call instead, needing no trust. With no gate
+set, grafts land untested and graft says so. Everything else the table takes
+(`resolver`, `timeout_secs`, `mode`, `branch`) is in docs/blueprint.md.",
+        after_help = "Examples:\n  graft integrate auth api\n  graft integrate auth --test \"cargo test -q\" --dry-run"
+    )]
     Integrate(integrate::IntegrateArgs),
     /// Show the integrate queue: what landed, what is waiting, what stopped.
     Queue(integrate::QueueArgs),

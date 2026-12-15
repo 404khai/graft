@@ -228,7 +228,8 @@ its output is kept in `logs/` under the Root's directory (`graft new
 removes layers no graft uses.
 
 `graft integrate` lands grafts as ordinary commits. Without an
-`[integrate] test` in `graft.toml` no test gate runs, and it says so.
+`[integrate] test` in `graft.toml` grafts land untested, and it says so and
+names the setting; `graft integrate --help` shows the snippet.
 
 `graft doctor` reports the platform, the filesystem the repository is on,
 whether it supports reflinks (tested by cloning a scratch file), where

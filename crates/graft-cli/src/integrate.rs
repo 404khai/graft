@@ -821,7 +821,7 @@ fn write_resolver_inputs(
 /// Runs the test gate in `dir`; an [`Outcome`] if it stopped the entry.
 fn gate(dir: &Path, spec: &IntegrateSpec, log: &mut String) -> anyhow::Result<Option<Outcome>> {
     let Some(test) = &spec.test else {
-        log.push_str("no test gate ([integrate] test is not set)\n");
+        log.push_str("no test gate configured ([integrate] test is not set)\n");
         return Ok(None);
     };
     let timeout = Duration::from_secs(spec.timeout_secs);
@@ -1483,7 +1483,7 @@ fn finish(
             + "\n";
     } else if ungated {
         out.stdout.push_str(
-            "note: no test gate ran: set [integrate] test in graft.toml to test before landing\n",
+            "note: no test gate configured; grafts land untested (set [integrate] test in graft.toml)\n",
         );
     }
     if let Some(code) = first_failure {

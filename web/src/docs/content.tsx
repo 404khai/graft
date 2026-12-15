@@ -325,6 +325,26 @@ graft rebase billing`}</Code>
           </>
         ),
       },
+      {
+        title: "The test gate",
+        body: (
+          <>
+            <p>
+              The gate is <code>test</code> in the <code>[integrate]</code> table of{" "}
+              <code>graft.toml</code>: nothing lands until it exits 0. With none set, grafts land
+              untested and <code>graft integrate</code> says so and names the setting.{" "}
+              <code>graft integrate --help</code> shows the same snippet.
+            </p>
+            <Code lang="toml">{`[integrate]
+test = "cargo test -q"      # a failing run keeps the graft live
+timeout_secs = 900`}</Code>
+            <p>
+              Commit the file, then approve the command once with <code>graft trust</code>;{" "}
+              <code>graft integrate --test "cmd"</code> uses a gate for one call instead.
+            </p>
+          </>
+        ),
+      },
     ],
   },
   {
