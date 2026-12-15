@@ -184,8 +184,9 @@ timeout_secs = 120
 
 | Key | Meaning |
 | --- | --- |
-| `test` | Shell command (`sh -c`), run confined in the scratch checkout's top level with `GRAFT_RADAR=1`. Approve it with `graft trust`. Without it, Radar reports path, symbol and merge-conflict overlaps only. |
+| `test` | Shell command, run confined in the scratch checkout's top level with `GRAFT_RADAR=1` ([the sandbox's environment contract](sandbox.md)). Approve it with `graft trust`. Without it, Radar reports path, symbol and merge-conflict overlaps only. |
 | `timeout_secs` | How long one run may take (default 300). A run past it is killed and counts as failing. |
+| `shell` | The shell that runs `test`: a program name or an absolute path, default `bash` when it is on `PATH` and `sh` otherwise ([ADR 0053](decisions/0053-a-usable-gate-shell-and-home.md)). Changing it needs a new `graft trust`. |
 
 Layers already in the cache are cloned into the scratch checkouts; Radar
 never builds one.
@@ -237,6 +238,7 @@ squash setting: `mode` selects the destination, not whether to discard history
 test = "cargo test -q"        # the gate: a failing run keeps the graft live
 resolver = "./tools/resolve"  # optional: settles conflicts left after the merge
 timeout_secs = 900
+shell = "bash"                # optional: bash when present, else sh
 mode = "commit"               # or "branch": land on refs/heads/graft/<name>
 branch = "main"               # the target, if not Root's current branch
 ```
@@ -246,14 +248,23 @@ branch = "main"               # the target, if not Root's current branch
 | `test` | Shell command run confined in the merged scratch checkout. Exit 0 lets the graft land; anything else stops it with the output in `graft queue`. Without it grafts land untested, and `graft integrate` says so (`note: no test gate configured; grafts land untested (set [integrate] test in graft.toml)`); `graft integrate --help` shows the snippet. |
 | `resolver` | Shell command run when files still conflict after the line and structural merges, with `GRAFT_CONFLICTS` (newline-separated paths, each holding git conflict markers), `GRAFT_INTEGRATE_INFO` (a directory with `graft.diff`, `root.diff`, `graft.oplog`, and `task.md` from `--task`) and `GRAFT_NAME`. It must leave no conflict markers. |
 | `timeout_secs` | Limit for the gate and the resolver (default 300). |
+| `shell` | The shell that runs `test` and `resolver`: a program name or an absolute path, default `bash` when it is on `PATH` and `sh` otherwise. A shell named here must exist on the machine that lands the graft, and changing it needs a new `graft trust` ([ADR 0053](decisions/0053-a-usable-gate-shell-and-home.md)). |
 | `mode` | `commit` (default), `branch` (land on `refs/heads/graft/<name>` in Root), or `push`: as `branch`, then push it to `remote`, and with `pr = true` open a pull request into the target with `gh`. `push` is the only mode that uses the network. |
 | `remote` | The remote `push` mode pushes to (default `origin`). |
 | `pr` | With `mode = "push"`, open a pull request (default `false`). |
 | `branch` | The target branch. `--onto` overrides it. |
 | `sidecars` | `drop` (default) or `report`: what a deletion does with the files named after it, like `game/foo.gd.uid` beside a deleted `game/foo.gd` ([ADR 0054](decisions/0054-delete-modify-keeps-the-change.md)). `drop` deletes them with the file and lists them; `report` keeps them and lists them. |
 
-`graft trust` approves the gate and the resolver; an unapproved one stops
-the integration instead of being skipped. The table is read at the
+Each run of the gate or resolver is confined to the merged checkout and a
+writable home and temp directory of its own, outside the checkout and
+removed afterwards, so a suite that writes under `$HOME`, `$XDG_*` or
+`$TMPDIR` passes and cannot leak those files into a landed commit. What it
+writes *inside* the checkout is part of the change, which is how a gate
+generates files. [The sandbox's environment contract](sandbox.md) lists
+every writable path and environment variable.
+
+`graft trust` approves the gate and the resolver (including its `shell`);
+an unapproved one stops the integration instead of being skipped. The table is read at the
 target's head.
 For one call, `graft integrate --test COMMAND` replaces `test` without a
 commit or `graft trust` (it is the operator's command, not the

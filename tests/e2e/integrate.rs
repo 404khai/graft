@@ -1020,6 +1020,199 @@ fn non_overlapping_grafts_integrate_unattended() {
     assert_eq!(refs, "", "staging refs left");
 }
 
+/// A `[integrate]` table whose gate is `script`, escaped as a TOML basic
+/// string, with a one-minute timeout.
+fn integrate_toml(script: &str) -> String {
+    let escaped = script.replace('\\', "\\\\").replace('"', "\\\"");
+    format!("[integrate]\ntest = \"{escaped}\"\ntimeout_secs = 60\n")
+}
+
+/// A gate gets a writable home and temp directories of its own, outside
+/// the checkout and removed when the run ends: a suite that writes
+/// `user://` data, caches or logs under `$HOME`, `$XDG_*` or `$TMPDIR`
+/// passes without redirecting them into the tree, so it cannot leak a
+/// `.gate-home/` of its own into what lands (ADR 0053).
+#[test]
+fn a_gate_gets_a_writable_home_outside_the_checkout() {
+    let gate = concat!(
+        "printf '%s\\n' \"$HOME\" \"$XDG_CONFIG_HOME\" \"$XDG_CACHE_HOME\" ",
+        "\"$XDG_DATA_HOME\" \"$XDG_STATE_HOME\" \"$XDG_RUNTIME_DIR\" ",
+        "\"$TMPDIR\" \"$GRAFT_SANDBOX_HOME\" \"$PWD\" > gate-env",
+        " && mkdir -p \"$HOME/.local/share/godot/app_userdata\"",
+        " \"$XDG_CACHE_HOME/godot\"",
+        " && printf cache > \"$HOME/.local/share/godot/app_userdata/log.txt\"",
+        " && printf tmp > \"$TMPDIR/scratch\"",
+        " && printf cfg > \"$XDG_CONFIG_HOME/godot.cfg\"",
+    );
+    let f = Fixture::new(&integrate_toml(gate), &[]);
+    let dir = f.new_graft("home");
+    std::fs::write(dir.join("app.txt"), "changed\n").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-qm", "feat: change"]);
+    f.ok(&["integrate", "home", "--onto", "land"]);
+
+    // What the gate wrote inside the checkout is the caller's output; the
+    // paths it wrote them through are not inside the checkout at all.
+    let env = out(f.repo.path(), &["show", "land:gate-env"]);
+    let lines: Vec<&str> = env.lines().collect();
+    assert_eq!(lines.len(), 9, "{env}");
+    let (home, config, cache, data, state, run, tmp, scratch, cwd) = (
+        Path::new(lines[0]),
+        Path::new(lines[1]),
+        Path::new(lines[2]),
+        Path::new(lines[3]),
+        Path::new(lines[4]),
+        Path::new(lines[5]),
+        Path::new(lines[6]),
+        Path::new(lines[7]),
+        Path::new(lines[8]),
+    );
+    for (what, path) in [
+        ("HOME", home),
+        ("XDG_CONFIG_HOME", config),
+        ("XDG_CACHE_HOME", cache),
+        ("XDG_DATA_HOME", data),
+        ("XDG_STATE_HOME", state),
+        ("XDG_RUNTIME_DIR", run),
+        ("TMPDIR", tmp),
+        ("GRAFT_SANDBOX_HOME", scratch),
+    ] {
+        assert!(
+            path.starts_with(f.home.path()),
+            "{what} is {path:?}, outside $GRAFT_HOME"
+        );
+        assert!(
+            !path.starts_with(cwd),
+            "{what} is inside the checkout {cwd:?}"
+        );
+        assert!(path != cwd, "{what} is the checkout");
+    }
+    assert!(
+        home.starts_with(scratch) && tmp.starts_with(scratch),
+        "{env}"
+    );
+    assert_eq!(cache, home.join(".cache"));
+    assert_eq!(data, home.join(".local/share"), "XDG_DATA_HOME");
+    assert!(
+        !cwd.join(".gate-home").exists() && !cwd.join(".graft-scratch-tmp").exists(),
+        "the gate's own scratch paths are in the checkout"
+    );
+    assert_eq!(out(f.repo.path(), &["show", "land:app.txt"]), "changed\n");
+    assert_eq!(f.scratch_homes(), 0, "a scratch home outlived the run");
+    f.assert_root_clean();
+}
+
+/// Only what the gate wrote into the checkout itself can land; a home it
+/// was given cannot.
+#[test]
+fn a_scratch_home_never_reaches_a_landed_commit() {
+    let f = Fixture::new(
+        &integrate_toml("mkdir -p $XDG_DATA_HOME/godot && printf x > $HOME/.cache/lock"),
+        &[],
+    );
+    let dir = f.new_graft("quiet");
+    std::fs::write(dir.join("app.txt"), "changed\n").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-qm", "feat: change"]);
+    f.ok(&["integrate", "quiet", "--onto", "land"]);
+    assert_eq!(
+        out(f.repo.path(), &["ls-tree", "-r", "--name-only", "land"]),
+        "README.md\napp.txt\ngraft.toml\n"
+    );
+    assert_eq!(f.scratch_homes(), 0);
+}
+
+/// A gate's shell is `bash` when it is on `PATH`: arrays, `[[ ... ]]` and
+/// `local` are what suites and agents write, and on Debian and Ubuntu
+/// `/bin/sh` is dash, which rejects them (ADR 0053).
+#[test]
+#[allow(clippy::print_stderr)] // skipping says so in the log
+fn a_gate_runs_under_bash_when_it_is_available() {
+    if Command::new("bash").arg("-c").arg("true").output().is_err() {
+        eprintln!("skipping: bash is not installed");
+        return;
+    }
+    let gate = "files=(one two); for f in \"${files[@]}\"; do [[ -n $f ]] || exit 1; done; printf '%s' \"${#files[@]}\" > count";
+    let f = Fixture::new(&integrate_toml(gate), &[]);
+    let dir = f.new_graft("bashy");
+    std::fs::write(dir.join("app.txt"), "changed\n").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-qm", "feat: change"]);
+    f.ok(&["integrate", "bashy", "--onto", "land"]);
+    assert_eq!(out(f.repo.path(), &["show", "land:count"]), "2");
+    f.assert_root_clean();
+}
+
+/// A gate that fails under `sh` says which shell ran it and, when the
+/// output is a shell syntax error rather than a failing test, names the
+/// setting that changes it.
+#[test]
+fn a_gate_names_its_shell_and_how_to_change_it() {
+    // An unterminated `if` is a syntax error under dash and under bash in
+    // sh mode alike, so the hint is checked on every platform.
+    let f = Fixture::new(
+        &format!(
+            "{}shell = \"sh\"\n",
+            integrate_toml("if true; then printf open")
+        ),
+        &[],
+    );
+    let dir = f.new_graft("dash");
+    std::fs::write(dir.join("app.txt"), "changed\n").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-qm", "feat: change"]);
+    let o = f
+        .cmd()
+        .args(["integrate", "dash", "--onto", "land"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let log = format!(
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        log.contains("test gate `if true; then printf open` failed") && log.contains(" under `"),
+        "{log}"
+    );
+    assert!(
+        log.contains("hint: that is a shell syntax error, not a failing test"),
+        "{log}"
+    );
+    assert!(log.contains("[integrate] shell = \"bash\""), "{log}");
+    assert_eq!(f.scratch_homes(), 0);
+}
+
+/// Changing only the shell changes what is approved: a gate approved
+/// under one shell is not approved under another.
+#[test]
+fn the_shell_is_part_of_what_the_gate_approves() {
+    let f = Fixture::new("[integrate]\ntest = \"true\"\n", &[]);
+    let dir = f.new_graft("approved");
+    std::fs::write(dir.join("app.txt"), "changed\n").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-qm", "feat: change"]);
+    // The table is read at the target's head, which is where a gate lands.
+    git(f.repo.path(), &["checkout", "-q", "land"]);
+    std::fs::write(
+        f.repo.path().join("graft.toml"),
+        "[integrate]\ntest = \"true\"\nshell = \"sh\"\n",
+    )
+    .unwrap();
+    git(f.repo.path(), &["commit", "-qam", "gate: pin sh"]);
+    git(f.repo.path(), &["checkout", "-q", "main"]);
+    let o = f
+        .cmd()
+        .args(["integrate", "approved", "--onto", "land"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let log = String::from_utf8_lossy(&o.stdout);
+    assert!(log.contains("not approved"), "{log}");
+    assert!(log.contains("test `true` under `sh`"), "{log}");
+}
+
 #[test]
 fn a_failing_gate_keeps_the_graft_live_and_root_unchanged() {
     let f = Fixture::new(GATE, &[("check.sh", CHECK)]);
@@ -1575,6 +1768,18 @@ impl Fixture {
             String::from_utf8_lossy(&o.stderr)
         );
         (String::from_utf8(o.stdout).unwrap(), o.stderr)
+    }
+
+    /// Scratch homes left under `roots/*/tmp/` (ADR 0053).
+    fn scratch_homes(&self) -> usize {
+        let roots = self.home.path().join("roots");
+        std::fs::read_dir(roots)
+            .unwrap()
+            .flatten()
+            .filter_map(|r| std::fs::read_dir(r.path().join("tmp")).ok())
+            .flat_map(std::iter::Iterator::flatten)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("scratch-"))
+            .count()
     }
 
     fn scratch_dirs(&self) -> usize {

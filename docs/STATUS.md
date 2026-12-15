@@ -52,6 +52,13 @@ changes would conflict, plus any that conflict with Root, without a
 scratch checkout, a `[radar] test` or `graft trust` (Andre/CAPY-1 report).
 `graft_radar` takes `forecast`/`names` for the same answer over MCP.
 
+Integrate's test gate and resolver get a writable `HOME`, XDG directories
+and `TMPDIR` of their own under the Root's `tmp/`, outside the checkout
+and removed afterwards, so a suite that writes a `user://` cache or logs
+passes and cannot leak a `.gate-home/` into a landed commit; repository
+commands run under `bash` when it is on `PATH` (else `sh`), `[integrate]
+shell`/`[radar] shell` pin one, and a failing command names the shell that
+ran it (ADR 0053, docs/sandbox.md; André/CAPY-1 report wave 2).
 Integrate applies the target's filter attributes, not the graft's, when it
 replays commits and applies pending or squashed changes, so a target that
 removed a filter lands the graft's clean contents.
