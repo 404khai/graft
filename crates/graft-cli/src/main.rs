@@ -305,11 +305,33 @@ fn emit(output: Output) -> anyhow::Result<()> {
         Some(v) => v.to_string() + "\n",
         None => output.stdout,
     };
+    write_stdout(text.as_bytes())
+}
+
+/// Status for a command whose stdout reader went away, as a shell reports
+/// a process killed by `SIGPIPE` (128 + 13).
+const STDOUT_CLOSED_EXIT: u8 = 141;
+
+/// Stdout's reader closed early, as in `graft diff x | head`.
+#[derive(Debug)]
+struct StdoutClosed;
+
+impl std::fmt::Display for StdoutClosed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("stdout closed")
+    }
+}
+
+impl std::error::Error for StdoutClosed {}
+
+/// Writes and flushes `bytes` on stdout. A closed reader becomes
+/// [`StdoutClosed`], which `main` turns into a quiet exit.
+pub(crate) fn write_stdout(bytes: &[u8]) -> anyhow::Result<()> {
     let mut stdout = std::io::stdout().lock();
-    stdout
-        .write_all(text.as_bytes())
-        .and_then(|()| stdout.flush())
-        .context("writing to stdout")
+    match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Err(StdoutClosed.into()),
+        r => r.context("writing to stdout"),
+    }
 }
 
 fn execute(command: Command, env: &Environment) -> anyhow::Result<ExitCode> {
@@ -383,6 +405,7 @@ fn execute(command: Command, env: &Environment) -> anyhow::Result<ExitCode> {
 fn main() -> ExitCode {
     match run() {
         Ok(code) => code,
+        Err(e) if e.is::<StdoutClosed>() => ExitCode::from(STDOUT_CLOSED_EXIT),
         Err(e) => {
             // Last-resort error report from the binary itself.
             #[allow(clippy::print_stderr)]
