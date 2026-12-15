@@ -252,6 +252,8 @@ fn an_agent_runs_the_whole_cycle_over_mcp() {
             "graft_ring",
             "graft_rewind",
             "graft_radar",
+            "graft_adopt",
+            "graft_reopen",
             "graft_integrate",
             "graft_plan",
             "graft_prune"

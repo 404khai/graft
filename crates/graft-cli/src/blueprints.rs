@@ -14,7 +14,6 @@ use anyhow::{Context, bail};
 use graft_blueprint::template::{Origin, Template};
 use graft_blueprint::{BLUEPRINT_FILE, BlueprintSpec, EnvFileSpec, ServiceKind, parse_blueprints};
 use graft_core::{CommandHash, CommitId};
-use graft_fs::FsBackend;
 use graft_root::Repo;
 use graft_store::{GraftRecord, Resource, ResourceKind, Store};
 
@@ -443,7 +442,7 @@ pub(crate) fn env(args: &EnvArgs, env: &Environment) -> anyhow::Result<Output> {
     if record.blueprint.is_none() {
         return Ok(Output::stdout(format!("graft {name} has no blueprint\n")));
     }
-    let graft_dir = ctx.backend.path(&name);
+    let graft_dir = ctx.dir(&record);
     let mut out = String::new();
     for (k, v) in environment(&ctx, &record, &graft_dir)? {
         let shown = if is_secret(&k) && !args.reveal {

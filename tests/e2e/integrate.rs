@@ -1619,3 +1619,134 @@ fn integrate_flags_overlapping_live_grafts() {
     let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(json["radar"], serde_json::json!([]), "{json}");
 }
+
+/// A landed graft reopens, takes a fix, and lands it as a new commit on top
+/// of what already landed (ADR 0049).
+#[test]
+fn reopen_lands_a_fix_round_as_new_commits() {
+    let f = Fixture::new("", &[("a.txt", "a\n")]);
+    let dir = f.new_graft("fix");
+    std::fs::write(dir.join("a.txt"), "a\nfirst\n").unwrap();
+    f.ok(&["integrate", "fix", "--onto", "land"]);
+    let landed = f.rev("land");
+    assert_eq!(out(f.repo.path(), &["show", "land:a.txt"]), "a\nfirst\n");
+
+    let report = f.ok(&["reopen", "fix"]);
+    assert!(
+        report.contains("only what changed after landing"),
+        "{report}"
+    );
+    assert!(
+        report.contains("nothing changed since it landed"),
+        "{report}"
+    );
+    assert!(f.ok(&["ls"]).contains("live"), "reopen left it integrated");
+
+    std::fs::write(dir.join("a.txt"), "a\nfirst\nsecond\n").unwrap();
+    assert!(
+        f.ok(&["status", "fix"]).contains("M a.txt"),
+        "the fix is its delta"
+    );
+    f.ok(&["integrate", "fix", "--onto", "land"]);
+
+    assert_eq!(
+        out(f.repo.path(), &["show", "land:a.txt"]),
+        "a\nfirst\nsecond\n"
+    );
+    assert_eq!(
+        out(f.repo.path(), &["rev-parse", "land~1"]).trim(),
+        landed,
+        "the fix landed on top of the first landing"
+    );
+    assert_eq!(
+        out(
+            f.repo.path(),
+            &["rev-list", "--count", &format!("{landed}..land")]
+        )
+        .trim(),
+        "1"
+    );
+    f.assert_root_clean();
+}
+
+/// Reopening after another graft landed brings the graft forward, so its
+/// next delta does not revert the other graft's work.
+#[test]
+fn reopen_does_not_revert_what_landed_meanwhile() {
+    let f = Fixture::new("", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let a = f.new_graft("a");
+    std::fs::write(a.join("a.txt"), "a\nfrom a\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    let b = f.new_graft("b");
+    std::fs::write(b.join("b.txt"), "b\nfrom b\n").unwrap();
+    f.ok(&["integrate", "b", "--onto", "land"]);
+
+    let report = f.ok(&["reopen", "a"]);
+    assert!(report.contains("its landed commit"), "{report}");
+    let diff = f.ok(&["diff", "a"]);
+    assert!(!diff.contains("b.txt"), "reopen would revert b.txt: {diff}");
+    assert_eq!(out(f.repo.path(), &["show", "land:b.txt"]), "b\nfrom b\n");
+
+    std::fs::write(a.join("a.txt"), "a\nfrom a\nfixed\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    assert_eq!(
+        out(f.repo.path(), &["show", "land:a.txt"]),
+        "a\nfrom a\nfixed\n"
+    );
+    assert_eq!(out(f.repo.path(), &["show", "land:b.txt"]), "b\nfrom b\n");
+    f.assert_root_clean();
+}
+
+/// A graft that landed on a branch of its own keeps its whole range: the
+/// target never had it, so reopening must not pretend it did.
+#[test]
+fn reopen_keeps_the_range_of_a_graft_that_landed_on_its_own_branch() {
+    let f = Fixture::new("[integrate]\nmode = \"branch\"\n", &[("a.txt", "a\n")]);
+    let before = f.rev("land");
+    let a = f.new_graft("a");
+    std::fs::write(a.join("a.txt"), "a\nfrom a\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    assert_eq!(f.rev("land"), before, "branch mode moved the target");
+    assert_eq!(
+        out(f.repo.path(), &["show", "graft/a:a.txt"]),
+        "a\nfrom a\n"
+    );
+
+    let report = f.ok(&["reopen", "a"]);
+    assert!(
+        report.contains("it landed on a branch of its own"),
+        "{report}"
+    );
+    assert_eq!(
+        out(f.repo.path(), &["show", "land:a.txt"]),
+        "a\n",
+        "the target never got the change"
+    );
+    std::fs::write(a.join("a.txt"), "a\nfrom a\nfixed\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    assert_eq!(
+        out(f.repo.path(), &["show", "graft/a:a.txt"]),
+        "a\nfrom a\nfixed\n"
+    );
+}
+
+/// Reopening a graft that is not integrated says what state it is in.
+#[test]
+fn reopen_refuses_grafts_that_did_not_land() {
+    let f = Fixture::new("", &[("a.txt", "a\n")]);
+    f.new_graft("live");
+    let err = f.cmd().args(["reopen", "live"]).output().unwrap();
+    assert!(!err.status.success());
+    assert!(
+        String::from_utf8_lossy(&err.stderr).contains("already live"),
+        "{}",
+        String::from_utf8_lossy(&err.stderr)
+    );
+    let err = f.cmd().args(["reopen", "missing"]).output().unwrap();
+    assert!(!err.status.success());
+    assert!(
+        String::from_utf8_lossy(&err.stderr).contains("no graft named missing"),
+        "{}",
+        String::from_utf8_lossy(&err.stderr)
+    );
+}

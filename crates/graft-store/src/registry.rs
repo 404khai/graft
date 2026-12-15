@@ -101,6 +101,14 @@ pub fn register(home: &GraftHome, repo: &Repo) -> Result<(RootRecord, Store, Reg
     if let Some((record, store)) = find_root(home, repo)? {
         return Ok((record, store, Registration::Existing));
     }
+    // Registering from inside a worktree of a Root, or an adopted graft, is
+    // that Root again, not a new one (ADR 0048).
+    if let Some((record, store)) =
+        find_by_common_dir(home, repo)?
+            .or(find_adopted(home, repo.workdir())?.map(|found| (found.record, found.store)))
+    {
+        return Ok((record, store, Registration::Existing));
+    }
     let (id, first_commit) = repo.derive_root_id()?;
     let record = RootRecord {
         id,
@@ -170,21 +178,103 @@ pub fn locate(home: &GraftHome, start: &Path) -> Result<Located> {
     let repo = match Repo::discover(&start) {
         Ok(repo) => repo,
         Err(e @ graft_root::RootError::NotARepository { .. }) => {
+            if let Some(found) = find_adopted(home, &start)? {
+                return Ok(found);
+            }
             return locate_below(home, &start).and_then(|found| found.ok_or(e.into()));
         }
         Err(e) => return Err(e.into()),
     };
-    match find_root(home, &repo)? {
-        Some((record, store)) => Ok(Located {
+    if let Some((record, store)) = find_root(home, &repo)? {
+        return Ok(Located {
             record,
             store,
             repo,
             inside_graft: None,
-        }),
-        None => Err(StoreError::NotRegistered {
-            path: repo.workdir().to_owned(),
-        }),
+        });
     }
+    // A worktree of a Root, or an adopted graft's own repository.
+    if let Some((record, store)) = find_by_common_dir(home, &repo)? {
+        let inside_graft = adopted_containing(&store, &start)?;
+        let root_repo = Repo::discover(&record.path)?;
+        return Ok(Located {
+            record,
+            store,
+            repo: root_repo,
+            inside_graft,
+        });
+    }
+    if let Some(found) = find_adopted(home, &start)? {
+        return Ok(found);
+    }
+    Err(StoreError::NotRegistered {
+        path: repo.workdir().to_owned(),
+    })
+}
+
+/// The Root whose repository shares `repo`'s git directory: the one `repo`
+/// is a linked worktree of (ADR 0048).
+fn find_by_common_dir(home: &GraftHome, repo: &Repo) -> Result<Option<(RootRecord, Store)>> {
+    let Ok(common) = repo.common_dir().canonicalize() else {
+        return Ok(None);
+    };
+    let mut found = None;
+    for (record, store) in list_roots(home)? {
+        let Ok(candidate) = Repo::discover(&record.path) else {
+            continue;
+        };
+        if candidate.common_dir().canonicalize().ok().as_deref() != Some(common.as_path())
+            || !repo.has_commit(&record.first_commit)
+        {
+            continue;
+        }
+        if found
+            .as_ref()
+            .is_none_or(|(best, _): &(RootRecord, Store)| {
+                best.registered_at <= record.registered_at
+            })
+        {
+            found = Some((record, store));
+        }
+    }
+    Ok(found)
+}
+
+/// The adopted graft of `store` whose directory holds `path`, if any.
+fn adopted_containing(store: &Store, path: &Path) -> Result<Option<GraftName>> {
+    Ok(store
+        .adopted()?
+        .into_iter()
+        .find(|g| {
+            g.workdir
+                .as_deref()
+                .is_some_and(|dir| path.starts_with(dir))
+        })
+        .map(|g| g.name))
+}
+
+/// The Root and adopted graft `start` is inside, for a directory that
+/// holds no repository of a Root: an adopted copy, whose graft repository
+/// belongs to itself.
+fn find_adopted(home: &GraftHome, start: &Path) -> Result<Option<Located>> {
+    for (record, store) in list_roots(home)? {
+        for graft in store.adopted()? {
+            let Some(dir) = graft.workdir.clone() else {
+                continue;
+            };
+            if !start.starts_with(&dir) {
+                continue;
+            }
+            let repo = Repo::discover(&record.path)?;
+            return Ok(Some(Located {
+                record,
+                store,
+                repo,
+                inside_graft: Some(graft.name),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// The one registered Root whose working tree is below `dir` (canonical),

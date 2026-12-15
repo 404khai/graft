@@ -83,6 +83,19 @@ pub(crate) struct QueueArgs {
     verbose: bool,
 }
 
+/// Arguments for `graft reopen`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ReopenArgs {
+    /// The graft to reopen.
+    name: String,
+    /// The branch to reopen onto. Defaults to the branch it landed on.
+    #[arg(long, value_name = "BRANCH")]
+    onto: Option<String>,
+    /// Print JSON: `{name, target, base, landed, merged, moved, changed}`.
+    #[arg(long)]
+    json: bool,
+}
+
 /// Arguments for `graft rebase`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct RebaseArgs {
@@ -201,7 +214,7 @@ pub(crate) fn changes(
     record: &GraftRecord,
     out: &mut Output,
 ) -> anyhow::Result<Vec<FileDiff>> {
-    let path = ctx.backend.path(&record.name);
+    let path = ctx.dir(record);
     if record.backend.is_virtual() {
         return crate::virtual_grafts::diffs(
             &ctx.home,
@@ -218,7 +231,7 @@ pub(crate) fn changes(
 /// The permission bits of `path` in the graft, if it is a file there.
 pub(crate) fn graft_mode(ctx: &Ctx, record: &GraftRecord, path: &Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::symlink_metadata(ctx.backend.path(&record.name).join(path))
+    std::fs::symlink_metadata(ctx.dir(record).join(path))
         .ok()
         .filter(std::fs::Metadata::is_file)
         .map(|m| m.permissions().mode() & 0o777)
@@ -352,8 +365,7 @@ pub(crate) fn write_entry(path: &Path, contents: Option<&[u8]>, link: bool) -> a
 
 /// Whether `path` is a symlink in the graft.
 pub(crate) fn graft_is_link(ctx: &Ctx, record: &GraftRecord, path: &Path) -> bool {
-    std::fs::symlink_metadata(ctx.backend.path(&record.name).join(path))
-        .is_ok_and(|m| m.file_type().is_symlink())
+    std::fs::symlink_metadata(ctx.dir(record).join(path)).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 /// Admits every change of `record` against other live grafts' claims
@@ -405,7 +417,7 @@ fn has_markers(bytes: &[u8]) -> bool {
 /// The commit message for graft `record`.
 fn message_for(ctx: &Ctx, record: &GraftRecord, given: Option<&str>) -> String {
     let subject = given.map(str::to_owned).or_else(|| {
-        let dir = ctx.backend.path(&record.name);
+        let dir = ctx.dir(record);
         let range = format!("{}..HEAD", record.base_commit);
         git(&dir, &["log", "--reverse", "--format=%s (%h)", &range])
             .ok()
@@ -418,7 +430,7 @@ fn message_for(ctx: &Ctx, record: &GraftRecord, given: Option<&str>) -> String {
 
 /// Commits made in the graft since its base, in dependency order.
 fn original_commits(ctx: &Ctx, record: &GraftRecord) -> anyhow::Result<Vec<String>> {
-    let source = ctx.backend.path(&record.name);
+    let source = ctx.dir(record);
     if record.backend.is_virtual()
         && !crate::virtual_grafts::has_git(&ctx.located, &ctx.root_dir(), &source, record)
     {
@@ -1118,7 +1130,7 @@ fn replay(
 ) -> anyhow::Result<Result<(Vec<String>, bool), Outcome>> {
     let dir = &scratch.dir;
     let head = &scratch.head;
-    let source = ctx.backend.path(&record.name);
+    let source = ctx.dir(record);
     if originals.is_empty() || args.squash {
         return Ok(Ok((Vec::new(), false)));
     }
@@ -1193,7 +1205,7 @@ fn attempt(
     let result = (|| -> anyhow::Result<Outcome> {
         let dir = scratch.dir.clone();
         let merger = Merger::detect();
-        let source = ctx.backend.path(&record.name);
+        let source = ctx.dir(record);
         let originals = original_commits(ctx, record)?;
         let mut log = String::new();
         let (mut commits, replay_ran) =
@@ -1864,6 +1876,137 @@ fn rebase_virtual(
     Ok(out)
 }
 
+/// Whether Root's commit `commit` is in the history of `head`.
+fn is_ancestor(ctx: &Ctx, commit: &str, head: &CommitId) -> bool {
+    git(
+        &ctx.located.record.path,
+        &["merge-base", "--is-ancestor", commit, head.as_str()],
+    )
+    .is_ok()
+}
+
+/// `graft reopen`: returns a landed graft to `Live` and moves it onto the
+/// branch it landed on, so the next `graft integrate` lands only what
+/// changed since (ADR 0049).
+pub(crate) fn reopen(args: &ReopenArgs, env: &Environment) -> anyhow::Result<Output> {
+    let name = parse_name(&args.name)?;
+    let mut ctx = open(env)?;
+    let record = reopenable(&ctx, &name)?;
+    let landed = ctx
+        .located
+        .store
+        .last_landed(record.id)?
+        .with_context(|| format!("graft {name} has no landed integration to reopen from"))?;
+    let commit = landed
+        .commit
+        .clone()
+        .with_context(|| format!("the integration that landed graft {name} recorded no commit"))?;
+    let target = args.onto.clone().unwrap_or_else(|| landed.target.clone());
+    let head = branch_head(&ctx, &target).with_context(|| {
+        format!(
+            "finding the branch graft {name} landed on ({target}); pass --onto with the branch to reopen on"
+        )
+    })?;
+    let merged = is_ancestor(&ctx, &commit, &head);
+    let path = ctx.dir(&record);
+    if !path.is_dir() {
+        bail!(
+            "graft {name}'s working tree is gone ({}); there is nothing left to continue",
+            path.display()
+        );
+    }
+    let moved = head != record.base_commit;
+    ctx.located.store.set_state(record.id, GraftState::Live)?;
+    if moved && let Err(e) = move_to(&mut ctx, &record, &target) {
+        let _ = ctx
+            .located
+            .store
+            .set_state(record.id, GraftState::Integrated);
+        return Err(e);
+    }
+    let record = ctx.located.store.graft_by_id(record.id)?.unwrap_or(record);
+    let mut sink = Output::default();
+    let changed = changes(&ctx, &record, &mut sink)?.len();
+    let text = reopened_report(&record, &target, &commit, merged, changed);
+    Ok(Output::stdout(text).json_if(args.json, || {
+        serde_json::json!({
+            "name": name.as_str(),
+            "target": target,
+            "base": record.base_commit.as_str(),
+            "landed": commit,
+            "merged": merged,
+            "moved": moved,
+            "changed": changed,
+        })
+    }))
+}
+
+/// The graft `graft reopen` acts on: an existing graft that has landed.
+fn reopenable(ctx: &Ctx, name: &GraftName) -> anyhow::Result<GraftRecord> {
+    let Some(record) = ctx.located.store.graft(name)? else {
+        if ctx.located.store.pruned_graft(name)?.is_some() {
+            bail!("graft {name} was pruned; if its directory still exists, `graft adopt` it again");
+        }
+        return find(&ctx.located.store, name);
+    };
+    match record.state {
+        GraftState::Integrated => Ok(record),
+        GraftState::Live => bail!(
+            "graft {name} is already live; edit it and `graft integrate {name}` lands the changes"
+        ),
+        GraftState::Pruned => {
+            bail!("graft {name} was pruned; if its directory still exists, `graft adopt` it again")
+        }
+        GraftState::Created => bail!("graft {name} was never fully created"),
+    }
+}
+
+/// What `graft reopen` prints.
+fn reopened_report(
+    record: &GraftRecord,
+    target: &str,
+    commit: &str,
+    merged: bool,
+    changed: usize,
+) -> String {
+    let name = &record.name;
+    let base = &record.base_commit;
+    let mut text = format!(
+        "Reopened graft {name}: integrated → live on {target} ({})\n",
+        &commit[..7]
+    );
+    let _ = writeln!(
+        text,
+        "  {}",
+        if merged {
+            format!(
+                "its landed commit {} is in {target}'s history, so only what changed after landing is its next delta",
+                &commit[..7]
+            )
+        } else {
+            format!(
+                "its landed commit {} is not in {target}'s history (it landed on a branch of its own), so that whole range is still its delta",
+                &commit[..7]
+            )
+        }
+    );
+    let _ = writeln!(
+        text,
+        "  {}",
+        if changed == 0 {
+            "nothing changed since it landed; edit the graft and `graft integrate` lands the changes"
+                .to_owned()
+        } else {
+            format!(
+                "{changed} {} differ from its base {}; `graft integrate` lands them",
+                if changed == 1 { "file" } else { "files" },
+                base.short(7)
+            )
+        }
+    );
+    text
+}
+
 /// `graft rebase`: moves a graft onto the target's head.
 pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Output> {
     let name = parse_name(&args.name)?;
@@ -1876,7 +2019,14 @@ pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Out
         );
     }
     let target = target_branch(&ctx, args.onto.as_deref())?;
-    let head = branch_head(&ctx, &target)?;
+    move_to(&mut ctx, &record, &target)
+}
+
+/// Moves live graft `record` onto the head of `target`: `graft rebase`, and
+/// the step `graft reopen` takes to bring a landed graft forward.
+fn move_to(ctx: &mut Ctx, record: &GraftRecord, target: &str) -> anyhow::Result<Output> {
+    let name = &record.name;
+    let head = branch_head(ctx, target)?;
     if head == record.base_commit {
         return Ok(Output::stdout(format!(
             "graft {name} is already based on {target} ({})\n",
@@ -1884,11 +2034,11 @@ pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Out
         )));
     }
     if record.backend.is_virtual() {
-        return rebase_virtual(&mut ctx, &record, &target, &head);
+        return rebase_virtual(ctx, record, target, &head);
     }
     let mut out = Output::default();
-    let dir = ctx.backend.path(&name);
-    let diffs = changes(&ctx, &record, &mut out)?;
+    let dir = ctx.dir(record);
+    let diffs = changes(ctx, record, &mut out)?;
     let touched: std::collections::BTreeSet<&PathBuf> =
         diffs.iter().map(|d| &d.change.path).collect();
     // First bring every file Root changed and the graft did not to the new
@@ -1942,7 +2092,7 @@ pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Out
     }
     // Move the graft's git state and record to the new base.
     git(&dir, &["reset", "-q", "--mixed", head.as_str()])?;
-    ctx.located.repo.pin(record.id, &head, &name)?;
+    ctx.located.repo.pin(record.id, &head, name)?;
     ctx.located.store.set_base(record.id, &head)?;
     let _ = writeln!(
         out.stdout,

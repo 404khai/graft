@@ -84,6 +84,17 @@ Create a graft: a private copy-on-write workspace checked out from Root. Returns
 | `from` | string | no | Revision to start from (default: Root's HEAD). |
 | `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
 
+### `graft_adopt`
+
+Register a directory that already exists — a git worktree of Root, a checkout made by hand, an agent's scratch copy — as a graft, so `graft_status`, `graft_diff`, `graft_radar`, `graft_rebase` and `graft_integrate` work on it where it is. Its files are never moved or rewritten; a directory with no repository of its own gets one written into it (a `.git` directory sharing Root's object store). Refused: Root itself, a directory inside Root or `$GRAFT_HOME`, one that nests with a live graft's, an existing name, and a repository unrelated to Root (its commits could not land; the error points at `graft_new` plus `graft_import`). A live graft claiming a file the adopted tree changes is reported as a warning. Returns JSON {name, path, base, branch, changed, attached_git}.
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `path` | string | yes | The directory to adopt; it stays where it is. |
+| `name` | string | no | Graft name (lowercase letters, digits and hyphens); defaults to the directory's own name. |
+| `from` | string | no | The ref the directory's files came from. Defaults to the newest commit it shares with any ref but its own branch (a checkout), or Root's HEAD (no git of its own). |
+| `dry_run` | boolean | no | Report what adopting would do without recording anything or writing a `.git`. |
+
 ### `graft_list`
 
 List grafts as JSON {root, version, grafts: [...]}, one object per graft, all cheap except disk_bytes. Each has name, path, backend (reflink | fuse | nfs), state (created | live | integrated | pruned); base (what changed counts from: the newest published commit in HEAD's ancestry) and recorded_base (where the graft started), with published_on naming the reference that published base when it is not recorded_base; branch (HEAD's branch, e.g. graft/auth, null when detached) and head (its commit, null when unborn); ahead and ahead_of_recorded (commits in HEAD since each base); changed (file count vs base); stale (true when the record says live or integrated but the graft's files are unreachable now - its working tree is gone, or graftd is not serving its mount - with the reason in note, and branch, head and ahead null); and git_worktree (whether it is registered as a git worktree of Root). disk_bytes (blocks not shared with Root or the layer cache, so build outputs count) is measured only with disk: true, which walks every file and can take seconds for a large build tree; otherwise, or when unknown, it is null with the reason in note. (read-only)
@@ -248,6 +259,15 @@ Split a task into an ordered DAG of grafts along the code's dependency graph, as
 | `backend` | string (reflink \| fuse \| nfs) | no |  |
 | `task` | string | no | The task, as Markdown. |
 | `task_file` | string | no | Or a path to it. |
+
+### `graft_reopen`
+
+Return a landed graft to live, moved onto the branch it landed on, so a review round lands as fix commits on top of what already landed instead of needing a new graft (ADR 0049). If the target has the landed commit, the graft's base moves past it and only later changes are its next delta; if it landed on a branch of its own, that whole range stays its delta and `graft_integrate` rebuilds the branch. A live graft is refused (it is already open), and so is one that never landed. Returns JSON {name, target, base, landed, merged, moved, changed}.
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `onto` | string | no | The branch to reopen onto (default: the branch it landed on). |
 
 ### `graft_prune`
 

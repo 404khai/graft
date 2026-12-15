@@ -153,7 +153,7 @@ impl Live {
                 .collect();
             return Ok(self.changes(files));
         }
-        let repo = GraftRepo::open(&ctx.backend.path(&self.record.name))?;
+        let repo = GraftRepo::open(&ctx.dir(&self.record))?;
         let changes = repo
             .changes_since(&self.record.base_commit)?
             .into_iter()
@@ -184,7 +184,7 @@ fn collect(ctx: &Ctx, out: &mut Output) -> anyhow::Result<Vec<Live>> {
         if g.state != GraftState::Live {
             continue;
         }
-        let path = ctx.backend.path(&g.name);
+        let path = ctx.dir(&g);
         let found = if g.backend.is_virtual() {
             crate::virtual_grafts::diffs(
                 &ctx.home,

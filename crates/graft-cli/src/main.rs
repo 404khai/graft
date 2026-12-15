@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod adopt;
 mod agent;
 mod blueprints;
 mod copy_warning;
@@ -64,6 +65,10 @@ enum Command {
     Root(root::RootArgs),
     /// Create a graft: a workspace of its own, checked out from Root.
     New(grafts::NewArgs),
+    /// Register an existing directory (a worktree, a checkout made by hand,
+    /// an agent's copy) as a graft, so status, diff, radar and integrate
+    /// work on it where it is.
+    Adopt(adopt::AdoptArgs),
     /// List grafts with their state, changes and disk use.
     Ls(grafts::LsArgs),
     /// Print a graft's working-tree path, e.g. `cd "$(graft path auth)"`.
@@ -133,6 +138,9 @@ set, grafts land untested and graft says so. Everything else the table takes
     Queue(integrate::QueueArgs),
     /// Move a graft onto Root's current head, merging its changes.
     Rebase(integrate::RebaseArgs),
+    /// Continue a landed graft: make it live again on the branch it landed
+    /// on, so a fix round lands as a new commit instead of a new graft.
+    Reopen(integrate::ReopenArgs),
     /// Approve the layer commands and sandbox paths declared in graft.toml.
     Trust(layers::TrustArgs),
     /// Remove layers no graft uses.
@@ -297,6 +305,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "init",
     "root",
     "new",
+    "adopt",
     "ls",
     "path",
     "env",
@@ -317,6 +326,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "integrate",
     "queue",
     "rebase",
+    "reopen",
     "trust",
     "gc",
     "daemon",
@@ -389,6 +399,7 @@ fn execute(command: Command, env: &Environment) -> anyhow::Result<ExitCode> {
                 }
             }
         }
+        Command::Adopt(args) => ok(adopt::adopt(&args, env))?,
         Command::Ls(args) => ok(grafts::ls(&args, env))?,
         Command::Path(args) => ok(grafts::path(&args, env))?,
         Command::Exec(args) => return exec::exec(&args, env),
@@ -411,6 +422,7 @@ fn execute(command: Command, env: &Environment) -> anyhow::Result<ExitCode> {
         Command::Integrate(args) => integrate::integrate(&args, env)?,
         Command::Queue(args) => ok(integrate::queue(&args, env))?,
         Command::Rebase(args) => ok(integrate::rebase(&args, env))?,
+        Command::Reopen(args) => ok(integrate::reopen(&args, env))?,
         Command::Trust(args) => ok(layers::trust(&args, env))?,
         Command::Gc(args) => ok(layers::gc(&args, env))?,
         Command::EmptyTrash => ok(grafts::empty_trash(env))?,

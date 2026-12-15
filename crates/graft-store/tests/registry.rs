@@ -46,6 +46,34 @@ fn setup() -> (tempfile::TempDir, GraftHome, tempfile::TempDir) {
     (home_dir, home, repo_dir)
 }
 
+/// A worktree of a Root is that Root, not a second one (ADR 0048).
+#[test]
+fn registering_a_worktree_finds_the_root_it_belongs_to() {
+    let (_h, home, repo_dir) = setup();
+    let repo = Repo::discover(repo_dir.path()).unwrap();
+    let (root, _, reg) = register(&home, &repo).unwrap();
+    assert_eq!(reg, Registration::Created);
+
+    let worktree = tempfile::tempdir().unwrap();
+    let path = worktree.path().join("wt");
+    git(
+        repo_dir.path(),
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            path.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let from_worktree = Repo::discover(&path).unwrap();
+    assert_ne!(from_worktree.workdir(), root.path.as_path());
+    let (again, _, reg) = register(&home, &from_worktree).unwrap();
+    assert_eq!(reg, Registration::Existing);
+    assert_eq!(again.id, root.id);
+}
+
 #[test]
 fn register_is_idempotent() {
     let (_h, home, repo_dir) = setup();

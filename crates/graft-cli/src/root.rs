@@ -60,6 +60,12 @@ pub(crate) fn init(args: &InitArgs, env: &Environment) -> anyhow::Result<Output>
             record.id,
             record.path.display()
         ),
+        Registration::Existing if record.path != *repo.workdir().to_owned().as_path() => format!(
+            "{} is part of Root {} ({}), as a worktree or an adopted graft\n",
+            repo.workdir().display(),
+            record.id,
+            record.path.display()
+        ),
         Registration::Existing => format!(
             "{} is already registered as Root {}\n",
             record.path.display(),

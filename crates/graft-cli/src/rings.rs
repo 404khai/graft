@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 
 use anyhow::{Context, bail};
-use graft_core::{GraftName, GraftState, RingLabel, Timestamp};
+use graft_core::{GraftState, RingLabel, Timestamp};
 use graft_daemon::Client;
 use graft_fs::FsBackend;
 use graft_store::GraftRecord;
@@ -83,8 +83,9 @@ fn require_virtual(record: &GraftRecord, what: &str) -> anyhow::Result<()> {
 }
 
 /// The working tree of reflink graft `name`, which must exist.
-fn reflink_dir(ctx: &Ctx, name: &GraftName) -> anyhow::Result<std::path::PathBuf> {
-    let dir = ctx.backend.path(name);
+fn reflink_dir(ctx: &Ctx, record: &GraftRecord) -> anyhow::Result<std::path::PathBuf> {
+    let name = &record.name;
+    let dir = ctx.dir(record);
     if !dir.is_dir() {
         bail!("graft {name}'s working tree is missing ({})", dir.display());
     }
@@ -92,8 +93,9 @@ fn reflink_dir(ctx: &Ctx, name: &GraftName) -> anyhow::Result<std::path::PathBuf
 }
 
 /// `graft ring` for a reflink graft: a git snapshot (ADR 0038).
-fn reflink_ring(ctx: &Ctx, name: &GraftName, args: &RingArgs) -> anyhow::Result<Output> {
-    let dir = reflink_dir(ctx, name)?;
+fn reflink_ring(ctx: &Ctx, record: &GraftRecord, args: &RingArgs) -> anyhow::Result<Output> {
+    let name = &record.name;
+    let dir = reflink_dir(ctx, record)?;
     if args.list {
         let rings = crate::reflink_rings::list(&dir)?;
         if args.json {
@@ -137,11 +139,12 @@ fn reflink_ring(ctx: &Ctx, name: &GraftName, args: &RingArgs) -> anyhow::Result<
 /// `graft rewind` for a reflink graft (ADR 0038).
 fn reflink_rewind(
     ctx: &Ctx,
-    name: &GraftName,
+    record: &GraftRecord,
     label: &RingLabel,
     json: bool,
 ) -> anyhow::Result<Output> {
-    let dir = reflink_dir(ctx, name)?;
+    let name = &record.name;
+    let dir = reflink_dir(ctx, record)?;
     if crate::reflink_rings::list(&dir)?
         .iter()
         .all(|r| r.label != label.as_str())
@@ -268,7 +271,7 @@ pub(crate) fn ring(args: &RingArgs, env: &Environment) -> anyhow::Result<Output>
     let mut ctx = open(env)?;
     let record = find(&ctx.located.store, &name)?;
     if !record.backend.is_virtual() {
-        return reflink_ring(&ctx, &name, args);
+        return reflink_ring(&ctx, &record, args);
     }
     if args.list {
         let rings = ctx.located.store.rings(record.id)?;
@@ -338,7 +341,7 @@ pub(crate) fn rewind(args: &RewindArgs, env: &Environment) -> anyhow::Result<Out
     let mut ctx = open(env)?;
     let record = find(&ctx.located.store, &name)?;
     if !record.backend.is_virtual() {
-        return reflink_rewind(&ctx, &name, &label, args.json);
+        return reflink_rewind(&ctx, &record, &label, args.json);
     }
     if ctx.located.store.ring_named(record.id, &label)?.is_none() {
         let list = if crate::agent::is_mcp() {

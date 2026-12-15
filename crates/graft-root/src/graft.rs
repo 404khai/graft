@@ -323,6 +323,77 @@ fn init_git_dir_at(root: &Repo, git_dir: &Path, branch: &str, base: &CommitId) -
     write_config(root, &git_dir)
 }
 
+/// Attaches a graft's private repository to `dest`, a working tree that
+/// already exists with files of its own (ADR 0048: `graft adopt`).
+///
+/// The repository is the one [`create_worktree`] would build — the base
+/// commit on `branch`, sharing Root's object store — but no file is written
+/// or touched: the index lists the base tree, so `git status` and `graft
+/// diff` report exactly the files `dest` holds differently.
+///
+/// # Errors
+///
+/// [`RootError::AlreadyExists`] if `dest` already has a repository or is not
+/// a directory, plus the errors of [`create_worktree`]. On error `dest` is
+/// left as it was found.
+pub fn attach_worktree(root: &Repo, dest: &Path, branch: &str, base: &CommitId) -> Result<()> {
+    if !dest.is_dir() {
+        return Err(RootError::AlreadyExists {
+            reason: format!("{} is not a directory", dest.display()),
+        });
+    }
+    if dest.join(".git").symlink_metadata().is_ok() {
+        return Err(RootError::AlreadyExists {
+            reason: format!("{} already has a .git", dest.display()),
+        });
+    }
+    init_git_dir(root, dest, branch, base)?;
+    let graft = match gix::open(dest) {
+        Ok(graft) => graft,
+        Err(e) => {
+            remove_git_dir(dest);
+            return Err(git_err("opening the adopted graft")(boxed(e)));
+        }
+    };
+    let tree = match graft
+        .find_commit(oid(base)?)
+        .map_err(|e| git_err("reading the base commit")(boxed(e)))
+        .and_then(|c| {
+            c.tree_id()
+                .map_err(|e| git_err("reading the base tree")(boxed(e)))
+        }) {
+        Ok(tree) => tree.detach(),
+        Err(e) => {
+            remove_git_dir(dest);
+            return Err(e);
+        }
+    };
+    // No stat data: git hashes each file once on the first status and
+    // writes the real stats back, so only the changed files stay uncached.
+    let written = graft
+        .index_from_tree(&tree)
+        .map_err(|e| git_err("building the graft index")(boxed(e)))
+        .and_then(|index| with_cache_tree(&graft, &index, tree))
+        .and_then(|mut index| {
+            index
+                .write(gix::index::write::Options::default())
+                .map_err(|e| git_err("writing the graft index")(boxed(e)))
+        });
+    if let Err(e) = written {
+        remove_git_dir(dest);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Removes the `.git` directory [`attach_worktree`] made in `dest`.
+fn remove_git_dir(dest: &Path) {
+    let git_dir = dest.join(".git");
+    if let Err(e) = std::fs::remove_dir_all(&git_dir) {
+        tracing::warn!(path = %git_dir.display(), error = %e, "could not remove a failed adoption's .git");
+    }
+}
+
 /// Builds the graft's working tree at `dest` checked out at `base`, on
 /// branch `branch`, sharing Root's object store (ADR 0003).
 ///
