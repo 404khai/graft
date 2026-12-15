@@ -287,6 +287,10 @@ fn an_agent_runs_the_whole_cycle_over_mcp() {
         c.ok("graft_diff", json!({"name": "a"}))
             .contains("+    return 10")
     );
+    assert!(
+        c.ok("graft_diff", json!({"name": "a", "stat": true}))
+            .contains(" lib.py | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n")
+    );
     // graft_run cannot write outside the graft.
     let escape = r.join("escaped.txt");
     let (_, err) = c.call(

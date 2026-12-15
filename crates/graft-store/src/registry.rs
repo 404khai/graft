@@ -130,12 +130,15 @@ pub struct Located {
 /// Finds the Root for `start`: either the repository containing it, or, when
 /// `start` is inside a graft under `$GRAFT_HOME/roots/<id>/mounts/<name>`,
 /// the Root that graft belongs to. A graft's own repository is never
-/// mistaken for a Root.
+/// mistaken for a Root. When `start` is in no repository at all (a parent
+/// directory such as `/workspace` holding `/workspace/repo`), the one
+/// registered Root below it is used.
 ///
 /// # Errors
 ///
-/// [`StoreError::NotRegistered`] if the repository is not a Root, plus
-/// repository and store errors.
+/// [`StoreError::NotRegistered`] if the repository is not a Root,
+/// [`StoreError::AmbiguousRoot`] if `start` is in no repository and several
+/// Roots are registered below it, plus repository and store errors.
 pub fn locate(home: &GraftHome, start: &Path) -> Result<Located> {
     let start = start.canonicalize().map_err(|source| StoreError::Io {
         action: "resolving",
@@ -164,7 +167,13 @@ pub fn locate(home: &GraftHome, start: &Path) -> Result<Located> {
             });
         }
     }
-    let repo = Repo::discover(&start)?;
+    let repo = match Repo::discover(&start) {
+        Ok(repo) => repo,
+        Err(e @ graft_root::RootError::NotARepository { .. }) => {
+            return locate_below(home, &start).and_then(|found| found.ok_or(e.into()));
+        }
+        Err(e) => return Err(e.into()),
+    };
     match find_root(home, &repo)? {
         Some((record, store)) => Ok(Located {
             record,
@@ -174,6 +183,36 @@ pub fn locate(home: &GraftHome, start: &Path) -> Result<Located> {
         }),
         None => Err(StoreError::NotRegistered {
             path: repo.workdir().to_owned(),
+        }),
+    }
+}
+
+/// The one registered Root whose working tree is below `dir` (canonical),
+/// for a `dir` that is in no repository. `None` if there is none.
+fn locate_below(home: &GraftHome, dir: &Path) -> Result<Option<Located>> {
+    let mut candidates: Vec<_> = list_roots(home)?
+        .into_iter()
+        .map(|(record, _)| record.path)
+        .filter(|path| path.starts_with(dir) && path.is_dir())
+        .collect();
+    candidates.dedup();
+    match candidates.as_slice() {
+        [] => Ok(None),
+        [only] => {
+            let repo = Repo::discover(only)?;
+            let Some((record, store)) = find_root(home, &repo)? else {
+                return Ok(None);
+            };
+            Ok(Some(Located {
+                record,
+                store,
+                repo,
+                inside_graft: None,
+            }))
+        }
+        _ => Err(StoreError::AmbiguousRoot {
+            path: dir.to_owned(),
+            candidates,
         }),
     }
 }

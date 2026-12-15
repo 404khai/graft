@@ -1608,6 +1608,7 @@ fn env_of(ctx: &Ctx) -> Environment {
     Environment {
         home: Ok(ctx.home.clone()),
         config: None,
+        root: Some(ctx.located.repo.workdir().to_owned()),
     }
 }
 

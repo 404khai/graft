@@ -26,7 +26,13 @@ fn passes_the_conformance_suite() {
 fn shares_blocks_with_root_or_explains_why_not() {
     let tmp = tempfile::tempdir().unwrap();
     let fixture = Fixture::new_in(tmp.path());
-    let backend = backend_in(tmp.path());
+    let told = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = std::sync::Arc::clone(&told);
+    let backend = backend_in(tmp.path()).notify_copies(graft_fs::CopyNotifier::new(move |n| {
+        sink.lock()
+            .unwrap()
+            .push((n.reason.to_owned(), n.files, n.bytes));
+    }));
     let reflinks = probe_reflink(tmp.path()).unwrap();
     let fs = filesystem_type(tmp.path()).unwrap();
 
@@ -52,6 +58,7 @@ fn shares_blocks_with_root_or_explains_why_not() {
     if reflinks {
         assert_eq!(report.clone.copied, 0);
         assert_eq!(report.clone.fallback, None);
+        assert!(told.lock().unwrap().is_empty());
         assert!(
             used < (LARGE_FILE_BYTES as u64) / 4,
             "{fs}: {} unshared for an 8 MiB tree",
@@ -62,6 +69,12 @@ fn shares_blocks_with_root_or_explains_why_not() {
         assert!(report.clone.copied > 0);
         let reason = report.clone.fallback.as_deref().unwrap();
         assert!(reason.contains("does not support reflinks"), "{reason}");
+        // Told once, before copying, with what the copy costs.
+        let told = told.lock().unwrap();
+        assert_eq!(told.len(), 1, "{told:?}");
+        assert_eq!(told[0].0, reason);
+        assert_eq!(told[0].1, report.clone.copied);
+        assert!(told[0].2 >= LARGE_FILE_BYTES as u64, "{told:?}");
         assert!(
             used >= LARGE_FILE_BYTES as u64,
             "copies must be counted in full"

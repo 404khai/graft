@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use predicates::prelude::*;
 
-use crate::{git_repo, graft};
+use crate::{git, git_repo, graft};
 
 fn new(home: &Path, root: &Path) -> PathBuf {
     graft(home).current_dir(root).arg("init").assert().success();
@@ -130,4 +130,66 @@ fn exec_refuses_missing_or_redirected_grafts() {
         .failure()
         .stdout("")
         .stderr(predicate::str::contains("graft auth is not a directory at"));
+}
+
+/// A patch made on another machine (another Root and `$GRAFT_HOME`) lands in
+/// a graft through `graft exec <name> -- git apply -`, all or nothing.
+#[test]
+fn exec_applies_a_patch_from_another_machine_or_fails_whole() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let home = tmp.path().join("home");
+    let dir = new(&home, repo.path());
+
+    let remote = tmp.path().join("remote");
+    git(
+        tmp.path(),
+        &["clone", "-q", &repo.path().display().to_string(), "remote"],
+    );
+    let remote_home = tmp.path().join("remote-home");
+    let worker = new(&remote_home, &remote);
+    std::fs::write(worker.join("README.md"), "hello\nfrom afar\n").unwrap();
+    std::fs::write(worker.join("new.txt"), "added\n").unwrap();
+    let patch = graft(&remote_home)
+        .current_dir(&remote)
+        .args(["diff", "auth"])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    graft(&home)
+        .current_dir(tmp.path())
+        .args(["exec", "--root"])
+        .arg(repo.path())
+        .args(["auth", "--", "git", "apply", "-"])
+        .write_stdin(patch.clone())
+        .assert()
+        .success();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("README.md")).unwrap(),
+        "hello\nfrom afar\n"
+    );
+    graft(&home)
+        .current_dir(repo.path())
+        .args(["status", "auth"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("M README.md").and(predicate::str::contains("A new.txt")));
+
+    std::fs::write(dir.join("README.md"), "changed here\n").unwrap();
+    std::fs::remove_file(dir.join("new.txt")).unwrap();
+    graft(&home)
+        .current_dir(repo.path())
+        .args(["exec", "auth", "--", "git", "apply", "-"])
+        .write_stdin(patch)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("patch does not apply"));
+    assert_eq!(
+        std::fs::read_to_string(dir.join("README.md")).unwrap(),
+        "changed here\n"
+    );
+    assert!(!dir.join("new.txt").exists());
 }

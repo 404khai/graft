@@ -11,12 +11,13 @@ use anyhow::{Context, bail};
 use graft_core::{BackendKind, CommitId, GraftHome, GraftName, GraftState};
 use graft_daemon::Client;
 use graft_fs::{FsBackend, GraftSpec, ReflinkBackend, human_bytes};
-use graft_root::graft::{GraftRepo, unified_diff};
+use graft_root::graft::{EffectiveBase, GraftRepo, diff_stat, unified_diff};
 use graft_root::layer::LayerCache;
 use graft_root::worktree::{BranchOutcome, BranchPolicy, Layout};
 use graft_store::registry::{Located, locate};
 use graft_store::{GraftRecord, Store};
 
+use crate::copy_warning::Gate;
 use crate::{Environment, Output};
 use crate::{layers, timing};
 
@@ -116,6 +117,19 @@ pub(crate) struct NameArgs {
     name: String,
 }
 
+/// Arguments for `graft diff`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct DiffArgs {
+    /// The graft's name. Defaults to the graft containing the current
+    /// directory; outside a graft, summarises every live graft as
+    /// `--stat` does.
+    name: Option<String>,
+    /// Show a diffstat instead of the diff: lines added and removed per
+    /// file, as `git diff --stat` does.
+    #[arg(long)]
+    stat: bool,
+}
+
 /// Arguments for `graft path`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct PathArgs {
@@ -190,7 +204,7 @@ pub(crate) struct Ctx {
 }
 
 pub(crate) fn open(env: &Environment) -> anyhow::Result<Ctx> {
-    open_at(env, Path::new("."))
+    open_at(env, env.start())
 }
 
 pub(crate) fn open_at(env: &Environment, start: &Path) -> anyhow::Result<Ctx> {
@@ -234,9 +248,9 @@ fn display_base(
     record: &GraftRecord,
     path: &Path,
     warnings: &mut Vec<String>,
-) -> CommitId {
+) -> EffectiveBase {
     if record.state == GraftState::Created || record.backend.is_virtual() || !path.is_dir() {
-        return record.base_commit.clone();
+        return EffectiveBase::recorded(&record.base_commit);
     }
     match GraftRepo::open(path)
         .and_then(|repo| repo.effective_base(&ctx.located.repo, &record.base_commit))
@@ -247,7 +261,7 @@ fn display_base(
                 "graft {}: cannot determine published base ({e}); using recorded base",
                 record.name
             ));
-            record.base_commit.clone()
+            EffectiveBase::recorded(&record.base_commit)
         }
     }
 }
@@ -457,11 +471,13 @@ fn register_reflink(
 /// Creates a reflink graft: a real working tree (ADR 0003).
 fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::Result<Output> {
     let Ctx {
+        home,
         mut located,
         backend,
         layers: cache,
-        ..
     } = open(env)?;
+    let gate = Gate::new(env, &home.root_dir(&located.record.id));
+    let backend = backend.notify_copies(gate.notifier(None));
     let rev = args.from.as_deref().unwrap_or("HEAD");
     let base = located.repo.resolve_commit(rev)?;
     let blueprint = blueprint_for(args, &located, &base)?;
@@ -501,11 +517,11 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
                 &report.path,
                 name,
                 record.id,
-                true,
+                Some(&gate),
                 args.build_output(),
             )?;
             let cloned = timing::time("clone ignored", || {
-                clone_ignored(&located.record.path, &report.path, &seeds)
+                clone_ignored(&located.record.path, &report.path, &seeds, &gate)
             })?;
             Ok((report, applied, cloned))
         });
@@ -535,13 +551,7 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
         report.clone.reflinked, report.clone.copied, c.written
     );
     report_layers(&applied, &mut out);
-    report_cloned(&cloned, report.clone.fallback.is_some(), &mut out);
-    if let Some(reason) = &report.clone.fallback {
-        out.warnings.push(format!(
-            "copied {} files instead of reflinking them: {reason}. This graft uses its full size on disk.",
-            report.clone.copied
-        ));
-    }
+    report_cloned(&cloned, &mut out);
     if !c.collisions.is_empty() {
         let shown: Vec<_> = c.collisions.iter().take(5).map(String::as_str).collect();
         out.warnings.push(format!(
@@ -557,7 +567,7 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
     }
     Ok(out.json_if(args.json, || {
         let mut v = created_json(name, &report.path, &base, BackendKind::Reflink, &applied);
-        v["cloned"] = cloned_json(&cloned);
+        add_tree_json(&mut v, &report.clone, &cloned);
         v
     }))
 }
@@ -567,12 +577,11 @@ struct Cloned {
     path: std::path::PathBuf,
     reflinked: u64,
     copied: u64,
-    fallback: Option<String>,
 }
 
-/// One line per cloned directory, and a warning for one that was copied
-/// (unless the whole tree was, which has its own warning).
-fn report_cloned(cloned: &[Cloned], tree_copied: bool, out: &mut Output) {
+/// One line per cloned directory. A copied one was warned about as the
+/// copy started ([`Gate::notifier`]).
+fn report_cloned(cloned: &[Cloned], out: &mut Output) {
     for c in cloned {
         let _ = writeln!(
             out.stdout,
@@ -581,13 +590,15 @@ fn report_cloned(cloned: &[Cloned], tree_copied: bool, out: &mut Output) {
             c.reflinked,
             c.copied
         );
-        if !tree_copied && let Some(reason) = &c.fallback {
-            out.warnings.push(format!(
-                "copied {} instead of reflinking it: {reason}. It uses its full size on disk.",
-                c.path.display()
-            ));
-        }
     }
+}
+
+/// Adds a reflink graft's tree counts and cloned directories to its
+/// `graft new --json` object.
+fn add_tree_json(v: &mut serde_json::Value, clone: &graft_fs::CloneReport, cloned: &[Cloned]) {
+    v["reflinked"] = clone.reflinked.into();
+    v["copied"] = clone.copied.into();
+    v["cloned"] = cloned_json(cloned);
 }
 
 fn cloned_json(cloned: &[Cloned]) -> serde_json::Value {
@@ -659,6 +670,7 @@ fn clone_ignored(
     root: &Path,
     graft: &Path,
     paths: &[std::path::PathBuf],
+    gate: &Gate,
 ) -> anyhow::Result<Vec<Cloned>> {
     let mut out = Vec::new();
     for p in paths {
@@ -670,7 +682,8 @@ fn clone_ignored(
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        let cloner = graft_fs::ReflinkCloner::new();
+        let cloner =
+            graft_fs::ReflinkCloner::new().notify(gate.notifier(Some(p.display().to_string())));
         graft_fs::clone_tree(&root.join(p), &dst, &cloner)
             .with_context(|| format!("cloning {} from Root", p.display()))?;
         let r = cloner.report();
@@ -678,7 +691,6 @@ fn clone_ignored(
             path: p.clone(),
             reflinked: r.reflinked,
             copied: r.copied,
-            fallback: r.fallback,
         });
     }
     Ok(out)
@@ -740,7 +752,7 @@ fn new_virtual(
                 &scratch.path,
                 name,
                 record.id,
-                false,
+                None,
                 args.build_output(),
             );
             timing::time("remove scratch tree", || builder.prune(name, record.id))?;
@@ -753,7 +765,7 @@ fn new_virtual(
                 &backend.path(name),
                 name,
                 record.id,
-                false,
+                None,
                 args.build_output(),
             )?
         };
@@ -833,12 +845,6 @@ fn report_layers(applied: &[layers::Applied], out: &mut Output) {
             layer.path.display(),
             &layer.key.to_string()[..12]
         );
-        if let Some(reason) = &layer.copied_reason {
-            out.warnings.push(format!(
-                "layer {} was copied instead of reflinked: {reason}",
-                layer.path.display()
-            ));
-        }
     }
 }
 
@@ -974,7 +980,7 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
     ]];
     for g in &grafts {
         let path = backend.path(&g.name);
-        let base = display_base(&ctx, g, &path, &mut out.warnings);
+        let base = display_base(&ctx, g, &path, &mut out.warnings).commit;
         let (changed, disk, note) = measure(
             &ctx,
             g,
@@ -1058,31 +1064,80 @@ struct StatusView {
     path: std::path::PathBuf,
     base: String,
     recorded_base: String,
+    /// The reference that published `base`, when it is not the recorded base.
+    published_on: Option<String>,
     committed: Option<usize>,
     uncommitted: Option<usize>,
+    /// Commits in HEAD's ancestry since `base` and since `recorded_base`.
+    ahead: Option<usize>,
+    ahead_of_recorded: Option<usize>,
+    /// Paths changed between `recorded_base` and HEAD: what `graft diff`
+    /// and `graft integrate` see as committed.
+    committed_since_recorded: Option<usize>,
     /// `(code, path)`, e.g. `("M", "src/lib.rs")`.
     changes: Vec<(char, String)>,
     /// Why the changes could not be listed.
     note: Option<&'static str>,
 }
 
+fn short(id: &str) -> &str {
+    &id[..7.min(id.len())]
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 impl StatusView {
     fn text(&self) -> String {
+        let base = short(&self.base);
+        let recorded = short(&self.recorded_base);
         let mut out = format!(
-            "graft {} ({}) at {}, base {}",
+            "graft {} ({}) at {}, base {base}",
             self.name,
             self.state,
             self.path.display(),
-            &self.base[..7.min(self.base.len())]
         );
-        if self.base != self.recorded_base {
-            let _ = write!(
-                out,
-                " (recorded {}, advanced by pull)",
-                &self.recorded_base[..7.min(self.recorded_base.len())]
-            );
+        let advanced = self.base != self.recorded_base;
+        if advanced {
+            let _ = write!(out, " (recorded {recorded})");
         }
         out.push('\n');
+        if advanced {
+            let on = self
+                .published_on
+                .as_deref()
+                .map_or_else(String::new, |r| format!(" on {r}"));
+            let _ = writeln!(
+                out,
+                "  base {base}: newest commit of HEAD published{on}; status and ls count changes from it"
+            );
+            let _ = writeln!(
+                out,
+                "  recorded base {recorded}: where the graft started; diff, integrate and materialize compare against it"
+            );
+        }
+        if let (Some(ahead), Some(ahead_of_recorded), Some(since_recorded)) = (
+            self.ahead,
+            self.ahead_of_recorded,
+            self.committed_since_recorded,
+        ) {
+            if advanced {
+                let _ = writeln!(
+                    out,
+                    "  HEAD is {} ahead of base, {} ahead of recorded base ({} committed since it)",
+                    plural(ahead, "commit", "commits"),
+                    plural(ahead_of_recorded, "commit", "commits"),
+                    plural(since_recorded, "path", "paths"),
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  HEAD is {} ahead of base",
+                    plural(ahead, "commit", "commits")
+                );
+            }
+        }
         if let (Some(committed), Some(uncommitted)) = (self.committed, self.uncommitted) {
             let _ = writeln!(
                 out,
@@ -1092,7 +1147,17 @@ impl StatusView {
         if let Some(note) = self.note {
             let _ = writeln!(out, "  {note}");
         } else if self.changes.is_empty() {
-            out.push_str("  nothing changed since base\n");
+            match self.committed_since_recorded {
+                Some(n) if advanced && n > 0 => {
+                    let _ = writeln!(
+                        out,
+                        "  nothing changed since base {base}; `graft diff {}` still shows {} changed since recorded base {recorded}",
+                        self.name,
+                        plural(n, "path", "paths"),
+                    );
+                }
+                _ => out.push_str("  nothing changed since base\n"),
+            }
         }
         for (code, path) in &self.changes {
             let _ = writeln!(out, "  {code} {path}");
@@ -1107,8 +1172,12 @@ impl StatusView {
             "path": self.path,
             "base": self.base,
             "recorded_base": self.recorded_base,
+            "published_on": self.published_on,
             "committed": self.committed,
             "uncommitted": self.uncommitted,
+            "ahead": self.ahead,
+            "ahead_of_recorded": self.ahead_of_recorded,
+            "committed_since_recorded": self.committed_since_recorded,
             "changes": self
                 .changes
                 .iter()
@@ -1125,15 +1194,22 @@ fn status_one(
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<StatusView> {
     let path = ctx.backend.path(&record.name);
-    let base = display_base(ctx, record, &path, warnings);
+    let EffectiveBase {
+        commit: base,
+        published_on,
+    } = display_base(ctx, record, &path, warnings);
     let mut view = StatusView {
         name: record.name.to_string(),
         state: record.state.to_string(),
         path: path.clone(),
         base: base.to_string(),
         recorded_base: record.base_commit.to_string(),
+        published_on,
         committed: None,
         uncommitted: None,
+        ahead: None,
+        ahead_of_recorded: None,
+        committed_since_recorded: None,
         changes: Vec::new(),
         note: None,
     };
@@ -1159,6 +1235,14 @@ fn status_one(
     let repo = GraftRepo::open(&path)?;
     view.committed = Some(repo.committed_paths(&base)?);
     view.uncommitted = Some(repo.uncommitted_paths()?.len());
+    view.ahead = Some(repo.commits_since(&base)?);
+    if base == record.base_commit {
+        view.ahead_of_recorded = view.ahead;
+        view.committed_since_recorded = view.committed;
+    } else {
+        view.ahead_of_recorded = Some(repo.commits_since(&record.base_commit)?);
+        view.committed_since_recorded = Some(repo.committed_paths(&record.base_commit)?);
+    }
     view.changes = ctx
         .backend
         .diff(&record.name, &base)?
@@ -1198,38 +1282,163 @@ pub(crate) fn status(args: &StatusArgs, env: &Environment) -> anyhow::Result<Out
     }))
 }
 
-/// Prints a unified diff of a graft against its base.
-pub(crate) fn diff(args: &NameArgs, env: &Environment) -> anyhow::Result<Output> {
-    let name = parse_name(&args.name)?;
-    let Ctx {
-        home,
-        located,
-        backend,
-        ..
-    } = open(env)?;
-    let record = find(&located.store, &name)?;
+/// The changes in one graft against its base, with contents.
+fn file_diffs(
+    ctx: &Ctx,
+    record: &GraftRecord,
+    out: &mut Output,
+) -> anyhow::Result<Vec<graft_root::graft::FileDiff>> {
+    let path = ctx.backend.path(&record.name);
     if record.backend.is_virtual() {
-        let mut out = Output::default();
-        daemon(&home, &mut out)?;
-        let root_dir = home.root_dir(&located.record.id);
-        let diffs = crate::virtual_grafts::diffs(
-            &home,
-            &located,
-            &root_dir,
-            &backend.path(&name),
-            &record,
+        return crate::virtual_grafts::diffs(
+            &ctx.home,
+            &ctx.located,
+            &ctx.root_dir(),
+            &path,
+            record,
             &mut out.warnings,
-        )?;
-        out.stdout = diffs.iter().map(unified_diff).collect();
+        );
+    }
+    Ok(GraftRepo::open(&path)?.diff_since(&record.base_commit)?)
+}
+
+/// `diffs` as `git diff --stat` shows them: one line per file, then a
+/// summary.
+fn diffstat(diffs: &[graft_root::graft::FileDiff]) -> String {
+    const BAR: usize = 50;
+    let rows: Vec<_> = diffs
+        .iter()
+        .map(|d| (d.change.path.display().to_string(), diff_stat(d)))
+        .collect();
+    let width = rows
+        .iter()
+        .map(|(p, _)| p.chars().count())
+        .max()
+        .unwrap_or(0);
+    let total = |c: Option<(u32, u32)>| c.map_or(0, |(a, r)| u64::from(a) + u64::from(r));
+    let most = rows.iter().map(|(_, c)| total(*c)).max().unwrap_or(0);
+    let binary = rows.iter().any(|(_, c)| c.is_none());
+    let digits = most.to_string().len().max(if binary { 3 } else { 1 });
+    let (mut added, mut removed) = (0u64, 0u64);
+    let mut text = String::new();
+    for (path, counts) in &rows {
+        let Some((a, r)) = *counts else {
+            let _ = writeln!(text, " {path:<width$} | {:>digits$}", "Bin");
+            continue;
+        };
+        added += u64::from(a);
+        removed += u64::from(r);
+        let sum = u64::from(a) + u64::from(r);
+        let scale = |n: u32| -> usize {
+            let n = u64::from(n);
+            let scaled = if most > BAR as u64 {
+                (n * BAR as u64).div_ceil(most)
+            } else {
+                n
+            };
+            usize::try_from(scaled).unwrap_or(BAR)
+        };
+        let _ = writeln!(
+            text,
+            " {path:<width$} | {sum:>digits$} {}{}",
+            "+".repeat(scale(a)),
+            "-".repeat(scale(r))
+        );
+    }
+    let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let _ = write!(
+        text,
+        " {} changed",
+        plural(rows.len() as u64, "file", "files")
+    );
+    if added > 0 || removed == 0 {
+        let _ = write!(text, ", {}(+)", plural(added, "insertion", "insertions"));
+    }
+    if removed > 0 || added == 0 {
+        let _ = write!(text, ", {}(-)", plural(removed, "deletion", "deletions"));
+    }
+    text.push('\n');
+    text
+}
+
+/// Prints a unified diff (or a diffstat) of a graft against its base; with
+/// no graft named or found from the current directory, a diffstat of every
+/// live graft.
+pub(crate) fn diff(args: &DiffArgs, env: &Environment) -> anyhow::Result<Output> {
+    let ctx = open(env)?;
+    let name = match &args.name {
+        Some(n) => Some(parse_name(n)?),
+        None => ctx.located.inside_graft.clone(),
+    };
+    let mut out = Output::default();
+    let records = match &name {
+        Some(name) => vec![find(&ctx.located.store, name)?],
+        None => ctx
+            .located
+            .store
+            .grafts()?
+            .into_iter()
+            .filter(|g| g.state == GraftState::Live)
+            .collect(),
+    };
+    if records.iter().any(|g| g.backend.is_virtual()) {
+        daemon(&ctx.home, &mut out)?;
+    }
+    if name.is_some() {
+        let diffs = file_diffs(&ctx, &records[0], &mut out)?;
+        out.stdout = if args.stat {
+            if diffs.is_empty() {
+                String::new()
+            } else {
+                diffstat(&diffs)
+            }
+        } else {
+            diffs.iter().map(unified_diff).collect()
+        };
+        note_diff_base(&ctx, &records[0], &mut out);
         return Ok(out);
     }
-    let graft = GraftRepo::open(&backend.path(&name))?;
-    let text: String = graft
-        .diff_since(&record.base_commit)?
-        .iter()
-        .map(unified_diff)
-        .collect();
-    Ok(Output::stdout(text))
+    if records.is_empty() {
+        out.stdout.push_str("No live grafts.\n");
+        return Ok(out);
+    }
+    for (i, record) in records.iter().enumerate() {
+        if i > 0 {
+            out.stdout.push('\n');
+        }
+        let _ = writeln!(out.stdout, "graft {}", record.name);
+        match file_diffs(&ctx, record, &mut out) {
+            Ok(diffs) if diffs.is_empty() => out.stdout.push_str(" no changes\n"),
+            Ok(diffs) => out.stdout.push_str(&diffstat(&diffs)),
+            Err(e) => {
+                let _ = writeln!(out.stdout, " cannot diff: {e:#}");
+                continue;
+            }
+        }
+        note_diff_base(&ctx, record, &mut out);
+    }
+    Ok(out)
+}
+
+/// Says on stderr that `graft diff` compares `record` against its recorded
+/// base, and which base `graft status` counts from when that differs.
+fn note_diff_base(ctx: &Ctx, record: &GraftRecord, out: &mut Output) {
+    let name = &record.name;
+    let recorded = record.base_commit.short(7);
+    let mut note =
+        format!("diff of {name} against recorded base {recorded}, the base `graft integrate` uses");
+    let shown = display_base(ctx, record, &ctx.backend.path(name), &mut out.warnings);
+    if shown.commit != record.base_commit {
+        let on = shown
+            .published_on
+            .map_or_else(String::new, |r| format!(" on {r}"));
+        let _ = write!(
+            note,
+            "; `graft status` counts from base {} (published{on})",
+            shown.commit.short(7)
+        );
+    }
+    out.notes.push(note);
 }
 
 /// The refusal to prune graft `name`, whose work `why` would be lost.
@@ -1581,6 +1790,6 @@ pub(crate) fn log(args: &LogArgs, env: &Environment) -> anyhow::Result<Output> {
     Ok(Output {
         stdout: out,
         warnings,
-        json: None,
+        ..Output::default()
     })
 }

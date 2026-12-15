@@ -35,9 +35,14 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 /// Copies files and counts calls, standing in for the reflink cloner.
 #[derive(Default)]
-struct CountingCopier(AtomicUsize);
+struct CountingCopier(AtomicUsize, std::sync::Mutex<Vec<(u64, u64)>>);
 
 impl FileCloner for CountingCopier {
+    fn will_clone(&self, files: u64, bytes: u64) {
+        assert_eq!(self.0.load(Ordering::Relaxed), 0, "told before cloning");
+        self.1.lock().unwrap().push((files, bytes));
+    }
+
     fn clone_file(&self, src: &Path, dst: &Path) -> std::io::Result<()> {
         if dst.exists() {
             return Err(std::io::ErrorKind::AlreadyExists.into());
@@ -114,6 +119,19 @@ fn creates_a_clean_checkout_sharing_roots_objects() {
     git(&dest, &["fsck", "--no-progress"]);
     // Every clean regular file was cloned from Root's working tree.
     assert_eq!(copier.0.load(Ordering::Relaxed), 5);
+    // ...and announced first, with the size of those five files.
+    let size: u64 = [
+        ".gitignore",
+        "README.md",
+        "src/lib.rs",
+        "src/deep/mod.rs",
+        "run.sh",
+    ]
+    .iter()
+    .map(|f| std::fs::metadata(root_dir.path().join(f)).unwrap().len())
+    .sum();
+    let announced = copier.1.lock().unwrap().clone();
+    assert_eq!(announced, vec![(5, size)]);
     // `root` remote points at Root.
     let url = git(&dest, &["remote", "get-url", "root"]);
     assert_eq!(Path::new(&url), root_dir.path().canonicalize().unwrap());
@@ -193,6 +211,44 @@ fn applies_git_filters_when_writing_from_objects() {
     assert_eq!(
         std::fs::read(dest.join("notes.txt")).unwrap(),
         b"one\r\ntwo\r\n"
+    );
+    assert_eq!(git(&dest, &["status", "--porcelain"]), "");
+}
+
+#[test]
+fn files_under_changed_attributes_come_from_the_object_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path();
+    git(p, &["init", "-q", "-b", "main"]);
+    git(p, &["config", "filter.caps.clean", "tr A-Z a-z"]);
+    git(p, &["config", "filter.caps.smudge", "tr a-z A-Z"]);
+    std::fs::create_dir(p.join("sub")).unwrap();
+    std::fs::write(p.join(".gitattributes"), "*.md text\n").unwrap();
+    std::fs::write(p.join("top.txt"), "top\n").unwrap();
+    std::fs::write(p.join("sub/.gitattributes"), "*.txt filter=caps\n").unwrap();
+    std::fs::write(p.join("sub/file.txt"), "ONE\n").unwrap();
+    git(p, &["add", "-A"]);
+    git(p, &["commit", "-q", "-m", "filtered"]);
+    git(p, &["rm", "-q", "--cached", "sub/.gitattributes"]);
+    git(p, &["commit", "-q", "-m", "drop filter"]);
+    let base: CommitId = git(p, &["rev-parse", "HEAD"]).parse().unwrap();
+    // Root goes back to the filtered commit, so its copy of sub/file.txt
+    // is smudged and does not hold what the base checks out.
+    git(p, &["reset", "-q", "--hard", "HEAD^"]);
+    assert_eq!(
+        std::fs::read_to_string(p.join("sub/file.txt")).unwrap(),
+        "ONE\n"
+    );
+
+    let (_home, dest, copier) = make_graft(p, &base, "attrs");
+    assert_eq!(
+        std::fs::read_to_string(dest.join("sub/file.txt")).unwrap(),
+        "one\n"
+    );
+    assert_eq!(
+        copier.0.load(Ordering::Relaxed),
+        2,
+        "only files outside sub/ are cloned"
     );
     assert_eq!(git(&dest, &["status", "--porcelain"]), "");
 }

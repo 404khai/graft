@@ -40,7 +40,7 @@ object ([ADR 0025](decisions/0025-mcp-errors-for-agents.md)):
 (`mcp-<pid>-<n>`) is the ID the call ran with; graftd's log lines for it
 carry `request=<id>`, so quote it in a bug report ([ADR 0031](decisions/0031-request-ids-and-log-rotation.md)).
 
-Every successful call returns JSON too (except `graft_diff`, a unified diff), described with each tool below;
+Every successful call returns JSON too (except `graft_diff`, a unified diff or diffstat), described with each tool below;
 `graft_list` and `graft_status` start with the `root` and `version` they
 describe, and the server's instructions name them as well. Warnings a command prints (for example a copy fallback on a
 filesystem without reflinks) are a `warnings` list in a JSON result.
@@ -136,12 +136,20 @@ Show, turn on or turn off Graft's anonymous usage telemetry. It is off unless th
 Show what changed in a graft since its base, as JSON {root, version, grafts: [...]}, each with its changes ({kind: A|M|D|..., path}). Without name, every graft. (read-only)
 
 List and status report `base` (effective published ancestry) and
-`recorded_base` (the unchanged creation/rebase base). For reflink grafts,
-status also reports `committed` (paths changed between effective base and
-HEAD) and `uncommitted` (staged, unstaged, and nonignored untracked paths
-against HEAD). These counts can overlap; they are not additive. Virtual
-grafts keep their recorded base and delta-derived changes, with null split
-counts. Integration, diff, Radar, and prune retain their existing semantics.
+`recorded_base` (the unchanged creation/rebase base). Status also reports
+`published_on`, the reference that published `base` (`origin/main`, or a
+Root branch as `main in Root`), or null when `base` is the recorded base.
+For reflink grafts, status also reports `committed` (paths changed between
+effective base and HEAD), `uncommitted` (staged, unstaged, and nonignored
+untracked paths against HEAD), `ahead` and `ahead_of_recorded` (commits in
+HEAD's ancestry since each base), and `committed_since_recorded` (paths
+changed between the recorded base and HEAD: what `graft_diff` and
+integration see as committed). Path counts can overlap; they are not
+additive. Commits pushed from inside a graft count as published, so `base`
+can reach HEAD while `committed_since_recorded` still counts that work.
+Virtual grafts keep their recorded base and delta-derived changes, with
+null split counts. Integration, diff, Radar, and prune retain their
+existing semantics: they compare against the recorded base.
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
@@ -149,11 +157,12 @@ counts. Integration, diff, Radar, and prune retain their existing semantics.
 
 ### `graft_diff`
 
-Show a graft's changes as a unified diff. (read-only)
+Show a graft's changes as a unified diff, or with stat: true as a diffstat (lines added and removed per file). (read-only)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `stat` | boolean | no | Show a diffstat instead of the diff. |
 
 ### `graft_run`
 

@@ -30,6 +30,14 @@ pub trait FileCloner: Sync {
     ///
     /// Any I/O error; the caller falls back to writing from the object store.
     fn clone_file(&self, src: &Path, dst: &Path) -> std::io::Result<()>;
+
+    /// Called once before the first [`FileCloner::clone_file`] with how
+    /// many files are about to be cloned and their total size in bytes, so
+    /// an implementation that has to copy can say what that costs before
+    /// it starts. The size comes from Root's index, so it is approximate.
+    fn will_clone(&self, files: u64, bytes: u64) {
+        let _ = (files, bytes);
+    }
 }
 
 /// What [`create_worktree`] did.
@@ -76,6 +84,17 @@ fn boxed(
 fn oid(id: &CommitId) -> Result<gix::ObjectId> {
     gix::ObjectId::from_hex(id.as_str().as_bytes())
         .map_err(|e| git_err("parsing a commit id")(boxed(e)))
+}
+
+/// How status names a publication ref: `origin/main` for the graft's
+/// remote-tracking refs, `main in Root` for Root's branches.
+fn publication_name(name: &BStr, prefix: &str) -> String {
+    let short = name.strip_prefix(prefix.as_bytes()).unwrap_or(name);
+    if prefix == "refs/heads/" {
+        format!("{} in Root", short.to_str_lossy())
+    } else {
+        short.to_str_lossy().into_owned()
+    }
 }
 
 /// Escapes a value for a double-quoted git config string.
@@ -354,6 +373,13 @@ pub fn create_worktree(
     lap("initial index written");
     let jobs = plan(root, &index)?;
     lap("planned (Root status done)");
+    let (files, bytes) = jobs
+        .iter()
+        .filter_map(|j| j.clone_from.as_ref())
+        .fold((0, 0), |(n, b), (_, stat)| {
+            (n + 1, b + u64::from(stat.size))
+        });
+    cloner.will_clone(files, bytes);
     let stats = materialize(&graft, dest, &jobs, cloner)?;
     lap("files materialized");
 
@@ -392,6 +418,8 @@ fn plan(root: &Repo, index: &gix::index::File) -> Result<Vec<Job>> {
         }
     }
 
+    let changed_attributes = changed_attribute_dirs(&root_index, &dirty, index);
+
     let mut jobs = Vec::with_capacity(index.entries().len());
     for entry in index.entries() {
         let path = entry.path(index);
@@ -400,7 +428,8 @@ fn plan(root: &Repo, index: &gix::index::File) -> Result<Vec<Job>> {
             Some(&(id, mode, stat))
                 if id == entry.id
                     && mode == entry.mode
-                    && matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE) =>
+                    && matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE)
+                    && !changed_attributes.iter().any(|dir| path.starts_with(dir)) =>
             {
                 Some((root.workdir.join(rel_to_path(path)?), stat))
             }
@@ -414,6 +443,43 @@ fn plan(root: &Repo, index: &gix::index::File) -> Result<Vec<Job>> {
         });
     }
     Ok(jobs)
+}
+
+/// Directories whose `.gitattributes` differs between Root's working tree
+/// and `index`. Root's copies of files below them were converted under
+/// other attributes, so they may not hold what `index` checks out. Each
+/// directory is empty for the top level or ends in `/`.
+fn changed_attribute_dirs<'a>(
+    root_index: &'a gix::index::File,
+    dirty: &HashSet<BString>,
+    index: &'a gix::index::File,
+) -> Vec<&'a BStr> {
+    let attributes = |index: &'a gix::index::File| -> HashMap<&'a BStr, gix::ObjectId> {
+        index
+            .entries()
+            .iter()
+            .map(|e| (e.path(index), e))
+            .filter(|(path, e)| {
+                e.stage() == Stage::Unconflicted
+                    && (*path == ".gitattributes" || path.ends_with(b"/.gitattributes"))
+            })
+            .map(|(path, e)| (path, e.id))
+            .collect()
+    };
+    let in_root = attributes(root_index);
+    let in_base = attributes(index);
+    in_root
+        .iter()
+        .filter(|&(path, id)| dirty.contains(*path) || in_base.get(path) != Some(id))
+        .map(|(path, _)| *path)
+        .chain(
+            in_base
+                .keys()
+                .filter(|path| !in_root.contains_key(*path))
+                .copied(),
+        )
+        .map(|path| path[..path.len() - ".gitattributes".len()].as_bstr())
+        .collect()
 }
 
 fn create_dirs(dest: &Path, jobs: &[Job]) -> Result<()> {
@@ -755,6 +821,28 @@ pub struct FileDiff {
     pub new: Option<Vec<u8>>,
 }
 
+/// The base list and status count a graft's changes from (ADR 0040).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectiveBase {
+    /// The newest published commit in HEAD's ancestry, or the recorded base.
+    pub commit: CommitId,
+    /// The reference that published `commit` (a remote-tracking branch
+    /// such as `origin/main`, or a branch of Root as `main in Root`), if it
+    /// is not the recorded base.
+    pub published_on: Option<String>,
+}
+
+impl EffectiveBase {
+    /// The recorded base itself, published by no reference.
+    #[must_use]
+    pub fn recorded(commit: &CommitId) -> Self {
+        Self {
+            commit: commit.clone(),
+            published_on: None,
+        }
+    }
+}
+
 /// A commit in a graft that Root's object store does not have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unintegrated {
@@ -862,13 +950,13 @@ impl GraftRepo {
     /// # Errors
     ///
     /// Git reference or history traversal errors.
-    pub fn effective_base(&self, root: &Repo, recorded: &CommitId) -> Result<CommitId> {
+    pub fn effective_base(&self, root: &Repo, recorded: &CommitId) -> Result<EffectiveBase> {
         let head = self
             .repo
             .head()
             .map_err(|e| git_err("reading graft HEAD")(boxed(e)))?;
         let Some(head) = head.id().map(gix::Id::detach) else {
-            return Ok(recorded.clone());
+            return Ok(EffectiveBase::recorded(recorded));
         };
         let recorded_id = oid(recorded)?;
         let merge = |a, b| {
@@ -878,7 +966,7 @@ impl GraftRepo {
                 .map_err(|e| git_err("finding published ancestry")(boxed(e)))
         };
         if merge(head, recorded_id)? != Some(recorded_id) {
-            return Ok(recorded.clone());
+            return Ok(EffectiveBase::recorded(recorded));
         }
         let common = self.repo.common_dir();
         let root_common = root.repo.common_dir();
@@ -895,7 +983,7 @@ impl GraftRepo {
         } else {
             HashSet::new()
         };
-        let mut candidates = HashSet::new();
+        let mut candidates: HashMap<gix::ObjectId, String> = HashMap::new();
         for (repo, prefix) in [(&self.repo, "refs/remotes/"), (&root.repo, "refs/heads/")] {
             let refs = repo
                 .references()
@@ -924,13 +1012,17 @@ impl GraftRepo {
                 if let Some(base) = merge(head, tip)?
                     && merge(base, recorded_id)? == Some(recorded_id)
                 {
-                    candidates.insert(base);
+                    let short = publication_name(reference.name().as_bstr(), prefix);
+                    let seen = candidates.entry(base).or_insert_with(|| short.clone());
+                    if short < *seen {
+                        *seen = short;
+                    }
                 }
             }
         }
-        let mut maximal = candidates.clone();
-        for a in &candidates {
-            for b in &candidates {
+        let mut maximal: HashSet<_> = candidates.keys().copied().collect();
+        for a in candidates.keys() {
+            for b in candidates.keys() {
                 if a != b && merge(*a, *b)? == Some(*a) {
                     maximal.remove(a);
                     break;
@@ -938,7 +1030,7 @@ impl GraftRepo {
             }
         }
         if maximal.is_empty() {
-            return Ok(recorded.clone());
+            return Ok(EffectiveBase::recorded(recorded));
         }
         let walk = self
             .repo
@@ -948,10 +1040,44 @@ impl GraftRepo {
         for item in walk {
             let item = item.map_err(|e| git_err("walking graft ancestry")(boxed(e)))?;
             if maximal.contains(&item.id) {
-                return to_commit_id(item.id);
+                let commit = to_commit_id(item.id)?;
+                if commit == *recorded {
+                    return Ok(EffectiveBase::recorded(recorded));
+                }
+                return Ok(EffectiveBase {
+                    commit,
+                    published_on: candidates.remove(&item.id),
+                });
             }
         }
-        Ok(recorded.clone())
+        Ok(EffectiveBase::recorded(recorded))
+    }
+
+    /// Counts the commits in HEAD's ancestry that are not in `base`'s.
+    ///
+    /// # Errors
+    ///
+    /// Git reference or history traversal errors.
+    pub fn commits_since(&self, base: &CommitId) -> Result<usize> {
+        let head = self
+            .repo
+            .head()
+            .map_err(|e| git_err("reading graft HEAD")(boxed(e)))?;
+        let Some(head) = head.id().map(gix::Id::detach) else {
+            return Ok(0);
+        };
+        let walk = self
+            .repo
+            .rev_walk([head])
+            .with_hidden([oid(base)?])
+            .all()
+            .map_err(|e| git_err("walking graft ancestry")(boxed(e)))?;
+        let mut count = 0;
+        for item in walk {
+            item.map_err(|e| git_err("walking graft ancestry")(boxed(e)))?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     fn branches_checked_out_elsewhere(&self, root: &Repo) -> Result<HashSet<Vec<u8>>> {
@@ -1327,7 +1453,6 @@ pub fn unified_diff(diff: &FileDiff) -> String {
     if old.is_empty() && new.is_empty() {
         return out;
     }
-    let binary = |d: &[u8]| d[..d.len().min(8000)].contains(&0);
     let (a, b) = (
         if diff.old.is_some() {
             format!("a/{path}")
@@ -1340,7 +1465,7 @@ pub fn unified_diff(diff: &FileDiff) -> String {
             "/dev/null".to_owned()
         },
     );
-    if binary(old) || binary(new) {
+    if is_binary(old) || is_binary(new) {
         let _ = writeln!(out, "Binary files {a} and {b} differ");
         return out;
     }
@@ -1356,6 +1481,28 @@ pub fn unified_diff(diff: &FileDiff) -> String {
         }
     }
     out
+}
+
+/// Lines added and removed by `diff`, as `git diff --stat` counts them;
+/// `None` for a binary file.
+#[must_use]
+pub fn diff_stat(diff: &FileDiff) -> Option<(u32, u32)> {
+    use gix::diff::blob::{Algorithm, Diff, InternedInput};
+
+    let old = diff.old.as_deref().unwrap_or_default();
+    let new = diff.new.as_deref().unwrap_or_default();
+    if is_binary(old) || is_binary(new) {
+        return None;
+    }
+    let input = InternedInput::new(old, new);
+    let mut d = Diff::compute(Algorithm::Histogram, &input);
+    d.postprocess_lines(&input);
+    Some((d.count_additions(), d.count_removals()))
+}
+
+/// Whether `data` looks binary to git: a NUL in its first 8000 bytes.
+fn is_binary(data: &[u8]) -> bool {
+    data[..data.len().min(8000)].contains(&0)
 }
 
 /// Creates the git directory of a virtual graft at `git_dir` (ADR 0008): the

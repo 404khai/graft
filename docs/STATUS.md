@@ -16,6 +16,10 @@ grafts still exclude their own branch, and unborn HEAD or display-base errors
 retain the recorded base rather than breaking list/status.
 Registered graft topic branches count as published only when checked out in
 Root or another workspace, not solely in the graft being measured.
+Status names the reference that published the effective base, what each
+base is for, commits ahead of each base, and paths committed since the
+recorded base, so work pushed from a graft stays visible; diff says on
+stderr which base it compares against (Planx wave 3).
 
 Integrate applies the target's filter attributes, not the graft's, when it
 replays commits and applies pending or squashed changes, so a target that
@@ -66,6 +70,7 @@ Status: done (#3, #4)
   - Removal retries a bounded number of times when a pass leaves a directory not empty (seen on the macOS runner with the 200k-file large fixture), and, between attempts, sweeps what is left by listing it all before deleting any of it (on the macOS runner `remove_dir_all` kept missing the same directory pass after pass); otherwise it names what is left: `backend::tests::*`, `reflink_backend::prunes_a_graft_with_many_files_and_nothing_else` (20,000 files, a read-only directory, a symlink to Root).
 - [x] Copy fallback works on ext4 and prints a single clear warning.
   - `grafts::warns_exactly_once_when_copying_instead_of_reflinking` passes on the Ubuntu runner (ext4); the `bench` run on an ext4 loop mount printed exactly one warning and copied the 1 GiB tree correctly (`graft ls`: 1.0 GiB). `warns_once_when_graft_home_is_on_another_filesystem` covers the cross-filesystem case.
+  - Since ADR 0044 the warning is shown once per Root and reason, not on every `graft new` (`[fs] copy_warning` changes that): `grafts::copy_warning_is_shown_once_per_root_unless_configured`.
 - [x] `graft ls` shows `creating` instead of probing disk use or changes before a graft is ready.
   - `grafts::ls_reports_creating_without_measuring_an_incomplete_graft`.
 
@@ -206,6 +211,13 @@ trusted command in the graft, without confinement or a shell. E2E tests
 cover paths with spaces, explicit Root selection, process status, refusal
 of unavailable grafts, and on-demand remounting.
 
+Follow-up from the Planx field report: landing a patch made on another
+machine needs no new command. `graft exec <name> -- git apply -` (or
+`git am`) reads it on stdin and fails whole on a conflict;
+`exec_applies_a_patch_from_another_machine_or_fails_whole` covers a
+`graft diff` from a second Root and `$GRAFT_HOME`, `graft status` after
+it, and a rejected patch leaving the graft unchanged. README documents it.
+
 ## Phase 11 — Blueprints
 
 Status: done (PR #23, ADR 0015). Not done: the optional Linux network namespace (apps bind a reserved port instead).
@@ -293,6 +305,8 @@ Diagnostics (ADR 0030, `feat/diagnostics-report`): `graft doctor --json`; `graft
 
 Landlock warnings name only missing required write rights, using the kernel ABI reported by the landlock crate. ABI 3 and newer no longer warn merely because optional newer rights are unavailable.
 
+Follow-up from the Planx field report: `graft diff --stat` prints a git-style diffstat (`stat` on `graft_diff` over MCP); a bare `graft diff` uses the graft containing the current directory, else summarises every live graft. A global `--root PATH` selects the Root for any command (replacing the `exec` and `mcp` flags of the same name, which keep working), and from a directory in no repository graft uses the one registered Root below it or lists the candidates. Tests: `diff_stat_summarises_a_graft`, `bare_diff_uses_the_graft_it_runs_in`, `bare_diff_in_root_summarises_every_live_graft`, `a_parent_directory_finds_the_one_root_below_it`, `a_parent_directory_with_several_roots_lists_them`, `a_directory_with_no_root_below_it_is_still_not_a_repository`.
+
 `graft diff` patches preserve added/deleted file modes and empty-side hunk offsets; a git-apply round-trip covers regular files, executables, symlinks and empty files.
 
 Status: in review (`chore/first-release`, ADR 0020). Chunk-level copy-up is not done: no measurement shows whole-file copy-up as a cost (it stays with the deferred performance work). Licensed MIT, the maintainer's choice.
@@ -309,3 +323,4 @@ Materialize for pull requests (ADR 0042, `feat/materialize-pr-workflow`): `graft
   - `.github/workflows/release.yml` builds Linux x86_64/aarch64 and macOS arm64 archives and signs them with GitHub artifact attestations (Sigstore); a tag creates a draft release with a Homebrew formula. Release run 43306915013 built all three; `gh attestation verify graft-0.1.0-aarch64-apple-darwin.tar.gz --repo 404khai/graft` succeeds (and fails for another repository), and the binary reports `graft 0.1.0`. Not notarised by Apple (needs the maintainer's Developer ID).
   - CI generates a fixture formula and runs `brew audit --strict` for macOS arm64 and both Linux architectures. Homebrew infers the version from the release URLs.
   - Since 0.2.1, both Linux release targets build on Ubuntu 22.04 to support glibc 2.35 and newer (#70).
+  - Install in one step with `scripts/install.sh` (checks the archive's SHA-256, installs `graft` and `graftd` into `~/.local/bin`); the README and each release's notes (`packaging/release-notes.sh`) also give a hand snippet that extracts both binaries from the archive's `graft-<version>-<target>/` directory and a `gh release download --pattern` per platform (ADR 0043). CI job `install script` tests both on Linux and macOS.
