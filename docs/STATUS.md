@@ -65,6 +65,7 @@ symlinks and avoiding double filtering of pending regular-to-symlink changes.
 Status: done (#1)
 
 - [x] `cargo build`, `cargo test`, `cargo clippy -D warnings`, `cargo fmt --check`, `cargo deny check` pass on Linux and macOS in CI.
+  - Understood on both platforms at the time. Clippy, `cargo deny check` and the doc build are platform-independent and now run on Linux only: their macOS twins were cancelled unrun on the contended macOS runner pool and blocked merges.
 - [x] `graft doctor` correctly reports reflink support on APFS and btrfs, and its absence on ext4.
   - APFS: supported (clonefile), on the macOS runner and locally.
   - ext4: not supported, on the Ubuntu runner and a loop mount.

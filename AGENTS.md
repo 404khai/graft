@@ -183,8 +183,12 @@ graft/
 
 ### CI (GitHub Actions)
 
-- Matrix: `ubuntu-latest`, `macos-latest`.
-- Jobs: fmt, clippy, test, `cargo deny check`, doc build, privileged FS tests (Linux).
+- Matrix: `ubuntu-latest` and `macos-latest` for anything whose answer can
+  depend on the platform (builds and tests, NFS mounts, install script,
+  Homebrew audit).
+- Linux-only, because they are toolchain-independent and the macOS runner pool
+  is contended: fmt, clippy, `cargo deny check`, doc build, and the FUSE,
+  privileged-FS, Blueprint-service and Integrate jobs.
 - Benchmarks run on demand and on PRs labelled `bench`, never as a required check.
 
 ---
