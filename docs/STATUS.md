@@ -295,6 +295,10 @@ Diagnostics (ADR 0050): a conflict reason names the merge steps that left it and
   - Same test: the target ref and Root's object count are unchanged after the failed gate and after a `--dry-run`; replay candidates remain in scratch until the final-tree gate passes.
 - [x] Output is plain git history: `git log` and `git fsck` are clean.
   - Every landing test runs `git fsck --strict` and checks Root's working tree is untouched; no staging refs are left.
+- [x] Another thread's uncommitted work in Root does not block a landing that does not touch those files (ADR 0048).
+  - `allow_dirty_lands_when_root_changes_are_outside_the_landed_files`: with `--update-checkout --allow-dirty`, the landing fast-forwards Root while a disjoint file stays modified with its uncommitted content; `allow_dirty_refuses_changes_that_overlap_the_landing` refuses (also under `--dry-run`) with code `root_dirty_overlap`, naming the path, and moves nothing; `allow_dirty_refuses_an_untracked_file_the_landing_would_overwrite` covers an untracked file in the way; `allow_dirty_needs_update_checkout`.
+- [x] Requests that can never run again can be cleared from the queue, and nothing else (ADR 0049).
+  - `queue_prune_removes_only_requests_that_cannot_run`: `graft queue --prune` leaves a landed request and a failed-but-live graft's request alone, removes the request whose graft was pruned (after listing it, and not under `--dry-run`), and `--all` clears the rest.
 
 ## Phase 14 — Scheduler
 
