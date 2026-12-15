@@ -1158,6 +1158,47 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 }
 
 impl StatusView {
+    /// The committed/uncommitted summary. A graft nobody has committed in
+    /// says so rather than reporting zeroes, which read like a failure; with
+    /// a base that has moved to HEAD there is nothing to count, and the lines
+    /// above already say why.
+    fn counts(&self) -> Option<String> {
+        let (ahead, committed, uncommitted) = (self.ahead?, self.committed?, self.uncommitted?);
+        if self.base != self.recorded_base && committed == 0 && uncommitted == 0 {
+            return None;
+        }
+        let head = if committed > 0 {
+            format!(
+                "{} committed since base",
+                plural(committed, "file", "files")
+            )
+        } else if ahead == 0 && self.base == self.recorded_base {
+            "nothing committed yet".to_owned()
+        } else {
+            "no files changed since base".to_owned()
+        };
+        let fresh = ahead == 0 && self.base == self.recorded_base;
+        let rest = if uncommitted == 0 && fresh {
+            "working tree clean".to_owned()
+        } else if uncommitted == 0 {
+            "nothing uncommitted".to_owned()
+        } else if fresh {
+            format!("{} changed vs base", plural(uncommitted, "file", "files"))
+        } else {
+            format!("{} uncommitted", plural(uncommitted, "file", "files"))
+        };
+        Some(format!("{head}; {rest}"))
+    }
+
+    /// Whether [`Self::counts`] already said nothing changed since base, so
+    /// the empty change list needs no second line.
+    fn counts_say_nothing_changed(&self) -> bool {
+        self.base == self.recorded_base
+            && self.ahead == Some(0)
+            && self.committed == Some(0)
+            && self.uncommitted == Some(0)
+    }
+
     fn text(&self) -> String {
         let base = short(&self.base);
         let recorded = short(&self.recorded_base);
@@ -1199,7 +1240,7 @@ impl StatusView {
                     plural(ahead_of_recorded, "commit", "commits"),
                     plural(since_recorded, "path", "paths"),
                 );
-            } else {
+            } else if ahead > 0 {
                 let _ = writeln!(
                     out,
                     "  HEAD is {} ahead of base",
@@ -1207,15 +1248,12 @@ impl StatusView {
                 );
             }
         }
-        if let (Some(committed), Some(uncommitted)) = (self.committed, self.uncommitted) {
-            let _ = writeln!(
-                out,
-                "  committed since base: {committed}; uncommitted: {uncommitted}"
-            );
+        if let Some(counts) = self.counts() {
+            let _ = writeln!(out, "  {counts}");
         }
         if let Some(note) = self.note {
             let _ = writeln!(out, "  {note}");
-        } else if self.changes.is_empty() {
+        } else if self.changes.is_empty() && !self.counts_say_nothing_changed() {
             match self.committed_since_recorded {
                 Some(n) if advanced && n > 0 => {
                     let _ = writeln!(

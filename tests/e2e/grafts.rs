@@ -485,7 +485,10 @@ fn clone_ignored_brings_roots_build_outputs() {
     );
     // Ignored, so not a change and no reason to refuse prune.
     let status = s.stdout(&["status", "a"]);
-    assert!(status.contains("nothing changed since base"), "{status}");
+    assert!(
+        status.contains("nothing committed yet; working tree clean"),
+        "{status}"
+    );
     s.run(&["prune", "a"]).success();
     assert!(
         r.join("target/debug/deps/app").is_file(),
@@ -589,6 +592,52 @@ fn diff_and_status_report_changes_against_the_base() {
     assert!(ls.lines().nth(1).unwrap().contains(" 3 "), "{ls}");
 }
 
+/// A graft nobody has committed in says so, instead of reporting a zero that
+/// reads like a failure (field report: "committed since base: 0; uncommitted:
+/// 128" on a fresh graft).
+#[test]
+fn a_fresh_graft_says_nothing_is_committed_yet() {
+    let s = Setup::new();
+    s.run(&["new", "a"]).success();
+    let a = s.path("a");
+    std::fs::write(a.join("README.md"), "hello\nworld\n").unwrap();
+    std::fs::write(a.join("new.txt"), "new\n").unwrap();
+
+    let text = s.stdout(&["status", "a"]);
+    assert!(
+        text.contains("  nothing committed yet; 2 files changed vs base\n"),
+        "{text}"
+    );
+    assert!(!text.contains("committed since base:"), "{text}");
+    assert!(!text.contains("ahead of base"), "{text}");
+
+    git(&a, &["add", "-A"]);
+    git(&a, &["commit", "-qm", "work"]);
+    let text = s.stdout(&["status", "a"]);
+    assert!(
+        text.contains("  HEAD is 1 commit ahead of base\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("  2 files committed since base; nothing uncommitted\n"),
+        "{text}"
+    );
+
+    std::fs::write(a.join("new.txt"), "more\n").unwrap();
+    let text = s.stdout(&["status", "a"]);
+    assert!(
+        text.contains("  2 files committed since base; 1 file uncommitted\n"),
+        "{text}"
+    );
+
+    s.run(&["new", "b"]).success();
+    let clean = s.stdout(&["status", "b"]);
+    assert!(
+        clean.contains("  nothing committed yet; working tree clean\n"),
+        "{clean}"
+    );
+}
+
 #[test]
 fn diff_stat_summarises_a_graft() {
     let s = Setup::new();
@@ -685,9 +734,14 @@ fn published_ancestry_advances_display_base_without_hiding_local_work() {
         "{text}"
     );
     assert!(
-        text.contains("committed since base: 0; uncommitted: 0"),
+        text.contains(&format!(
+            "  nothing changed since base {}; `graft diff a` still shows 1 path changed since recorded base {}\n",
+            &published[..7],
+            &base[..7]
+        )),
         "{text}"
     );
+    assert!(!text.contains("committed since base:"), "{text}");
     let ls = s.stdout(&["ls", "--no-disk"]);
     assert!(ls.lines().nth(1).unwrap().contains(&published[..7]), "{ls}");
 
@@ -708,7 +762,7 @@ fn published_ancestry_advances_display_base_without_hiding_local_work() {
     );
     assert!(
         s.stdout(&["status", "a"])
-            .contains("committed since base: 1; uncommitted: 0")
+            .contains("  1 file committed since base; nothing uncommitted\n")
     );
     let listing: serde_json::Value =
         serde_json::from_str(&s.stdout(&["ls", "--json", "--no-disk"])).unwrap();
