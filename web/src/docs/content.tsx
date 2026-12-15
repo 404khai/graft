@@ -158,7 +158,7 @@ graft rewind auth before-refactor     # go back; prints how to undo it`}</Code>
           <table className="doc-table">
             <tbody>
               {[
-                ["graft init", "Register the current repository as a Root. Idempotent."],
+                ["graft init", "Register the current repository as a Root. Idempotent. Suggests a [radar] test for the project type; --radar writes it to graft.toml."],
                 ["graft new <name> [--from <ref>]", "Create a graft. --backend, --blueprint."],
                 ["graft ls", "Grafts with base, state, changed files and unshared disk."],
                 ["graft path <name>", "Print a graft's directory."],
