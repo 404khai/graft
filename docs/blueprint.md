@@ -269,7 +269,7 @@ A conflict names the steps that left it (`conflicts a line merge could not
 resolve`, or `conflicts neither a line merge nor Mergiraf resolved`) and
 never blames a tool that was not tried. When Mergiraf is not installed, a
 conflict adds one note saying so, as a hint rather than a cause
-([ADR 0048](decisions/0048-integrate-diagnostics.md)).
+([ADR 0050](decisions/0050-integrate-diagnostics.md)).
 
 Replaying history one commit at a time can conflict on an intermediate
 commit whose final content merges cleanly — a `wip:` state that a later

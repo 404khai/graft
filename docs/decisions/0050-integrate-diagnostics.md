@@ -1,4 +1,4 @@
-# 0048: Integrate reports only real conflicts, and warns before it drops newer shared changes
+# 0050: Integrate reports only real conflicts, and warns before it drops newer shared changes
 Status: accepted
 ## Context
 Two integrate reports from Andre's second field report (CAPY-1, 2026-12-15,
