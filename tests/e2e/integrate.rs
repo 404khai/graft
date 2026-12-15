@@ -1257,7 +1257,9 @@ fn a_reordering_conflict_is_resolved_structurally() {
             .unwrap();
         let stdout = String::from_utf8_lossy(&o.stdout);
         assert!(
-            stdout.contains("conflict b → land") && stdout.contains("Mergiraf is not installed"),
+            stdout.contains("conflict b → land")
+                && stdout.contains("src/config.rs: conflicts a line merge could not resolve")
+                && stdout.contains("Mergiraf is not installed"),
             "{stdout}"
         );
         return;
@@ -1290,6 +1292,137 @@ fn the_resolver_hook_settles_conflicts() {
     let report = f.ok(&["integrate", "b", "--onto", "land"]);
     assert!(report.contains("landed   b → land"), "{report}");
     assert_eq!(out(f.repo.path(), &["show", "land:v.txt"]), "3\n");
+}
+
+/// A graft whose commits only conflict one at a time merges cleanly as a
+/// whole, as `git merge` of its tip would: integrate lands it instead of
+/// reporting a conflict no merge has.
+#[test]
+fn integrate_lands_a_change_whose_history_replay_conflicts_alone() {
+    let f = Fixture::new("", &[("value", "base\n")]);
+    let dir = f.new_graft("history");
+    std::fs::write(dir.join("value"), "parked\n").unwrap();
+    git(&dir, &["commit", "-qam", "wip: park the value"]);
+    std::fs::write(dir.join("value"), "settled\n").unwrap();
+    git(&dir, &["commit", "-qam", "feat: settle the value"]);
+    let other = f.new_graft("other");
+    std::fs::write(other.join("value"), "settled\n").unwrap();
+    f.ok(&["integrate", "other", "--onto", "land"]);
+    let report = f.ok(&["integrate", "history", "--onto", "land"]);
+    assert!(report.contains("landed   history → land"), "{report}");
+    assert!(!report.contains("conflicts:"), "{report}");
+    assert_eq!(out(f.repo.path(), &["show", "land:value"]), "settled\n");
+    assert!(
+        f.ok(&["queue", "--verbose"])
+            .contains("one at a time conflicted (at "),
+        "the fallback is not recorded"
+    );
+}
+
+/// A conflict's reason says what happened; Mergiraf is named only as a
+/// missing tool, never as the cause of the conflict.
+#[test]
+fn integrate_conflicts_do_not_blame_a_missing_tool() {
+    let f = Fixture::new("", &[("v.txt", "1\n")]);
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    std::fs::write(a.join("v.txt"), "2\n").unwrap();
+    std::fs::write(b.join("v.txt"), "3\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    let o = f
+        .cmd()
+        .args(["integrate", "b", "--onto", "land"])
+        .output()
+        .unwrap();
+    assert!(!o.status.success());
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let listed = stdout
+        .lines()
+        .find(|l| l.contains("v.txt: "))
+        .unwrap_or_default()
+        .to_owned();
+    // What happened, in one of two forms depending on whether Mergiraf was
+    // there to try the file; never a claim that something is missing.
+    assert!(
+        listed.contains("conflicts a line merge could not resolve")
+            || listed.contains("conflicts neither a line merge nor Mergiraf resolved"),
+        "{stdout}"
+    );
+    assert!(!listed.contains("is not installed"), "{listed}");
+    let installed = graft_integrate::Merger::detect().mergiraf().is_some();
+    // A note when nothing could try it, and never a claim it is missing
+    // when it is there.
+    assert_eq!(
+        stdout.contains("Mergiraf is not installed"),
+        !installed,
+        "{stdout}"
+    );
+    assert!(!stderr.contains("Mergiraf is not installed"), "{stderr}");
+}
+
+/// A resolver that keeps the graft's side drops changes the target made
+/// since the graft's base: integrate says so, naming the files, and lands
+/// what the merge produced.
+#[test]
+fn integrate_warns_when_it_drops_newer_changes_on_the_target() {
+    let resolver = "[integrate]\nresolver = \"sh resolve.sh\"\n";
+    let script = "for f in $GRAFT_CONFLICTS; do sed -e '/^<<<<<<< /,/^=======$/d' -e '/^>>>>>>> /d' \"$f\" > \"$f.new\" && mv \"$f.new\" \"$f\"; done\n";
+    let f = Fixture::new(resolver, &[("resolve.sh", script), ("v.txt", "one\ntwo\n")]);
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    std::fs::write(a.join("v.txt"), "one changed\ntwo\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    std::fs::write(b.join("v.txt"), "one\ntwo changed\n").unwrap();
+    let o = f
+        .cmd()
+        .args(["integrate", "b", "--onto", "land"])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(
+        stderr.contains("your branch is behind shared files you touch") && stderr.contains("v.txt"),
+        "{stderr}"
+    );
+    // The warning does not change what lands.
+    assert_eq!(
+        out(f.repo.path(), &["show", "land:v.txt"]),
+        "one\ntwo changed\n"
+    );
+    assert!(
+        f.ok(&["queue", "--verbose"])
+            .contains("shared files you touch")
+    );
+    f.assert_root_clean();
+}
+
+/// A merge that keeps the target's newer changes warns about nothing.
+#[test]
+fn integrate_keeps_quiet_when_the_merge_keeps_the_targets_changes() {
+    let f = Fixture::new("", &[("v.txt", "one\ntwo\nthree\n")]);
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    std::fs::write(a.join("v.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    std::fs::write(b.join("v.txt"), "zero\none\ntwo\nthree\n").unwrap();
+    let o = f
+        .cmd()
+        .args(["integrate", "b", "--onto", "land"])
+        .output()
+        .unwrap();
+    assert!(o.status.success());
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert!(!stderr.contains("shared files you touch"), "{stderr}");
+    assert_eq!(
+        out(f.repo.path(), &["show", "land:v.txt"]),
+        "zero\none\ntwo\nthree\nfour\n"
+    );
 }
 
 #[test]

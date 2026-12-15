@@ -160,7 +160,8 @@ every file that would conflict — between two grafts, or with Root.
 
 Land finished grafts as ordinary git history: `graft integrate a b` merges
 each graft onto the target's head in a scratch checkout (line merge, then
-[Mergiraf](https://mergiraf.org) when it is installed), runs the
+[Mergiraf](https://mergiraf.org) when it is installed), warns by name when
+a landing would drop changes the target made since the graft's base, runs the
 `[integrate] test` gate, and commits only if it passes. Before landing it flags live grafts
 that overlap the ones it lands, as Radar sees them. A file one thread
 deleted and another changed lands with the change rather than stopping the
