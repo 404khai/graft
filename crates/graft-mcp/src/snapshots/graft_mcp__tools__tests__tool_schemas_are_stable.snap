@@ -363,7 +363,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "readOnlyHint": true,
       "title": "Find overlapping work"
     },
-    "description": "Overlaps between live grafts, as JSON: same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour). To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all).",
+    "description": "Overlaps between live grafts, as JSON: same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour). With forecast: true, instead merge a set of grafts onto the target's head in memory, in the order given, and report every file whose changes two of them (or Root and one of them) would have to resolve by hand before integrate: JSON {target, order, conflicts, overlaps, notes}. To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all).",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -371,9 +371,20 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
           "description": "Run the behaviour checks (speculative merges with the [radar] test) first.",
           "type": "boolean"
         },
+        "forecast": {
+          "description": "Forecast merge conflicts across names (default: every live graft) instead of listing overlaps.",
+          "type": "boolean"
+        },
         "graft": {
           "description": "Only overlaps involving this graft.",
           "type": "string"
+        },
+        "names": {
+          "description": "Grafts to forecast, in the order they would land.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         }
       },
       "type": "object"

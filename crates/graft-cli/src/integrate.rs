@@ -150,7 +150,7 @@ pub(crate) fn approvals_at(
 }
 
 /// The branch to land on: `--onto`, `[integrate] branch`, Root's branch.
-fn target_branch(ctx: &Ctx, onto: Option<&str>) -> anyhow::Result<String> {
+pub(crate) fn target_branch(ctx: &Ctx, onto: Option<&str>) -> anyhow::Result<String> {
     if let Some(b) = onto {
         return Ok(b.trim_start_matches("refs/heads/").to_owned());
     }
@@ -165,7 +165,7 @@ fn target_branch(ctx: &Ctx, onto: Option<&str>) -> anyhow::Result<String> {
 }
 
 /// The commit `branch` points at in Root.
-fn branch_head(ctx: &Ctx, branch: &str) -> anyhow::Result<CommitId> {
+pub(crate) fn branch_head(ctx: &Ctx, branch: &str) -> anyhow::Result<CommitId> {
     ctx.located
         .repo
         .resolve_commit(&format!("refs/heads/{branch}"))

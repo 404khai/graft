@@ -12,6 +12,7 @@ mod daemon;
 mod diagnostics;
 mod doctor;
 mod exec;
+mod forecast;
 mod fsck;
 mod grafts;
 mod integrate;
@@ -100,7 +101,8 @@ enum Command {
     /// List live claims and recently refused writes.
     Claims(plan::ClaimsArgs),
     /// Show overlapping work across live grafts: same file, same symbol,
-    /// merge conflicts, or tests that fail only when merged.
+    /// merge conflicts, or tests that fail only when merged; --forecast
+    /// merges a set in memory to name what integrating it would conflict on.
     Radar(radar::RadarArgs),
     /// Run a command confined to a graft: it can only write inside it.
     Run(run::RunArgs),
