@@ -47,6 +47,26 @@ using the recorded base; prune retains its existing work-at-risk checks.
 JSON list/status include both bases;
 the effective base can change when publication refs move.
 
+## Addendum: status and diff name their base
+
+A field report (Planx wave 3) committed in a graft and pushed the branch
+from inside it. The remote-tracking ref made HEAD itself published, so
+status said "base X (recorded Y, advanced by pull)" and "nothing changed
+since base" while diff, which compares against the recorded base, showed
+the whole branch. Both bases were computed as designed; the output hid
+which base each command used and guessed the wrong cause.
+
+Status no longer guesses a cause. When the bases differ it names the
+reference that published the effective base, says what each base is used
+for, and reports commits ahead of each base and paths committed since the
+recorded base; an empty change list says that diff still shows those
+paths. JSON adds `published_on`, `ahead`, `ahead_of_recorded` and
+`committed_since_recorded`. Diff prints on stderr the recorded base it
+compares against and, when it differs, the base status counts from; its
+stdout stays a plain patch. The effective-base rule is unchanged: a
+pushed branch is published, and not treating it so would need a way to
+tell a graft's own pushed branch from upstream.
+
 Run results always include a sandbox object with confined, denied, and
 hint fields. Completed runs are confined: unsupported confinement refuses
 execution rather than falling back to an unrestricted child. Confined does
