@@ -11,7 +11,7 @@ use anyhow::{Context, bail};
 use graft_core::{BackendKind, CommitId, GraftHome, GraftName, GraftState};
 use graft_daemon::Client;
 use graft_fs::{FsBackend, GraftSpec, ReflinkBackend, human_bytes};
-use graft_root::graft::{GraftRepo, diff_stat, unified_diff};
+use graft_root::graft::{EffectiveBase, GraftRepo, diff_stat, unified_diff};
 use graft_root::layer::LayerCache;
 use graft_root::worktree::{BranchOutcome, BranchPolicy, Layout};
 use graft_store::registry::{Located, locate};
@@ -248,9 +248,9 @@ fn display_base(
     record: &GraftRecord,
     path: &Path,
     warnings: &mut Vec<String>,
-) -> CommitId {
+) -> EffectiveBase {
     if record.state == GraftState::Created || record.backend.is_virtual() || !path.is_dir() {
-        return record.base_commit.clone();
+        return EffectiveBase::recorded(&record.base_commit);
     }
     match GraftRepo::open(path)
         .and_then(|repo| repo.effective_base(&ctx.located.repo, &record.base_commit))
@@ -261,7 +261,7 @@ fn display_base(
                 "graft {}: cannot determine published base ({e}); using recorded base",
                 record.name
             ));
-            record.base_commit.clone()
+            EffectiveBase::recorded(&record.base_commit)
         }
     }
 }
@@ -980,7 +980,7 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
     ]];
     for g in &grafts {
         let path = backend.path(&g.name);
-        let base = display_base(&ctx, g, &path, &mut out.warnings);
+        let base = display_base(&ctx, g, &path, &mut out.warnings).commit;
         let (changed, disk, note) = measure(
             &ctx,
             g,
@@ -1064,31 +1064,80 @@ struct StatusView {
     path: std::path::PathBuf,
     base: String,
     recorded_base: String,
+    /// The reference that published `base`, when it is not the recorded base.
+    published_on: Option<String>,
     committed: Option<usize>,
     uncommitted: Option<usize>,
+    /// Commits in HEAD's ancestry since `base` and since `recorded_base`.
+    ahead: Option<usize>,
+    ahead_of_recorded: Option<usize>,
+    /// Paths changed between `recorded_base` and HEAD: what `graft diff`
+    /// and `graft integrate` see as committed.
+    committed_since_recorded: Option<usize>,
     /// `(code, path)`, e.g. `("M", "src/lib.rs")`.
     changes: Vec<(char, String)>,
     /// Why the changes could not be listed.
     note: Option<&'static str>,
 }
 
+fn short(id: &str) -> &str {
+    &id[..7.min(id.len())]
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 impl StatusView {
     fn text(&self) -> String {
+        let base = short(&self.base);
+        let recorded = short(&self.recorded_base);
         let mut out = format!(
-            "graft {} ({}) at {}, base {}",
+            "graft {} ({}) at {}, base {base}",
             self.name,
             self.state,
             self.path.display(),
-            &self.base[..7.min(self.base.len())]
         );
-        if self.base != self.recorded_base {
-            let _ = write!(
-                out,
-                " (recorded {}, advanced by pull)",
-                &self.recorded_base[..7.min(self.recorded_base.len())]
-            );
+        let advanced = self.base != self.recorded_base;
+        if advanced {
+            let _ = write!(out, " (recorded {recorded})");
         }
         out.push('\n');
+        if advanced {
+            let on = self
+                .published_on
+                .as_deref()
+                .map_or_else(String::new, |r| format!(" on {r}"));
+            let _ = writeln!(
+                out,
+                "  base {base}: newest commit of HEAD published{on}; status and ls count changes from it"
+            );
+            let _ = writeln!(
+                out,
+                "  recorded base {recorded}: where the graft started; diff, integrate and materialize compare against it"
+            );
+        }
+        if let (Some(ahead), Some(ahead_of_recorded), Some(since_recorded)) = (
+            self.ahead,
+            self.ahead_of_recorded,
+            self.committed_since_recorded,
+        ) {
+            if advanced {
+                let _ = writeln!(
+                    out,
+                    "  HEAD is {} ahead of base, {} ahead of recorded base ({} committed since it)",
+                    plural(ahead, "commit", "commits"),
+                    plural(ahead_of_recorded, "commit", "commits"),
+                    plural(since_recorded, "path", "paths"),
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  HEAD is {} ahead of base",
+                    plural(ahead, "commit", "commits")
+                );
+            }
+        }
         if let (Some(committed), Some(uncommitted)) = (self.committed, self.uncommitted) {
             let _ = writeln!(
                 out,
@@ -1098,7 +1147,17 @@ impl StatusView {
         if let Some(note) = self.note {
             let _ = writeln!(out, "  {note}");
         } else if self.changes.is_empty() {
-            out.push_str("  nothing changed since base\n");
+            match self.committed_since_recorded {
+                Some(n) if advanced && n > 0 => {
+                    let _ = writeln!(
+                        out,
+                        "  nothing changed since base {base}; `graft diff {}` still shows {} changed since recorded base {recorded}",
+                        self.name,
+                        plural(n, "path", "paths"),
+                    );
+                }
+                _ => out.push_str("  nothing changed since base\n"),
+            }
         }
         for (code, path) in &self.changes {
             let _ = writeln!(out, "  {code} {path}");
@@ -1113,8 +1172,12 @@ impl StatusView {
             "path": self.path,
             "base": self.base,
             "recorded_base": self.recorded_base,
+            "published_on": self.published_on,
             "committed": self.committed,
             "uncommitted": self.uncommitted,
+            "ahead": self.ahead,
+            "ahead_of_recorded": self.ahead_of_recorded,
+            "committed_since_recorded": self.committed_since_recorded,
             "changes": self
                 .changes
                 .iter()
@@ -1131,15 +1194,22 @@ fn status_one(
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<StatusView> {
     let path = ctx.backend.path(&record.name);
-    let base = display_base(ctx, record, &path, warnings);
+    let EffectiveBase {
+        commit: base,
+        published_on,
+    } = display_base(ctx, record, &path, warnings);
     let mut view = StatusView {
         name: record.name.to_string(),
         state: record.state.to_string(),
         path: path.clone(),
         base: base.to_string(),
         recorded_base: record.base_commit.to_string(),
+        published_on,
         committed: None,
         uncommitted: None,
+        ahead: None,
+        ahead_of_recorded: None,
+        committed_since_recorded: None,
         changes: Vec::new(),
         note: None,
     };
@@ -1165,6 +1235,14 @@ fn status_one(
     let repo = GraftRepo::open(&path)?;
     view.committed = Some(repo.committed_paths(&base)?);
     view.uncommitted = Some(repo.uncommitted_paths()?.len());
+    view.ahead = Some(repo.commits_since(&base)?);
+    if base == record.base_commit {
+        view.ahead_of_recorded = view.ahead;
+        view.committed_since_recorded = view.committed;
+    } else {
+        view.ahead_of_recorded = Some(repo.commits_since(&record.base_commit)?);
+        view.committed_since_recorded = Some(repo.committed_paths(&record.base_commit)?);
+    }
     view.changes = ctx
         .backend
         .diff(&record.name, &base)?
@@ -1317,6 +1395,7 @@ pub(crate) fn diff(args: &DiffArgs, env: &Environment) -> anyhow::Result<Output>
         } else {
             diffs.iter().map(unified_diff).collect()
         };
+        note_diff_base(&ctx, &records[0], &mut out);
         return Ok(out);
     }
     if records.is_empty() {
@@ -1333,10 +1412,33 @@ pub(crate) fn diff(args: &DiffArgs, env: &Environment) -> anyhow::Result<Output>
             Ok(diffs) => out.stdout.push_str(&diffstat(&diffs)),
             Err(e) => {
                 let _ = writeln!(out.stdout, " cannot diff: {e:#}");
+                continue;
             }
         }
+        note_diff_base(&ctx, record, &mut out);
     }
     Ok(out)
+}
+
+/// Says on stderr that `graft diff` compares `record` against its recorded
+/// base, and which base `graft status` counts from when that differs.
+fn note_diff_base(ctx: &Ctx, record: &GraftRecord, out: &mut Output) {
+    let name = &record.name;
+    let recorded = record.base_commit.short(7);
+    let mut note =
+        format!("diff of {name} against recorded base {recorded}, the base `graft integrate` uses");
+    let shown = display_base(ctx, record, &ctx.backend.path(name), &mut out.warnings);
+    if shown.commit != record.base_commit {
+        let on = shown
+            .published_on
+            .map_or_else(String::new, |r| format!(" on {r}"));
+        let _ = write!(
+            note,
+            "; `graft status` counts from base {} (published{on})",
+            shown.commit.short(7)
+        );
+    }
+    out.notes.push(note);
 }
 
 /// The refusal to prune graft `name`, whose work `why` would be lost.
@@ -1688,6 +1790,6 @@ pub(crate) fn log(args: &LogArgs, env: &Environment) -> anyhow::Result<Output> {
     Ok(Output {
         stdout: out,
         warnings,
-        json: None,
+        ..Output::default()
     })
 }

@@ -136,12 +136,20 @@ Show, turn on or turn off Graft's anonymous usage telemetry. It is off unless th
 Show what changed in a graft since its base, as JSON {root, version, grafts: [...]}, each with its changes ({kind: A|M|D|..., path}). Without name, every graft. (read-only)
 
 List and status report `base` (effective published ancestry) and
-`recorded_base` (the unchanged creation/rebase base). For reflink grafts,
-status also reports `committed` (paths changed between effective base and
-HEAD) and `uncommitted` (staged, unstaged, and nonignored untracked paths
-against HEAD). These counts can overlap; they are not additive. Virtual
-grafts keep their recorded base and delta-derived changes, with null split
-counts. Integration, diff, Radar, and prune retain their existing semantics.
+`recorded_base` (the unchanged creation/rebase base). Status also reports
+`published_on`, the reference that published `base` (`origin/main`, or a
+Root branch as `main in Root`), or null when `base` is the recorded base.
+For reflink grafts, status also reports `committed` (paths changed between
+effective base and HEAD), `uncommitted` (staged, unstaged, and nonignored
+untracked paths against HEAD), `ahead` and `ahead_of_recorded` (commits in
+HEAD's ancestry since each base), and `committed_since_recorded` (paths
+changed between the recorded base and HEAD: what `graft_diff` and
+integration see as committed). Path counts can overlap; they are not
+additive. Commits pushed from inside a graft count as published, so `base`
+can reach HEAD while `committed_since_recorded` still counts that work.
+Virtual grafts keep their recorded base and delta-derived changes, with
+null split counts. Integration, diff, Radar, and prune retain their
+existing semantics: they compare against the recorded base.
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |

@@ -556,10 +556,19 @@ fn bare_diff_in_root_summarises_every_live_graft() {
     s.run(&["new", "a"]).success();
     s.run(&["new", "b"]).success();
     std::fs::write(s.path("a").join("README.md"), "hello\nworld\n").unwrap();
+    let out = s.run(&["diff"]).success();
+    let output = out.get_output();
     assert_eq!(
-        s.stdout(&["diff"]),
+        String::from_utf8_lossy(&output.stdout),
         "graft a\n README.md | 1 +\n 1 file changed, 1 insertion(+)\n\ngraft b\n no changes\n"
     );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for name in ["a", "b"] {
+        assert!(
+            stderr.contains(&format!("graft: diff of {name} against recorded base ")),
+            "{stderr}"
+        );
+    }
 }
 
 #[test]
@@ -681,6 +690,83 @@ fn display_base_uses_remote_refs_and_keeps_recorded_base_after_reset() {
     let status: serde_json::Value =
         serde_json::from_str(&s.stdout(&["status", "a", "--json"])).unwrap();
     assert_eq!(status["grafts"][0]["base"], base);
+}
+
+#[test]
+fn pushed_commits_stay_visible_in_status_and_diff_names_its_base() {
+    let s = Setup::new();
+    s.run(&["new", "a"]).success();
+    let a = s.path("a");
+    let base = git_out(&a, &["rev-parse", "HEAD"]).trim().to_owned();
+    std::fs::write(a.join("docs.md"), "docs\n").unwrap();
+    git(&a, &["add", "-A"]);
+    git(&a, &["commit", "-qm", "docs"]);
+    std::fs::write(a.join("README.md"), "more\n").unwrap();
+    git(&a, &["commit", "-qam", "more"]);
+    let head = git_out(&a, &["rev-parse", "HEAD"]).trim().to_owned();
+
+    let text = s.stdout(&["status", "a"]);
+    assert!(
+        text.contains("  HEAD is 2 commits ahead of base\n"),
+        "{text}"
+    );
+    s.run(&["diff", "a"])
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "graft: diff of a against recorded base {}, the base `graft integrate` uses\n",
+            &base[..7]
+        )));
+
+    git(
+        &a,
+        &["update-ref", "refs/remotes/origin/docs-parity", &head],
+    );
+    let status: serde_json::Value =
+        serde_json::from_str(&s.stdout(&["status", "a", "--json"])).unwrap();
+    let view = &status["grafts"][0];
+    assert_eq!(view["base"], head);
+    assert_eq!(view["recorded_base"], base);
+    assert_eq!(view["published_on"], "origin/docs-parity");
+    assert_eq!(view["committed"], 0);
+    assert_eq!(view["ahead"], 0);
+    assert_eq!(view["ahead_of_recorded"], 2);
+    assert_eq!(view["committed_since_recorded"], 2);
+    assert_eq!(view["changes"], serde_json::json!([]));
+
+    let text = s.stdout(&["status", "a"]);
+    for line in [
+        format!(
+            "base {} (recorded {})\n",
+            &head[..7],
+            &base[..7]
+        ),
+        format!(
+            "  base {}: newest commit of HEAD published on origin/docs-parity; status and ls count changes from it\n",
+            &head[..7]
+        ),
+        format!(
+            "  recorded base {}: where the graft started; diff, integrate and materialize compare against it\n",
+            &base[..7]
+        ),
+        "  HEAD is 0 commits ahead of base, 2 commits ahead of recorded base (2 paths committed since it)\n".to_owned(),
+        format!(
+            "  nothing changed since base {}; `graft diff a` still shows 2 paths changed since recorded base {}\n",
+            &head[..7],
+            &base[..7]
+        ),
+    ] {
+        assert!(text.contains(&line), "{line:?} not in {text}");
+    }
+    assert!(!text.contains("advanced by pull"), "{text}");
+
+    let diff = s.run(&["diff", "a"]).success().stderr(predicate::str::contains(format!(
+        "graft: diff of a against recorded base {}, the base `graft integrate` uses; `graft status` counts from base {} (published on origin/docs-parity)\n",
+        &base[..7],
+        &head[..7]
+    )));
+    let diff = String::from_utf8(diff.get_output().stdout.clone()).unwrap();
+    assert!(diff.contains("+++ b/docs.md\n"), "{diff}");
+    assert!(diff.contains("+++ b/README.md\n"), "{diff}");
 }
 
 #[test]

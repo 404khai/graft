@@ -143,6 +143,8 @@ enum Command {
 pub(crate) struct Output {
     pub stdout: String,
     pub warnings: Vec<String>,
+    /// Context printed on stderr, e.g. what `graft diff` compared against.
+    pub notes: Vec<String>,
     /// Printed instead of `stdout` when set (a command's `--json`).
     pub json: Option<serde_json::Value>,
 }
@@ -315,6 +317,9 @@ fn emit(output: Output) -> anyhow::Result<()> {
         let mut stderr = std::io::stderr().lock();
         for warning in &output.warnings {
             let _ = writeln!(stderr, "graft: warning: {warning}");
+        }
+        for note in &output.notes {
+            let _ = writeln!(stderr, "graft: {note}");
         }
     }
     let text = match &output.json {
