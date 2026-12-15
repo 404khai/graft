@@ -843,6 +843,16 @@ impl EffectiveBase {
     }
 }
 
+/// Where a graft's HEAD is: the branch it is on and the commit it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Head {
+    /// The full ref name HEAD points at, e.g. `refs/heads/graft/auth`;
+    /// `None` when HEAD is detached.
+    pub branch: Option<String>,
+    /// The commit HEAD resolves to; `None` when its branch is unborn.
+    pub commit: Option<CommitId>,
+}
+
 /// A commit in a graft that Root's object store does not have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unintegrated {
@@ -888,6 +898,27 @@ impl GraftRepo {
     #[must_use]
     pub fn workdir(&self) -> &Path {
         &self.workdir
+    }
+
+    /// Where the graft's HEAD is: its branch (unless detached) and commit
+    /// (unless unborn).
+    ///
+    /// # Errors
+    ///
+    /// Git reference errors.
+    pub fn head(&self) -> Result<Head> {
+        let head = self
+            .repo
+            .head()
+            .map_err(|e| git_err("reading graft HEAD")(boxed(e)))?;
+        Ok(Head {
+            branch: head.referent_name().map(|n| n.as_bstr().to_string()),
+            commit: head
+                .id()
+                .map(gix::Id::detach)
+                .map(to_commit_id)
+                .transpose()?,
+        })
     }
 
     /// The graft's name if it is registered as a git worktree of Root
