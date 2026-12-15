@@ -393,6 +393,66 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
   },
   {
     "annotations": {
+      "destructiveHint": false,
+      "readOnlyHint": false,
+      "title": "Adopt an existing directory"
+    },
+    "description": "Register a directory that already exists — a git worktree of Root, a checkout made by hand, an agent's scratch copy — as a graft, so graft_status, graft_diff, graft_radar, graft_rebase and graft_integrate work on it where it is. A directory with no repository of its own gets one written into it (a .git directory sharing Root's object store); its files are never moved or rewritten. Refused when the directory is Root, is inside Root or another graft, nests with a live graft's directory, or is a repository unrelated to Root (its commits could not land). Returns JSON {name, path, base, branch, changed, attached_git}.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "dry_run": {
+          "description": "Report what adopting would do without recording anything or writing a .git.",
+          "type": "boolean"
+        },
+        "from": {
+          "description": "The ref the directory's files came from. Defaults to the newest commit it shares with any ref but its own branch (a checkout), or Root's HEAD (no git of its own).",
+          "type": "string"
+        },
+        "name": {
+          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters. Defaults to the directory's own name.",
+          "type": "string"
+        },
+        "path": {
+          "description": "The directory to adopt; it stays where it is.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "graft_adopt"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "readOnlyHint": false,
+      "title": "Continue a landed graft"
+    },
+    "description": "Return a landed graft to live, moved onto the branch it landed on, so a review round lands as fix commits on top of what already landed instead of as a new graft. Its already-landed range is history: when the target has it, the graft's base moves past it and only later changes are its next delta; when it landed on a branch of its own, that whole range is still its delta and graft_integrate rebuilds the branch. Returns JSON {name, target, base, landed, merged, moved, changed}.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "type": "string"
+        },
+        "onto": {
+          "description": "The branch to reopen onto (default: the branch it landed on).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "graft_reopen"
+  },
+  {
+    "annotations": {
       "destructiveHint": true,
       "readOnlyHint": false,
       "title": "Land grafts in Root"
