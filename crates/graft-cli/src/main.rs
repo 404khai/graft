@@ -45,6 +45,12 @@ const DEFAULT_LOG_FILTER: &str = "warn";
 #[command(name = "graft", version, about, propagate_version = true)]
 #[command(arg_required_else_help = true)]
 struct Cli {
+    /// The Root to act on: a path inside its repository (or one of its
+    /// grafts). Defaults to the current directory; from a directory in no
+    /// repository, such as `/workspace` holding `/workspace/repo`, the one
+    /// Root registered below it.
+    #[arg(long, global = true, value_name = "PATH")]
+    root: Option<std::path::PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -67,8 +73,10 @@ enum Command {
     Env(blueprints::EnvArgs),
     /// Show what changed in a graft since its base.
     Status(grafts::StatusArgs),
-    /// Show a graft's changes as a unified diff.
-    Diff(grafts::NameArgs),
+    /// Show a graft's changes as a unified diff (`--stat` for a summary);
+    /// with no name, the graft containing the current directory, else a
+    /// summary of every live graft.
+    Diff(grafts::DiffArgs),
     /// Show a graft's op log: every write, rename and delete, in order.
     Log(grafts::LogArgs),
     /// Remove a graft. Refuses if work would be lost (not on Root or a branch), unless --force.
@@ -115,7 +123,7 @@ enum Command {
     /// Show or stop graftd, the daemon that serves virtual grafts.
     Daemon(daemon::Args),
     /// Serve Graft's tools to an agent over MCP (stdio), for this Root.
-    Mcp(McpArgs),
+    Mcp,
     /// Report platform, filesystem, reflink and FUSE/NFS support.
     Doctor(doctor::Args),
     /// Show what graftd has served: operations, latency, cache, memory.
@@ -128,15 +136,6 @@ enum Command {
     /// Check this Root's stored state: database, op log replay, blobs,
     /// layers and working trees. Read-only.
     Fsck(fsck::Args),
-}
-
-/// Arguments for `graft mcp`.
-#[derive(Debug, clap::Args)]
-struct McpArgs {
-    /// The repository to serve (default: the current directory). MCP
-    /// clients do not all start servers in the project's directory.
-    #[arg(long, value_name = "PATH")]
-    root: Option<std::path::PathBuf>,
 }
 
 /// What a command prints: `stdout` as is, each warning on stderr.
@@ -172,13 +171,22 @@ impl Output {
 pub(crate) struct Environment {
     pub home: Result<GraftHome, GraftError>,
     pub config: Option<Result<Config, GraftError>>,
+    /// The global `--root`, if given.
+    pub root: Option<std::path::PathBuf>,
 }
 
 impl Environment {
-    fn load() -> Self {
+    fn load(root: Option<std::path::PathBuf>) -> Self {
         let home = GraftHome::resolve();
         let config = home.as_ref().ok().map(Config::load);
-        Self { home, config }
+        Self { home, config, root }
+    }
+
+    /// Where to look for the Root: `--root`, else the current directory.
+    pub(crate) fn start(&self) -> &std::path::Path {
+        self.root
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new("."))
     }
 
     /// `$GRAFT_HOME`, for commands that cannot run without a usable home and
@@ -233,7 +241,7 @@ fn request_id() -> graft_core::RequestId {
 
 fn run() -> anyhow::Result<ExitCode> {
     let cli = Cli::parse();
-    let env = Environment::load();
+    let env = Environment::load(cli.root.clone());
     init_logging(env.config.as_ref().and_then(|c| c.as_ref().ok()));
     if let Ok(home) = &env.home {
         graft_core::crash::install_panic_hook(home, "graft", env!("CARGO_PKG_VERSION"));
@@ -254,9 +262,16 @@ fn run() -> anyhow::Result<ExitCode> {
 /// The subcommand to record in telemetry, if any: a public command other
 /// than `telemetry` itself, `exec` (which replaces this process), and the
 /// long-running `mcp` server (whose tool calls are recorded one by one).
-/// Global flags cannot precede it.
+/// A leading global `--root PATH` is skipped.
 fn telemetry_name() -> Option<&'static str> {
-    let given = std::env::args().nth(1)?;
+    let mut args = std::env::args().skip(1);
+    let mut given = args.next()?;
+    if given == "--root" {
+        args.next()?;
+        given = args.next()?;
+    } else if given.starts_with("--root=") {
+        given = args.next()?;
+    }
     KNOWN_COMMANDS.iter().copied().find(|k| *k == given)
 }
 
@@ -383,8 +398,8 @@ fn execute(command: Command, env: &Environment) -> anyhow::Result<ExitCode> {
         Command::Gc(args) => ok(layers::gc(&args, env))?,
         Command::EmptyTrash => ok(grafts::empty_trash(env))?,
         Command::Daemon(args) => ok(daemon::run(&args, env))?,
-        Command::Mcp(args) => {
-            if let Some(root) = &args.root {
+        Command::Mcp => {
+            if let Some(root) = &env.root {
                 std::env::set_current_dir(root)
                     .with_context(|| format!("entering {}", root.display()))?;
             }

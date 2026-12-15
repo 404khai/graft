@@ -2,23 +2,20 @@
 
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
+
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context, bail};
 use graft_core::GraftState;
 use graft_fs::FsBackend;
 
-use crate::grafts::{daemon, find, open_at, parse_name};
+use crate::grafts::{daemon, find, open, parse_name};
 use crate::{Environment, Output, emit};
 
 #[derive(Debug, clap::Args)]
 pub(crate) struct ExecArgs {
     /// The live graft to run in.
     name: String,
-    /// A path inside the registered Root. Defaults to the current directory.
-    #[arg(long, value_name = "PATH")]
-    root: Option<PathBuf>,
     /// The program and its arguments (no shell). Use `graft run` for confinement.
     #[arg(last = true, required = true, value_name = "COMMAND")]
     command: Vec<OsString>,
@@ -26,7 +23,7 @@ pub(crate) struct ExecArgs {
 
 pub(crate) fn exec(args: &ExecArgs, env: &Environment) -> anyhow::Result<ExitCode> {
     let name = parse_name(&args.name)?;
-    let ctx = open_at(env, args.root.as_deref().unwrap_or_else(|| Path::new(".")))?;
+    let ctx = open(env)?;
     let record = find(&ctx.located.store, &name)?;
     if record.state != GraftState::Live {
         bail!(

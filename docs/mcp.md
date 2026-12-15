@@ -40,7 +40,7 @@ object ([ADR 0025](decisions/0025-mcp-errors-for-agents.md)):
 (`mcp-<pid>-<n>`) is the ID the call ran with; graftd's log lines for it
 carry `request=<id>`, so quote it in a bug report ([ADR 0031](decisions/0031-request-ids-and-log-rotation.md)).
 
-Every successful call returns JSON too (except `graft_diff`, a unified diff), described with each tool below;
+Every successful call returns JSON too (except `graft_diff`, a unified diff or diffstat), described with each tool below;
 `graft_list` and `graft_status` start with the `root` and `version` they
 describe, and the server's instructions name them as well. Warnings a command prints (for example a copy fallback on a
 filesystem without reflinks) are a `warnings` list in a JSON result.
@@ -157,11 +157,12 @@ existing semantics: they compare against the recorded base.
 
 ### `graft_diff`
 
-Show a graft's changes as a unified diff. (read-only)
+Show a graft's changes as a unified diff, or with stat: true as a diffstat (lines added and removed per file). (read-only)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `stat` | boolean | no | Show a diffstat instead of the diff. |
 
 ### `graft_run`
 

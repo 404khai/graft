@@ -78,12 +78,15 @@ graft new auth            # a graft checked out at HEAD
 graft exec auth -- git status   # run one command without changing directories
 graft ls                  # name, base, state, changed files, unshared disk
 graft status auth         # what changed since the base
-graft diff auth           # as a unified diff
+graft diff auth           # as a unified diff; --stat for a summary
+graft diff                # in a graft, its diff; in Root, a summary of every live graft
 graft prune auth          # refuses if work would be lost; --force to discard
 ```
 
 From outside the repository, use `graft exec auth --root /path/to/repo --
-git status`. The command starts at the top of the graft, even if its path
+git status`. Every command takes `--root PATH`; from a directory that is
+in no repository (say `/workspace`, holding `/workspace/repo`), graft uses
+the one Root registered below it, and lists them if there are several. The command starts at the top of the graft, even if its path
 contains spaces, and its exit status is returned unchanged. Arguments
 after `--` are passed directly, without a shell. Like changing directories,
 `graft exec` does not restrict writes; use `graft run` to confine an agent.

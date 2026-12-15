@@ -305,6 +305,8 @@ Diagnostics (ADR 0030, `feat/diagnostics-report`): `graft doctor --json`; `graft
 
 Landlock warnings name only missing required write rights, using the kernel ABI reported by the landlock crate. ABI 3 and newer no longer warn merely because optional newer rights are unavailable.
 
+Follow-up from the Planx field report: `graft diff --stat` prints a git-style diffstat (`stat` on `graft_diff` over MCP); a bare `graft diff` uses the graft containing the current directory, else summarises every live graft. A global `--root PATH` selects the Root for any command (replacing the `exec` and `mcp` flags of the same name, which keep working), and from a directory in no repository graft uses the one registered Root below it or lists the candidates. Tests: `diff_stat_summarises_a_graft`, `bare_diff_uses_the_graft_it_runs_in`, `bare_diff_in_root_summarises_every_live_graft`, `a_parent_directory_finds_the_one_root_below_it`, `a_parent_directory_with_several_roots_lists_them`, `a_directory_with_no_root_below_it_is_still_not_a_repository`.
+
 `graft diff` patches preserve added/deleted file modes and empty-side hunk offsets; a git-apply round-trip covers regular files, executables, symlinks and empty files.
 
 Status: in review (`chore/first-release`, ADR 0020). Chunk-level copy-up is not done: no measurement shows whole-file copy-up as a cost (it stays with the deferred performance work). Licensed MIT, the maintainer's choice.

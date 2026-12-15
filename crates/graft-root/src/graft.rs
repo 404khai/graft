@@ -1453,7 +1453,6 @@ pub fn unified_diff(diff: &FileDiff) -> String {
     if old.is_empty() && new.is_empty() {
         return out;
     }
-    let binary = |d: &[u8]| d[..d.len().min(8000)].contains(&0);
     let (a, b) = (
         if diff.old.is_some() {
             format!("a/{path}")
@@ -1466,7 +1465,7 @@ pub fn unified_diff(diff: &FileDiff) -> String {
             "/dev/null".to_owned()
         },
     );
-    if binary(old) || binary(new) {
+    if is_binary(old) || is_binary(new) {
         let _ = writeln!(out, "Binary files {a} and {b} differ");
         return out;
     }
@@ -1482,6 +1481,28 @@ pub fn unified_diff(diff: &FileDiff) -> String {
         }
     }
     out
+}
+
+/// Lines added and removed by `diff`, as `git diff --stat` counts them;
+/// `None` for a binary file.
+#[must_use]
+pub fn diff_stat(diff: &FileDiff) -> Option<(u32, u32)> {
+    use gix::diff::blob::{Algorithm, Diff, InternedInput};
+
+    let old = diff.old.as_deref().unwrap_or_default();
+    let new = diff.new.as_deref().unwrap_or_default();
+    if is_binary(old) || is_binary(new) {
+        return None;
+    }
+    let input = InternedInput::new(old, new);
+    let mut d = Diff::compute(Algorithm::Histogram, &input);
+    d.postprocess_lines(&input);
+    Some((d.count_additions(), d.count_removals()))
+}
+
+/// Whether `data` looks binary to git: a NUL in its first 8000 bytes.
+fn is_binary(data: &[u8]) -> bool {
+    data[..data.len().min(8000)].contains(&0)
 }
 
 /// Creates the git directory of a virtual graft at `git_dir` (ADR 0008): the

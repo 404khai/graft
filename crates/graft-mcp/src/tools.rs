@@ -165,10 +165,13 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_diff",
             "Diff a graft",
-            "Show a graft's changes as a unified diff.",
+            "Show a graft's changes as a unified diff, or with stat: true as a diffstat (lines added and removed per file).",
             json!({
                 "type": "object",
-                "properties": {"name": {"type": "string", "description": NAME}},
+                "properties": {
+                    "name": {"type": "string", "description": NAME},
+                    "stat": {"type": "boolean", "description": "Show a diffstat instead of the diff."}
+                },
                 "required": ["name"],
                 "additionalProperties": false
             }),
@@ -508,7 +511,12 @@ pub fn invocation(name: &str, args: &JsonObject) -> Result<Invocation, String> {
             a.extend(["status".to_owned(), "--json".to_owned()]);
             a.extend(word(args, "name")?);
         }
-        "graft_diff" => a.extend(["diff".to_owned(), required(args, "name")?]),
+        "graft_diff" => {
+            a.extend(["diff".to_owned(), required(args, "name")?]);
+            if flag(args, "stat")? {
+                a.push("--stat".to_owned());
+            }
+        }
         "graft_run" => {
             a.extend(["run".to_owned(), required(args, "name")?]);
             if args.contains_key("write") {

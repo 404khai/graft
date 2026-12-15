@@ -441,7 +441,7 @@ pub(crate) struct TrustArgs {
 /// Approves the layer commands and sandbox write paths in `graft.toml`.
 pub(crate) fn trust(args: &TrustArgs, env: &Environment) -> anyhow::Result<Output> {
     let home = env.require_home()?;
-    let mut located = graft_store::registry::locate(home, Path::new("."))?;
+    let mut located = graft_store::registry::locate(home, env.start())?;
     let rev = args.from.as_deref().unwrap_or("HEAD");
     let base = located.repo.resolve_commit(rev)?;
     let Some(specs) = layers_at(&located.repo, &base)? else {
@@ -531,7 +531,7 @@ pub(crate) struct GcArgs {
 /// Removes layers no graft references, and leftovers of interrupted builds.
 pub(crate) fn gc(args: &GcArgs, env: &Environment) -> anyhow::Result<Output> {
     let home = env.require_home()?;
-    let mut located = graft_store::registry::locate(home, Path::new("."))?;
+    let mut located = graft_store::registry::locate(home, env.start())?;
     let cache = LayerCache::new(home.root_dir(&located.record.id).join("layers"));
     let store = &mut located.store;
 

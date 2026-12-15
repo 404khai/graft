@@ -11,7 +11,7 @@ use anyhow::{Context, bail};
 use graft_core::{BackendKind, CommitId, GraftHome, GraftName, GraftState};
 use graft_daemon::Client;
 use graft_fs::{FsBackend, GraftSpec, ReflinkBackend, human_bytes};
-use graft_root::graft::{EffectiveBase, GraftRepo, unified_diff};
+use graft_root::graft::{EffectiveBase, GraftRepo, diff_stat, unified_diff};
 use graft_root::layer::LayerCache;
 use graft_root::worktree::{BranchOutcome, BranchPolicy, Layout};
 use graft_store::registry::{Located, locate};
@@ -117,6 +117,19 @@ pub(crate) struct NameArgs {
     name: String,
 }
 
+/// Arguments for `graft diff`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct DiffArgs {
+    /// The graft's name. Defaults to the graft containing the current
+    /// directory; outside a graft, summarises every live graft as
+    /// `--stat` does.
+    name: Option<String>,
+    /// Show a diffstat instead of the diff: lines added and removed per
+    /// file, as `git diff --stat` does.
+    #[arg(long)]
+    stat: bool,
+}
+
 /// Arguments for `graft path`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct PathArgs {
@@ -191,7 +204,7 @@ pub(crate) struct Ctx {
 }
 
 pub(crate) fn open(env: &Environment) -> anyhow::Result<Ctx> {
-    open_at(env, Path::new("."))
+    open_at(env, env.start())
 }
 
 pub(crate) fn open_at(env: &Environment, start: &Path) -> anyhow::Result<Ctx> {
@@ -1269,41 +1282,141 @@ pub(crate) fn status(args: &StatusArgs, env: &Environment) -> anyhow::Result<Out
     }))
 }
 
-/// Prints a unified diff of a graft against its base.
-pub(crate) fn diff(args: &NameArgs, env: &Environment) -> anyhow::Result<Output> {
-    let name = parse_name(&args.name)?;
-    let ctx = open(env)?;
-    let Ctx {
-        home,
-        located,
-        backend,
-        ..
-    } = &ctx;
-    let record = find(&located.store, &name)?;
+/// The changes in one graft against its base, with contents.
+fn file_diffs(
+    ctx: &Ctx,
+    record: &GraftRecord,
+    out: &mut Output,
+) -> anyhow::Result<Vec<graft_root::graft::FileDiff>> {
+    let path = ctx.backend.path(&record.name);
     if record.backend.is_virtual() {
-        let mut out = Output::default();
-        daemon(home, &mut out)?;
-        let root_dir = home.root_dir(&located.record.id);
-        let diffs = crate::virtual_grafts::diffs(
-            home,
-            located,
-            &root_dir,
-            &backend.path(&name),
-            &record,
+        return crate::virtual_grafts::diffs(
+            &ctx.home,
+            &ctx.located,
+            &ctx.root_dir(),
+            &path,
+            record,
             &mut out.warnings,
-        )?;
-        out.stdout = diffs.iter().map(unified_diff).collect();
-        note_diff_base(&ctx, &record, &mut out);
+        );
+    }
+    Ok(GraftRepo::open(&path)?.diff_since(&record.base_commit)?)
+}
+
+/// `diffs` as `git diff --stat` shows them: one line per file, then a
+/// summary.
+fn diffstat(diffs: &[graft_root::graft::FileDiff]) -> String {
+    const BAR: usize = 50;
+    let rows: Vec<_> = diffs
+        .iter()
+        .map(|d| (d.change.path.display().to_string(), diff_stat(d)))
+        .collect();
+    let width = rows
+        .iter()
+        .map(|(p, _)| p.chars().count())
+        .max()
+        .unwrap_or(0);
+    let total = |c: Option<(u32, u32)>| c.map_or(0, |(a, r)| u64::from(a) + u64::from(r));
+    let most = rows.iter().map(|(_, c)| total(*c)).max().unwrap_or(0);
+    let binary = rows.iter().any(|(_, c)| c.is_none());
+    let digits = most.to_string().len().max(if binary { 3 } else { 1 });
+    let (mut added, mut removed) = (0u64, 0u64);
+    let mut text = String::new();
+    for (path, counts) in &rows {
+        let Some((a, r)) = *counts else {
+            let _ = writeln!(text, " {path:<width$} | {:>digits$}", "Bin");
+            continue;
+        };
+        added += u64::from(a);
+        removed += u64::from(r);
+        let sum = u64::from(a) + u64::from(r);
+        let scale = |n: u32| -> usize {
+            let n = u64::from(n);
+            let scaled = if most > BAR as u64 {
+                (n * BAR as u64).div_ceil(most)
+            } else {
+                n
+            };
+            usize::try_from(scaled).unwrap_or(BAR)
+        };
+        let _ = writeln!(
+            text,
+            " {path:<width$} | {sum:>digits$} {}{}",
+            "+".repeat(scale(a)),
+            "-".repeat(scale(r))
+        );
+    }
+    let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let _ = write!(
+        text,
+        " {} changed",
+        plural(rows.len() as u64, "file", "files")
+    );
+    if added > 0 || removed == 0 {
+        let _ = write!(text, ", {}(+)", plural(added, "insertion", "insertions"));
+    }
+    if removed > 0 || added == 0 {
+        let _ = write!(text, ", {}(-)", plural(removed, "deletion", "deletions"));
+    }
+    text.push('\n');
+    text
+}
+
+/// Prints a unified diff (or a diffstat) of a graft against its base; with
+/// no graft named or found from the current directory, a diffstat of every
+/// live graft.
+pub(crate) fn diff(args: &DiffArgs, env: &Environment) -> anyhow::Result<Output> {
+    let ctx = open(env)?;
+    let name = match &args.name {
+        Some(n) => Some(parse_name(n)?),
+        None => ctx.located.inside_graft.clone(),
+    };
+    let mut out = Output::default();
+    let records = match &name {
+        Some(name) => vec![find(&ctx.located.store, name)?],
+        None => ctx
+            .located
+            .store
+            .grafts()?
+            .into_iter()
+            .filter(|g| g.state == GraftState::Live)
+            .collect(),
+    };
+    if records.iter().any(|g| g.backend.is_virtual()) {
+        daemon(&ctx.home, &mut out)?;
+    }
+    if name.is_some() {
+        let diffs = file_diffs(&ctx, &records[0], &mut out)?;
+        out.stdout = if args.stat {
+            if diffs.is_empty() {
+                String::new()
+            } else {
+                diffstat(&diffs)
+            }
+        } else {
+            diffs.iter().map(unified_diff).collect()
+        };
+        note_diff_base(&ctx, &records[0], &mut out);
         return Ok(out);
     }
-    let graft = GraftRepo::open(&backend.path(&name))?;
-    let text: String = graft
-        .diff_since(&record.base_commit)?
-        .iter()
-        .map(unified_diff)
-        .collect();
-    let mut out = Output::stdout(text);
-    note_diff_base(&ctx, &record, &mut out);
+    if records.is_empty() {
+        out.stdout.push_str("No live grafts.\n");
+        return Ok(out);
+    }
+    for (i, record) in records.iter().enumerate() {
+        if i > 0 {
+            out.stdout.push('\n');
+        }
+        let _ = writeln!(out.stdout, "graft {}", record.name);
+        match file_diffs(&ctx, record, &mut out) {
+            Ok(diffs) if diffs.is_empty() => out.stdout.push_str(" no changes\n"),
+            Ok(diffs) => out.stdout.push_str(&diffstat(&diffs)),
+            Err(e) => {
+                let _ = writeln!(out.stdout, " cannot diff: {e:#}");
+                continue;
+            }
+        }
+        note_diff_base(&ctx, record, &mut out);
+    }
     Ok(out)
 }
 

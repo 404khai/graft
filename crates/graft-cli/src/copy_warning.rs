@@ -131,7 +131,14 @@ mod tests {
             Ok(graft_core::Config::parse(&format!("[fs]\ncopy_warning = \"{m}\"\n")).unwrap())
         });
         let home = graft_core::GraftHome::from_path(dir.path());
-        (dir, Environment { home, config })
+        (
+            dir,
+            Environment {
+                home,
+                config,
+                root: None,
+            },
+        )
     }
 
     #[test]
