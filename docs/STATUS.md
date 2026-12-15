@@ -21,6 +21,12 @@ base is for, commits ahead of each base, and paths committed since the
 recorded base, so work pushed from a graft stays visible; diff says on
 stderr which base it compares against (Planx wave 3).
 
+`graft radar --forecast [GRAFTS]...` replays a set of grafts onto the
+target's head in memory with integrate's merger and reports each pair whose
+changes would conflict, plus any that conflict with Root, without a
+scratch checkout, a `[radar] test` or `graft trust` (Andre/CAPY-1 report).
+`graft_radar` takes `forecast`/`names` for the same answer over MCP.
+
 Integrate applies the target's filter attributes, not the graft's, when it
 replays commits and applies pending or squashed changes, so a target that
 removed a filter lands the graft's clean contents.

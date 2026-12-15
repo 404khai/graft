@@ -26,11 +26,21 @@ use crate::{Environment, Output};
 
 /// Arguments for `graft radar`.
 #[derive(Debug, clap::Args)]
+#[allow(clippy::struct_excessive_bools)] // independent command-line flags
 pub(crate) struct RadarArgs {
     /// Run the behaviour checks (speculative merges with the `[radar] test`
     /// command) for every overlapping pair before printing.
     #[arg(long)]
     check: bool,
+    /// Forecast merge conflicts: replay these grafts (default: every live
+    /// one) onto the target's head in memory, in the order given, and
+    /// report each pair whose changes would conflict, naming the paths.
+    /// Needs no `[radar] test`, and writes nothing.
+    #[arg(long, conflicts_with_all = ["check", "watch"])]
+    forecast: bool,
+    /// The grafts to forecast, in landing order (with --forecast).
+    #[arg(value_name = "GRAFT", requires = "forecast")]
+    names: Vec<String>,
     /// Keep watching: print overlaps as they appear (`+`) and go (`-`),
     /// running behaviour checks in the background.
     #[arg(long)]
@@ -45,12 +55,12 @@ pub(crate) struct RadarArgs {
 
 /// One row of the report.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
-struct Row {
-    level: Level,
-    grafts: [String; 2],
-    path: Option<PathBuf>,
-    symbols: Vec<String>,
-    detail: String,
+pub(crate) struct Row {
+    pub(crate) level: Level,
+    pub(crate) grafts: [String; 2],
+    pub(crate) path: Option<PathBuf>,
+    pub(crate) symbols: Vec<String>,
+    pub(crate) detail: String,
 }
 
 /// A whole report: rows, highest level first, and notes.
@@ -577,7 +587,7 @@ fn report(ctx: &mut Ctx, run: bool, out: &mut Output) -> anyhow::Result<Report> 
     })
 }
 
-fn row_text(r: &Row) -> String {
+pub(crate) fn row_text(r: &Row) -> String {
     let path = r
         .path
         .as_ref()
@@ -659,6 +669,10 @@ pub(crate) fn overlaps_involving(
 pub(crate) fn radar(args: &RadarArgs, env: &Environment) -> anyhow::Result<Output> {
     let mut ctx = open(env)?;
     let mut out = Output::default();
+    if args.forecast {
+        crate::forecast::run(&mut ctx, &args.names, args.json, &mut out)?;
+        return Ok(out);
+    }
     if !args.watch {
         let r = report(&mut ctx, args.check, &mut out)?;
         out.stdout = print_report(&r, args.json)?;

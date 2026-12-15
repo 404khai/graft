@@ -154,7 +154,9 @@ export (tree-sitter: Rust, TypeScript, Python, Go), and with a `[radar]
 test` command it merges overlapping grafts in scratch checkouts and reports
 tests that fail only when combined (`graft init --radar` writes one for
 Cargo, Go, npm/pnpm/yarn/bun and pytest projects). `graft radar --watch`
-keeps it current.
+keeps it current. Before integrating a batch, `graft radar --forecast a b c`
+merges the set onto the target's head in memory, in that order, and names
+every file that would conflict — between two grafts, or with Root.
 
 Land finished grafts as ordinary git history: `graft integrate a b` merges
 each graft onto the target's head in a scratch checkout (line merge, then

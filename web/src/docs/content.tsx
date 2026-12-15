@@ -181,6 +181,7 @@ graft rewind auth before-refactor     # go back; prints how to undo it`}</Code>
                 ["graft run <name> -- <cmd>", "Run a command confined to the graft."],
                 ["graft env <name>", "Print the graft's resolved environment."],
                 ["graft radar [--watch]", "Overlapping work across live grafts."],
+                ["graft radar --forecast a b", "Which of these would conflict if integrated."],
                 ["graft plan <task.md> [--apply]", "Split a task into grafts along the dependency graph."],
               ].map(([c, d]) => (
                 <tr key={c}><td><code>{c}</code></td><td>{d}</td></tr>
@@ -278,6 +279,24 @@ build = "npm ci"`}</Code>
             </p>
             <Code>{`graft radar           # overlaps by severity
 graft radar --watch   # keep it current`}</Code>
+          </>
+        ),
+      },
+      {
+        title: "Forecast a batch",
+        body: (
+          <>
+            <p>
+              Path and symbol overlaps are guesses; before integrating a batch,{" "}
+              <code>graft radar --forecast a b c</code> merges that set onto the target's head in
+              memory, in the order given, with the same line-then-Mergiraf merge integrate uses, and
+              names every file that would conflict — between two grafts, or with Root if Root has
+              moved. It needs no <code>[radar] test</code> or <code>graft trust</code>, writes
+              nothing, and answers in about the time a plain scan takes.
+            </p>
+            <Code>{`graft radar --forecast            # every live graft, by name
+graft radar --forecast a b c      # this order
+graft radar --forecast --json     # {target, order, conflicts, overlaps}`}</Code>
           </>
         ),
       },

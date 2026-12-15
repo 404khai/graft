@@ -244,12 +244,14 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_radar",
             "Find overlapping work",
-            "Overlaps between live grafts, as JSON: same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour). To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all).",
+            "Overlaps between live grafts, as JSON: same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour). With forecast: true, instead merge a set of grafts onto the target's head in memory, in the order given, and report every file whose changes two of them (or Root and one of them) would have to resolve by hand before integrate: JSON {target, order, conflicts, overlaps, notes}. To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all).",
             json!({
                 "type": "object",
                 "properties": {
                     "graft": {"type": "string", "description": "Only overlaps involving this graft."},
-                    "check": {"type": "boolean", "description": "Run the behaviour checks (speculative merges with the [radar] test) first."}
+                    "check": {"type": "boolean", "description": "Run the behaviour checks (speculative merges with the [radar] test) first."},
+                    "forecast": {"type": "boolean", "description": "Forecast merge conflicts across names (default: every live graft) instead of listing overlaps."},
+                    "names": {"type": "array", "items": {"type": "string"}, "description": "Grafts to forecast, in the order they would land."}
                 },
                 "additionalProperties": false
             }),
@@ -563,6 +565,15 @@ pub fn invocation(name: &str, args: &JsonObject) -> Result<Invocation, String> {
             if flag(args, "check")? {
                 a.push("--check".to_owned());
             }
+            if flag(args, "forecast")? {
+                a.push("--forecast".to_owned());
+                match args.get("names") {
+                    None | Some(Value::Null) => {}
+                    Some(_) => a.extend(strings(args, "names")?),
+                }
+            } else if args.get("names").is_some_and(|v| !v.is_null()) {
+                return Err("graft_radar takes names only with forecast: true".to_owned());
+            }
             inv.radar_filter = word(args, "graft")?;
         }
         "graft_integrate" => integrate(args, a)?,
@@ -613,6 +624,27 @@ mod tests {
             .map(|t| serde_json::to_value(t).unwrap())
             .collect();
         insta::assert_snapshot!(serde_json::to_string_pretty(&all).unwrap());
+    }
+
+    #[test]
+    fn radar_forecast_arguments() {
+        assert_eq!(
+            call(
+                "graft_radar",
+                json!({"forecast": true, "names": ["a", "b"]})
+            )
+            .unwrap(),
+            ["radar", "--json", "--forecast", "a", "b"]
+        );
+        assert_eq!(
+            call("graft_radar", json!({"forecast": true})).unwrap(),
+            ["radar", "--json", "--forecast"]
+        );
+        assert!(
+            call("graft_radar", json!({"names": ["a"]}))
+                .unwrap_err()
+                .contains("only with forecast")
+        );
     }
 
     #[test]
