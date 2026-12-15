@@ -20,6 +20,35 @@ pub struct CloneReport {
     pub fallback: Option<String>,
 }
 
+/// What a [`ReflinkCloner`] is about to copy instead of reflinking, told
+/// as soon as it knows (see [`ReflinkCloner::notify`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CopyNotice<'a> {
+    /// Why it copies.
+    pub reason: &'a str,
+    /// Files it was asked to clone.
+    pub files: u64,
+    /// Their total size in bytes (approximate for a graft's checkout).
+    pub bytes: u64,
+}
+
+/// A callback for [`CopyNotice`]s, shared by every cloner it is given to.
+#[derive(Clone)]
+pub struct CopyNotifier(std::sync::Arc<dyn Fn(&CopyNotice<'_>) + Send + Sync>);
+
+impl CopyNotifier {
+    /// A notifier calling `f`.
+    pub fn new(f: impl Fn(&CopyNotice<'_>) + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+}
+
+impl std::fmt::Debug for CopyNotifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CopyNotifier")
+    }
+}
+
 /// Creates files as reflinks of their source. If the filesystem cannot
 /// reflink, it switches to plain copies for the rest of its life and
 /// records why, so callers can warn once.
@@ -29,6 +58,10 @@ pub struct ReflinkCloner {
     reflinked: AtomicU64,
     copied: AtomicU64,
     fallback: Mutex<Option<String>>,
+    /// Files and bytes from [`FileCloner::will_clone`].
+    planned: Mutex<Option<(u64, u64)>>,
+    notify: Option<CopyNotifier>,
+    notified: AtomicBool,
 }
 
 impl ReflinkCloner {
@@ -47,13 +80,51 @@ impl ReflinkCloner {
         cloner
     }
 
+    /// Tells `notifier` once, as soon as this cloner knows it will copy
+    /// and how much (when [`FileCloner::will_clone`] has been called and
+    /// reflinks failed or were never possible), before the copying starts.
+    #[must_use]
+    pub fn notify(mut self, notifier: CopyNotifier) -> Self {
+        self.notify = Some(notifier);
+        self
+    }
+
     fn fall_back(&self, reason: String) {
         self.copy_only.store(true, Ordering::Relaxed);
-        let mut slot = self
-            .fallback
+        self.fallback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get_or_insert(reason);
+        self.tell();
+    }
+
+    /// Calls the [`ReflinkCloner::notify`] callback the first time both
+    /// the fallback reason and the planned work are known.
+    fn tell(&self) {
+        let Some(notify) = &self.notify else {
+            return;
+        };
+        let planned = *self
+            .planned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        slot.get_or_insert(reason);
+        let Some((files, bytes)) = planned else {
+            return;
+        };
+        let fallback = self
+            .fallback
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(reason) = fallback
+            && !self.notified.swap(true, Ordering::Relaxed)
+        {
+            (notify.0)(&CopyNotice {
+                reason: &reason,
+                files,
+                bytes,
+            });
+        }
     }
 
     /// What has been done so far.
@@ -85,6 +156,14 @@ fn copy_new(src: &Path, dst: &Path) -> io::Result<()> {
 }
 
 impl FileCloner for ReflinkCloner {
+    fn will_clone(&self, files: u64, bytes: u64) {
+        *self
+            .planned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((files, bytes));
+        self.tell();
+    }
+
     fn clone_file(&self, src: &Path, dst: &Path) -> io::Result<()> {
         if !self.copy_only.load(Ordering::Relaxed) {
             match sys::reflink(src, dst) {
@@ -134,6 +213,7 @@ pub fn clone_tree(src: &Path, dst: &Path, cloner: &dyn FileCloner) -> io::Result
     plan.dirs.push((dst.to_owned(), meta.permissions()));
     std::fs::create_dir(dst)?;
     walk(src, dst, &mut plan)?;
+    cloner.will_clone(plan.files.len() as u64, plan.bytes);
     clone_files(&plan.files, cloner)?;
     // Deepest first, so a read-only parent is locked only after its
     // children are complete.
@@ -150,6 +230,8 @@ struct Plan {
     dirs: Vec<(PathBuf, std::fs::Permissions)>,
     /// Regular files to clone: (source, destination).
     files: Vec<(PathBuf, PathBuf)>,
+    /// Total size of `files`.
+    bytes: u64,
 }
 
 /// Creates `dst`'s subdirectories and symlinks from `src`, and lists its
@@ -167,6 +249,7 @@ fn walk(src: &Path, dst: &Path, plan: &mut Plan) -> io::Result<()> {
             ));
             walk(&entry.path(), &to, plan)?;
         } else if kind.is_file() {
+            plan.bytes += entry.metadata()?.len();
             plan.files.push((entry.path(), to));
         } else if kind.is_symlink() {
             #[cfg(unix)]
@@ -311,6 +394,56 @@ mod tests {
         let report = cloner.report();
         assert_eq!((report.reflinked, report.copied), (0, 2));
         assert_eq!(report.fallback.as_deref(), Some("different filesystems"));
+    }
+
+    type Seen = std::sync::Arc<Mutex<Vec<(String, u64, u64)>>>;
+
+    /// Records every notice a cloner gives.
+    fn recording() -> (Seen, CopyNotifier) {
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        let notifier = CopyNotifier::new(move |n: &CopyNotice<'_>| {
+            sink.lock()
+                .unwrap()
+                .push((n.reason.to_owned(), n.files, n.bytes));
+        });
+        (seen, notifier)
+    }
+
+    #[test]
+    fn copy_only_notifies_once_with_the_planned_cost_before_copying() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::create_dir_all(src.join("d")).unwrap();
+        std::fs::write(src.join("a"), b"12345").unwrap();
+        std::fs::write(src.join("d/b"), b"678").unwrap();
+        let (seen, notify) = recording();
+        let cloner = ReflinkCloner::copy_only("different filesystems").notify(notify);
+        assert!(seen.lock().unwrap().is_empty(), "nothing is known yet");
+        clone_tree(&src, &tmp.path().join("dst"), &cloner).unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("different filesystems".to_owned(), 2, 8)]
+        );
+        cloner.will_clone(5, 50);
+        assert_eq!(seen.lock().unwrap().len(), 1, "told only once");
+    }
+
+    #[test]
+    fn a_fallback_found_while_cloning_notifies_with_the_planned_cost() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        std::fs::write(&src, b"data").unwrap();
+        let (seen, notify) = recording();
+        let cloner = ReflinkCloner::new().notify(notify);
+        cloner.will_clone(3, 12);
+        assert!(seen.lock().unwrap().is_empty(), "reflinks may still work");
+        cloner.fall_back("ext4 does not support reflinks".to_owned());
+        cloner.clone_file(&src, &tmp.path().join("a")).unwrap();
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![("ext4 does not support reflinks".to_owned(), 3, 12)]
+        );
     }
 
     #[test]

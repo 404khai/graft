@@ -7,6 +7,7 @@
 
 mod agent;
 mod blueprints;
+mod copy_warning;
 mod daemon;
 mod diagnostics;
 mod doctor;

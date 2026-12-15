@@ -50,7 +50,7 @@ pub use changes::{
     ChangesError, RebasedFile, layer_mounts, rebase_ops, replayed_delta, virtual_changes,
     virtual_diffs, virtual_disk_usage, without_ignored,
 };
-pub use clone::{CloneReport, ReflinkCloner, clone_tree};
+pub use clone::{CloneReport, CopyNotice, CopyNotifier, ReflinkCloner, clone_tree};
 pub use fstype::{FsType, available_bytes, filesystem_type, same_filesystem};
 pub use reflink::{REFLINK_MECHANISM, probe_reflink};
 pub use usage::{human_bytes, unshared_bytes};

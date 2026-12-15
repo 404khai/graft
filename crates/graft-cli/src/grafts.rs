@@ -17,6 +17,7 @@ use graft_root::worktree::{BranchOutcome, BranchPolicy, Layout};
 use graft_store::registry::{Located, locate};
 use graft_store::{GraftRecord, Store};
 
+use crate::copy_warning::Gate;
 use crate::{Environment, Output};
 use crate::{layers, timing};
 
@@ -457,11 +458,13 @@ fn register_reflink(
 /// Creates a reflink graft: a real working tree (ADR 0003).
 fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::Result<Output> {
     let Ctx {
+        home,
         mut located,
         backend,
         layers: cache,
-        ..
     } = open(env)?;
+    let gate = Gate::new(env, &home.root_dir(&located.record.id));
+    let backend = backend.notify_copies(gate.notifier(None));
     let rev = args.from.as_deref().unwrap_or("HEAD");
     let base = located.repo.resolve_commit(rev)?;
     let blueprint = blueprint_for(args, &located, &base)?;
@@ -501,11 +504,11 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
                 &report.path,
                 name,
                 record.id,
-                true,
+                Some(&gate),
                 args.build_output(),
             )?;
             let cloned = timing::time("clone ignored", || {
-                clone_ignored(&located.record.path, &report.path, &seeds)
+                clone_ignored(&located.record.path, &report.path, &seeds, &gate)
             })?;
             Ok((report, applied, cloned))
         });
@@ -535,13 +538,7 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
         report.clone.reflinked, report.clone.copied, c.written
     );
     report_layers(&applied, &mut out);
-    report_cloned(&cloned, report.clone.fallback.is_some(), &mut out);
-    if let Some(reason) = &report.clone.fallback {
-        out.warnings.push(format!(
-            "copied {} files instead of reflinking them: {reason}. This graft uses its full size on disk.",
-            report.clone.copied
-        ));
-    }
+    report_cloned(&cloned, &mut out);
     if !c.collisions.is_empty() {
         let shown: Vec<_> = c.collisions.iter().take(5).map(String::as_str).collect();
         out.warnings.push(format!(
@@ -557,7 +554,7 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
     }
     Ok(out.json_if(args.json, || {
         let mut v = created_json(name, &report.path, &base, BackendKind::Reflink, &applied);
-        v["cloned"] = cloned_json(&cloned);
+        add_tree_json(&mut v, &report.clone, &cloned);
         v
     }))
 }
@@ -567,12 +564,11 @@ struct Cloned {
     path: std::path::PathBuf,
     reflinked: u64,
     copied: u64,
-    fallback: Option<String>,
 }
 
-/// One line per cloned directory, and a warning for one that was copied
-/// (unless the whole tree was, which has its own warning).
-fn report_cloned(cloned: &[Cloned], tree_copied: bool, out: &mut Output) {
+/// One line per cloned directory. A copied one was warned about as the
+/// copy started ([`Gate::notifier`]).
+fn report_cloned(cloned: &[Cloned], out: &mut Output) {
     for c in cloned {
         let _ = writeln!(
             out.stdout,
@@ -581,13 +577,15 @@ fn report_cloned(cloned: &[Cloned], tree_copied: bool, out: &mut Output) {
             c.reflinked,
             c.copied
         );
-        if !tree_copied && let Some(reason) = &c.fallback {
-            out.warnings.push(format!(
-                "copied {} instead of reflinking it: {reason}. It uses its full size on disk.",
-                c.path.display()
-            ));
-        }
     }
+}
+
+/// Adds a reflink graft's tree counts and cloned directories to its
+/// `graft new --json` object.
+fn add_tree_json(v: &mut serde_json::Value, clone: &graft_fs::CloneReport, cloned: &[Cloned]) {
+    v["reflinked"] = clone.reflinked.into();
+    v["copied"] = clone.copied.into();
+    v["cloned"] = cloned_json(cloned);
 }
 
 fn cloned_json(cloned: &[Cloned]) -> serde_json::Value {
@@ -659,6 +657,7 @@ fn clone_ignored(
     root: &Path,
     graft: &Path,
     paths: &[std::path::PathBuf],
+    gate: &Gate,
 ) -> anyhow::Result<Vec<Cloned>> {
     let mut out = Vec::new();
     for p in paths {
@@ -670,7 +669,8 @@ fn clone_ignored(
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("creating {}", parent.display()))?;
         }
-        let cloner = graft_fs::ReflinkCloner::new();
+        let cloner =
+            graft_fs::ReflinkCloner::new().notify(gate.notifier(Some(p.display().to_string())));
         graft_fs::clone_tree(&root.join(p), &dst, &cloner)
             .with_context(|| format!("cloning {} from Root", p.display()))?;
         let r = cloner.report();
@@ -678,7 +678,6 @@ fn clone_ignored(
             path: p.clone(),
             reflinked: r.reflinked,
             copied: r.copied,
-            fallback: r.fallback,
         });
     }
     Ok(out)
@@ -740,7 +739,7 @@ fn new_virtual(
                 &scratch.path,
                 name,
                 record.id,
-                false,
+                None,
                 args.build_output(),
             );
             timing::time("remove scratch tree", || builder.prune(name, record.id))?;
@@ -753,7 +752,7 @@ fn new_virtual(
                 &backend.path(name),
                 name,
                 record.id,
-                false,
+                None,
                 args.build_output(),
             )?
         };
@@ -833,12 +832,6 @@ fn report_layers(applied: &[layers::Applied], out: &mut Output) {
             layer.path.display(),
             &layer.key.to_string()[..12]
         );
-        if let Some(reason) = &layer.copied_reason {
-            out.warnings.push(format!(
-                "layer {} was copied instead of reflinked: {reason}",
-                layer.path.display()
-            ));
-        }
     }
 }
 
