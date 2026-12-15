@@ -254,6 +254,19 @@ fn simulate(
                     }
                     continue;
                 }
+                Merged::Kept { contents, side } => {
+                    versions.insert(path.clone(), Some(contents));
+                    notes.insert(format!(
+                        "{}: {}; {}",
+                        candidate.graft,
+                        detail(side.describe(), label, &candidate.graft),
+                        match side {
+                            graft_integrate::DeletedIn::Graft => "the deletion would not land",
+                            graft_integrate::DeletedIn::Root => "the file would come back",
+                        }
+                    ));
+                    continue;
+                }
                 Merged::Conflict { reason, .. } => reason,
             };
             // Blame the graft whose own version of the file collides with
@@ -446,20 +459,20 @@ mod tests {
     }
 
     #[test]
-    fn deleting_what_another_changed_conflicts() {
-        let (rows, _) = forecast(&[
+    fn deleting_what_another_changed_is_a_note_not_a_conflict() {
+        let (rows, notes) = forecast(&[
             candidate(
                 "a",
                 vec![edit("lib", ChangeKind::Deleted, Some(BASE), None)],
             ),
             candidate("b", vec![modified("lib", "ONE\ntwo\nthree\nfour\nfive\n")]),
         ]);
-        let found = summary(&rows);
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert_eq!(found[0].0, "a+b");
+        assert!(summary(&rows).is_empty(), "{rows:?}");
+        assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(
-            found[0].2.contains("deleted in a") && found[0].2.contains("changed in b"),
-            "{found:?}"
+            notes[0].contains("b: deleted in Root (main), changed in b")
+                && notes[0].contains("the file would come back"),
+            "{notes:?}"
         );
     }
 

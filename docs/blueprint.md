@@ -250,6 +250,7 @@ branch = "main"               # the target, if not Root's current branch
 | `remote` | The remote `push` mode pushes to (default `origin`). |
 | `pr` | With `mode = "push"`, open a pull request (default `false`). |
 | `branch` | The target branch. `--onto` overrides it. |
+| `sidecars` | `drop` (default) or `report`: what a deletion does with the files named after it, like `game/foo.gd.uid` beside a deleted `game/foo.gd` ([ADR 0054](decisions/0054-delete-modify-keeps-the-change.md)). `drop` deletes them with the file and lists them; `report` keeps them and lists them. |
 
 `graft trust` approves the gate and the resolver; an unapproved one stops
 the integration instead of being skipped. The table is read at the
@@ -274,6 +275,16 @@ that can never run again — their graft is gone, or is no longer live, so
 `graft integrate` would refuse them — and removes them. Landed requests
 stay unless `--all` is given, and `--dry-run` lists what would go
 ([ADR 0049](decisions/0049-prune-dead-integrate-requests.md)).
+
+A file one side deleted and the other changed is not a conflict: the
+change wins, in both directions ([ADR
+0054](decisions/0054-delete-modify-keeps-the-change.md)). A file the graft
+deleted that Root changed lands with Root's version, and one Root deleted
+that the graft changed lands with the graft's version; the landing says
+which, and the queue keeps the line. To remove such a file, delete it in a
+graft based on the newer target. A deletion also drops the files named
+after the deleted file (`sidecars`), so a landed tree holds no tracked
+`game/foo.gd.uid` without its `game/foo.gd`.
 
 A conflict names the steps that left it (`conflicts a line merge could not
 resolve`, or `conflicts neither a line merge nor Mergiraf resolved`) and

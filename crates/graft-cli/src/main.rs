@@ -24,6 +24,7 @@ mod reflink_rings;
 mod rings;
 mod root;
 mod run;
+mod sidecars;
 mod stats;
 mod telemetry;
 mod timing;

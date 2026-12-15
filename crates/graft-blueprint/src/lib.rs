@@ -125,6 +125,7 @@ struct RawIntegrate {
     branch: Option<Spanned<String>>,
     remote: Option<Spanned<String>>,
     pr: Option<bool>,
+    sidecars: Option<Spanned<String>>,
 }
 
 /// How `graft integrate` lands a graft.
@@ -138,6 +139,18 @@ pub enum IntegrateMode {
     /// request opened with `gh` if `pr`). The only mode that uses the
     /// network; choosing it in graft.toml is the operator's consent.
     Push,
+}
+
+/// What `graft integrate` and `graft rebase` do with the sidecar files a
+/// deletion leaves behind: `game/foo.gd` deleted, `game/foo.gd.uid` still
+/// there (ADR 0054).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SidecarPolicy {
+    /// Delete them with the file they belong to.
+    #[default]
+    Drop,
+    /// Keep them and list them in the landing's output.
+    Report,
 }
 
 /// The `[integrate]` table (ADR 0017).
@@ -157,6 +170,8 @@ pub struct IntegrateSpec {
     pub remote: String,
     /// Whether `push` mode opens a pull request.
     pub pr: bool,
+    /// What a deletion does with the sidecar files beside it.
+    pub sidecars: SidecarPolicy,
 }
 
 /// Parses the `[integrate]` table of a `graft.toml`.
@@ -175,6 +190,7 @@ pub fn parse_integrate(text: &str, file: &str) -> Result<IntegrateSpec, Blueprin
         branch: None,
         remote: "origin".to_owned(),
         pr: false,
+        sidecars: SidecarPolicy::Drop,
     };
     let Some(raw) = parse_file(&at)?.integrate else {
         return Ok(spec);
@@ -238,6 +254,18 @@ pub fn parse_integrate(text: &str, file: &str) -> Result<IntegrateSpec, Blueprin
     spec.pr = raw.pr.unwrap_or(false);
     if spec.pr && spec.mode != IntegrateMode::Push {
         return Err(at.error(0, "integrate pr = true needs mode = \"push\""));
+    }
+    if let Some(s) = raw.sidecars {
+        spec.sidecars = match s.get_ref().as_str() {
+            "drop" => SidecarPolicy::Drop,
+            "report" => SidecarPolicy::Report,
+            other => {
+                return Err(at.error(
+                    s.span().start,
+                    format!("integrate sidecars {other:?} must be \"drop\" or \"report\""),
+                ));
+            }
+        };
     }
     Ok(spec)
 }
@@ -536,6 +564,15 @@ mod tests {
             (d.test, d.mode, d.branch),
             (None, IntegrateMode::Commit, None)
         );
+        assert_eq!(d.sidecars, SidecarPolicy::Drop);
+        assert_eq!(
+            parse_integrate("[integrate]\nsidecars = \"report\"\n", "graft.toml")
+                .unwrap()
+                .sidecars,
+            SidecarPolicy::Report
+        );
+        let e = parse_integrate("[integrate]\nsidecars = \"keep\"\n", "graft.toml").unwrap_err();
+        assert!(e.message.contains("sidecars"), "{e}");
         for (bad, needle) in [
             ("mode = \"rebase\"", "mode"),
             ("test = \" \"", "test command"),
