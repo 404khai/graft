@@ -211,6 +211,13 @@ trusted command in the graft, without confinement or a shell. E2E tests
 cover paths with spaces, explicit Root selection, process status, refusal
 of unavailable grafts, and on-demand remounting.
 
+Follow-up from the Planx field report: landing a patch made on another
+machine needs no new command. `graft exec <name> -- git apply -` (or
+`git am`) reads it on stdin and fails whole on a conflict;
+`exec_applies_a_patch_from_another_machine_or_fails_whole` covers a
+`graft diff` from a second Root and `$GRAFT_HOME`, `graft status` after
+it, and a rejected patch leaving the graft unchanged. README documents it.
+
 ## Phase 11 — Blueprints
 
 Status: done (PR #23, ADR 0015). Not done: the optional Linux network namespace (apps bind a reserved port instead).
@@ -316,3 +323,4 @@ Materialize for pull requests (ADR 0042, `feat/materialize-pr-workflow`): `graft
   - `.github/workflows/release.yml` builds Linux x86_64/aarch64 and macOS arm64 archives and signs them with GitHub artifact attestations (Sigstore); a tag creates a draft release with a Homebrew formula. Release run 43306915013 built all three; `gh attestation verify graft-0.1.0-aarch64-apple-darwin.tar.gz --repo 404khai/graft` succeeds (and fails for another repository), and the binary reports `graft 0.1.0`. Not notarised by Apple (needs the maintainer's Developer ID).
   - CI generates a fixture formula and runs `brew audit --strict` for macOS arm64 and both Linux architectures. Homebrew infers the version from the release URLs.
   - Since 0.2.1, both Linux release targets build on Ubuntu 22.04 to support glibc 2.35 and newer (#70).
+  - Install in one step with `scripts/install.sh` (checks the archive's SHA-256, installs `graft` and `graftd` into `~/.local/bin`); the README and each release's notes (`packaging/release-notes.sh`) also give a hand snippet that extracts both binaries from the archive's `graft-<version>-<target>/` directory and a `gh release download --pattern` per platform (ADR 0043). CI job `install script` tests both on Linux and macOS.

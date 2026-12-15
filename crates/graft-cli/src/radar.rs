@@ -643,7 +643,6 @@ pub(crate) fn radar(args: &RadarArgs, env: &Environment) -> anyhow::Result<Outpu
 /// `graft radar --watch`: prints rows as they appear and go. Behaviour
 /// checks run on a second thread, whose results the next scan picks up.
 fn watch(args: &RadarArgs, env: &Environment, ctx: &mut Ctx) -> anyhow::Result<Output> {
-    use std::io::Write as _;
     let interval = Duration::from_secs_f64(args.interval.max(0.1));
     let home = env.require_home()?.clone();
     let cwd = std::path::absolute(env.start())?;
@@ -684,9 +683,7 @@ fn watch(args: &RadarArgs, env: &Environment, ctx: &mut Ctx) -> anyhow::Result<O
         }
         notes_shown = r.notes.iter().cloned().collect();
         if !lines.is_empty() {
-            let mut stdout = std::io::stdout().lock();
-            stdout.write_all(lines.as_bytes())?;
-            stdout.flush()?;
+            crate::write_stdout(lines.as_bytes())?;
         }
         shown = now;
         // Start the pending behaviour checks in the background.

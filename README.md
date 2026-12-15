@@ -22,10 +22,37 @@ history.
 
 ## Install
 
-- **Prebuilt** (Linux x86_64 and aarch64, macOS arm64): download an archive
-  from the [releases](https://github.com/404khai/graft/releases), check it
-  with `gh attestation verify <archive> --repo 404khai/graft`, and put `graft`
-  and `graftd` on your `PATH`.
+- **Prebuilt** (Linux x86_64 and aarch64 with glibc 2.35+, macOS arm64):
+
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/404khai/graft/main/scripts/install.sh | sh
+  ```
+
+  It installs the latest release's `graft` and `graftd` into `~/.local/bin`
+  after checking the archive's SHA-256 ([script](scripts/install.sh); set
+  `GRAFT_INSTALL_DIR` for another directory, or pass a version: `sh -s --
+  0.2.1`). To install by hand instead, note that each archive holds a
+  `graft-<version>-<target>/` directory:
+
+  ```sh
+  v=0.2.1 t=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+  curl -fsSLO "https://github.com/404khai/graft/releases/download/v$v/graft-$v-$t.tar.gz"
+  gh attestation verify "graft-$v-$t.tar.gz" --repo 404khai/graft   # optional: build provenance
+  mkdir -p ~/.local/bin
+  tar -xzf "graft-$v-$t.tar.gz" -C ~/.local/bin --strip-components=1 "graft-$v-$t/graft" "graft-$v-$t/graftd"
+  ```
+
+  With the GitHub CLI, match the target triple at the end of the asset
+  name (`graft-<version>-<target>.tar.gz`); a pattern like
+  `'*linux*x86_64*'` matches nothing. This fetches the latest release's
+  archive and its `.sha256` (add a tag such as `v0.2.1` for another):
+
+  ```sh
+  gh release download --repo 404khai/graft --pattern '*x86_64-unknown-linux-gnu.tar.gz*'   # Linux x86_64
+  gh release download --repo 404khai/graft --pattern '*aarch64-unknown-linux-gnu.tar.gz*'  # Linux aarch64
+  gh release download --repo 404khai/graft --pattern '*aarch64-apple-darwin.tar.gz*'       # macOS arm64
+  ```
+
 - **Homebrew**: `brew install 404khai/graft/graft` (the `404khai/homebrew-graft` tap, updated on each release).
 - **From source** (Rust 1.99): `cargo install --locked --git
   https://github.com/404khai/graft graft-cli graft-daemon`, or from a
@@ -63,6 +90,28 @@ the one Root registered below it, and lists them if there are several. The comma
 contains spaces, and its exit status is returned unchanged. Arguments
 after `--` are passed directly, without a shell. Like changing directories,
 `graft exec` does not restrict writes; use `graft run` to confine an agent.
+
+### Land a patch made elsewhere
+
+When an agent works on another machine, bring its work into a graft under
+this Root with git itself, through `graft exec`. The patch comes in on
+stdin, so the path does not matter and nothing extra is written:
+
+```sh
+graft diff auth > auth.patch                   # on the other machine (or git diff / git format-patch)
+graft exec auth -- git apply - < auth.patch    # here: all or nothing
+graft exec auth -- git am < auth.patch         # a git format-patch series, kept as commits
+```
+
+`git apply` checks every hunk before it writes anything: if one does not
+apply, it exits non-zero, names the file, and leaves the graft as it was.
+Add `--3way` to apply what merges cleanly and leave conflict markers where
+it does not; it needs the graft's own edits staged first
+(`graft exec auth -- git add -A`), or it falls back to the strict apply. Applied files are ordinary
+changes in the graft: `graft status`, `graft log`, `graft radar`,
+`graft materialize` and `graft integrate` see them like any other edit.
+`graft import` is for replacing a graft's files with a whole directory or
+branch instead.
 
 To stay in the graft for several commands, use `cd "$(graft path auth)"`.
 Keep the quotes: older macOS installs may still use

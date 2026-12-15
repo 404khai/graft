@@ -96,3 +96,24 @@ fn stats_without_a_daemon_says_so() {
         "stats must not start graftd"
     );
 }
+
+/// `graft doctor | head -0`: a reader that goes away early gets no error
+/// on stderr, and the exit status a shell shows for `SIGPIPE`.
+#[test]
+fn closed_stdout_exits_quietly() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = crate::fake_repo();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_graft"))
+        .env("GRAFT_HOME", home.path())
+        .env_remove("GRAFT_LOG")
+        .arg("doctor")
+        .arg(repo.path())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(141));
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+}

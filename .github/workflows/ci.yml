@@ -59,6 +59,50 @@ jobs:
           brew audit --strict "$tap/graft"
           brew audit --strict --os=linux --arch=all "$tap/graft"
 
+  install:
+    # scripts/install.sh and the hand-install snippet in the release notes,
+    # offline against fixture archives and online against a published
+    # release (GNU tar on Linux, bsdtar on macOS).
+    name: install script (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      RELEASE: 0.2.1
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: shellcheck scripts/install.sh scripts/test-install.sh packaging/release-notes.sh
+      - run: scripts/test-install.sh
+      - name: Install a published release with the script
+        run: |
+          GRAFT_INSTALL_DIR="$RUNNER_TEMP/script-bin" sh scripts/install.sh "$RELEASE"
+          "$RUNNER_TEMP/script-bin/graft" --version | grep -Fx "graft $RELEASE"
+          "$RUNNER_TEMP/script-bin/graftd" --version | grep -Fx "graftd $RELEASE"
+      - name: Install a published release with the release notes' snippet
+        run: |
+          case "$(uname -s)" in
+            Linux) target=x86_64-unknown-linux-gnu ;;
+            Darwin) target=aarch64-apple-darwin ;;
+          esac
+          packaging/release-notes.sh "$RELEASE" | sed -n '/^t=/,/^tar /p' > "$RUNNER_TEMP/snippet.sh"
+          home="$RUNNER_TEMP/home" && mkdir -p "$home"
+          (cd "$home" && HOME="$home" sh -eux -c "t=$target; $(sed 1d "$RUNNER_TEMP/snippet.sh")")
+          "$home/.local/bin/graft" --version | grep -Fx "graft $RELEASE"
+          "$home/.local/bin/graftd" --version | grep -Fx "graftd $RELEASE"
+      - name: Download a published release with the release notes' gh patterns
+        if: runner.os == 'Linux'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          dl="$RUNNER_TEMP/gh-download" && mkdir -p "$dl"
+          packaging/release-notes.sh "$RELEASE" | grep '^gh release download ' > "$RUNNER_TEMP/gh.sh"
+          test "$(wc -l < "$RUNNER_TEMP/gh.sh")" -eq 3
+          (cd "$dl" && sh -eux "$RUNNER_TEMP/gh.sh" && sha256sum -c ./*.sha256)
+          test "$(ls "$dl" | wc -l)" -eq 6
+
   clippy:
     name: clippy (${{ matrix.os }})
     strategy:
