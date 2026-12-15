@@ -106,7 +106,8 @@ fn blueprint_for(
         return Ok(None);
     };
     let spec = crate::blueprints::spec_at(&located.repo, base, name)?;
-    crate::blueprints::check_approved(&located.store, &spec, args.from.as_deref())?;
+    let shell = crate::shell::for_graft(&located.repo, base)?;
+    crate::blueprints::check_approved(&located.store, &spec, args.from.as_deref(), &shell)?;
     Ok(Some(spec))
 }
 
@@ -494,6 +495,7 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
     let base = located.repo.resolve_commit(rev)?;
     let blueprint = blueprint_for(args, &located, &base)?;
     let seeds = check_clone_ignored(&located.record.path, &args.clone_ignored)?;
+    let commands = layers::Commands::new(&located.repo, &base, &home.root_dir(&located.record.id))?;
     // Refuse unapproved layer commands before anything is created.
     let planned = timing::time("plan layers", || {
         layers::plan(
@@ -504,6 +506,7 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
             args.from.as_deref(),
             blueprint.as_ref().and_then(|b| b.layers.as_deref()),
             &seeds,
+            &commands,
         )
     })?;
 
@@ -531,6 +534,7 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
                 record.id,
                 Some(&gate),
                 args.build_output(),
+                &commands,
             )?;
             let cloned = timing::time("clone ignored", || {
                 clone_ignored(&located.record.path, &report.path, &seeds, &gate)
@@ -725,6 +729,7 @@ fn new_virtual(
     let rev = args.from.as_deref().unwrap_or("HEAD");
     let base = located.repo.resolve_commit(rev)?;
     let blueprint = blueprint_for(args, &located, &base)?;
+    let commands = layers::Commands::new(&located.repo, &base, &home.root_dir(&located.record.id))?;
     let planned = timing::time("plan layers", || {
         layers::plan(
             &located.repo,
@@ -734,6 +739,7 @@ fn new_virtual(
             args.from.as_deref(),
             blueprint.as_ref().and_then(|b| b.layers.as_deref()),
             &[],
+            &commands,
         )
     })?;
     let mut out = Output::default();
@@ -749,26 +755,17 @@ fn new_virtual(
     let created = (|| -> anyhow::Result<_> {
         located.repo.pin(record.id, &base, name)?;
         let applied = if layers::needs_build(&planned, &cache) {
-            let spec = GraftSpec {
-                id: record.id,
-                name,
-                base: &base,
-            };
-            let scratch = timing::time("check out scratch tree", || {
-                builder.create(&located.repo, &spec)
-            })?;
-            let applied = layers::apply(
-                &planned,
+            build_in_scratch_tree(
+                &mut located,
                 &cache,
-                &mut located.store,
-                &scratch.path,
+                &builder,
+                &planned,
+                &commands,
                 name,
                 record.id,
-                None,
+                &base,
                 args.build_output(),
-            );
-            timing::time("remove scratch tree", || builder.prune(name, record.id))?;
-            applied?
+            )?
         } else {
             layers::apply(
                 &planned,
@@ -779,6 +776,7 @@ fn new_virtual(
                 record.id,
                 None,
                 args.build_output(),
+                &commands,
             )?
         };
         let layer_paths: Vec<&Path> = applied.iter().map(|a| a.path.as_path()).collect();
@@ -791,8 +789,10 @@ fn new_virtual(
             Layout::Virtual,
             &layer_paths,
         )?;
-        let path = timing::time("mount", || client.mount(&located.record.id, name))?;
-        Ok((path, applied))
+        Ok((
+            timing::time("mount", || client.mount(&located.record.id, name))?,
+            applied,
+        ))
     })();
     let (path, applied) = match created {
         Ok(c) => c,
@@ -824,6 +824,39 @@ fn new_virtual(
 }
 
 /// `graft new --json`.
+/// Builds the layers a virtual graft needs in a throwaway reflink checkout
+/// of the same base (ADR 0006), then removes the checkout.
+#[allow(clippy::too_many_arguments)] // the graft, its base and how to build
+fn build_in_scratch_tree(
+    located: &mut Located,
+    cache: &graft_root::layer::LayerCache,
+    builder: &ReflinkBackend,
+    planned: &[layers::Planned],
+    commands: &layers::Commands,
+    name: &GraftName,
+    id: graft_core::GraftId,
+    base: &graft_core::CommitId,
+    output: layers::BuildOutput,
+) -> anyhow::Result<Vec<layers::Applied>> {
+    let spec = GraftSpec { id, name, base };
+    let scratch = timing::time("check out scratch tree", || {
+        builder.create(&located.repo, &spec)
+    })?;
+    let applied = layers::apply(
+        planned,
+        cache,
+        &mut located.store,
+        &scratch.path,
+        name,
+        id,
+        None,
+        output,
+        commands,
+    );
+    timing::time("remove scratch tree", || builder.prune(name, id))?;
+    applied
+}
+
 fn created_json(
     name: &GraftName,
     path: &Path,

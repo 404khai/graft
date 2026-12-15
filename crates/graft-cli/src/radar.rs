@@ -362,15 +362,20 @@ fn run_check(
     )?;
     let result = (|| {
         let dir = created.path.clone();
-        if let Ok(planned) = crate::layers::plan(
-            &ctx.located.repo,
-            &ctx.located.store,
-            &ctx.layers,
-            base,
-            None,
-            None,
-            &[],
-        ) {
+        let planned = crate::layers::Commands::new(&ctx.located.repo, base, &ctx.root_dir())
+            .and_then(|commands| {
+                crate::layers::plan(
+                    &ctx.located.repo,
+                    &ctx.located.store,
+                    &ctx.layers,
+                    base,
+                    None,
+                    None,
+                    &[],
+                    &commands,
+                )
+            });
+        if let Ok(planned) = planned {
             crate::layers::link_ready(&planned, &ctx.layers, &dir)?;
         }
         if let Err(conflicts) = apply_changes(&dir, sets)? {
@@ -380,7 +385,7 @@ fn run_check(
         let (status, tail) = crate::run::run_scratch(
             &dir,
             &ctx.root_dir().join("tmp"),
-            &crate::shell::resolve(spec.shell.as_deref())?,
+            crate::shell::resolve("[radar] shell", spec.shell.as_deref())?.program(),
             test,
             &[("GRAFT_RADAR", "1")],
             Duration::from_secs(spec.timeout_secs),

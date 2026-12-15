@@ -4,8 +4,8 @@ A Blueprint is the declarative recipe for a graft's environment. It lives in
 `graft.toml` at the top of the repository and is read from the commit a
 graft is created from, never from a working tree.
 
-> Status: complete for this release: `[[layer]]`, `[sandbox]` and
-> `[blueprint.<name>]`.
+> Status: complete for this release: `[[layer]]`, `[sandbox]`, `[shell]`
+> and `[blueprint.<name>]`.
 
 Starter files, kept parseable by a test: [`examples/rust-pnpm/graft.toml`](../examples/rust-pnpm/graft.toml)
 for a Rust + pnpm monorepo (a shared `target/` layer, an offline pnpm
@@ -31,8 +31,8 @@ toolchain = "node --version"
 | --- | --- | --- |
 | `path` | yes | Directory the build produces, relative to the top level. Must not be tracked in git, inside `.git`, or overlap another layer. |
 | `inputs` | yes | Files whose contents (at the graft's base commit) determine the layer. At least one; none inside `path`. |
-| `build` | yes | Shell command (`sh -c`) run in the graft's top level, with `GRAFT_NAME`, `GRAFT_ID` and `GRAFT_LAYER` set. Must create `path`. Its output goes to `logs/layer-<key>.log` under the Root's directory (one line on stderr names it); a failed build shows its tail, and `graft new --verbose` streams it to stderr. |
-| `toolchain` | no | Shell command run in Root's top level whose stdout is part of the key, so a new compiler or runtime gets a new layer. |
+| `build` | yes | Shell command run in the graft's top level under the repository's shell ([`[shell] program`](#shell)), with `GRAFT_NAME`, `GRAFT_ID` and `GRAFT_LAYER` set and a scratch `HOME` and `TMPDIR` of its own ([the sandbox's environment contract](sandbox.md#layer-builds-and-blueprint-setup)). Must create `path`. Its output goes to `logs/layer-<key>.log` under the Root's directory (one line on stderr names it); a failed build shows its tail, and `graft new --verbose` streams it to stderr. |
+| `toolchain` | no | Shell command run in Root's top level (the same shell and scratch home) whose stdout is part of the key, so a new compiler or runtime gets a new layer. |
 
 The key also includes the OS and architecture.
 
@@ -97,6 +97,24 @@ the writes the sandbox refused. SwiftPM cannot start its own sandbox
 inside Graft's, so run it as `swift test --disable-sandbox`
 ([ADR 0029](decisions/0029-sandbox-denials-and-dev-caches.md)).
 
+## `[shell]`
+
+The shell that runs the repository's commands: a program name or an
+absolute path. Without it, `bash` when it is on `PATH` and `sh` otherwise
+([ADR 0055](decisions/0055-a-shell-and-home-for-builds-and-setup.md)).
+
+```toml
+[shell]
+program = "bash"
+```
+
+It applies to every command in `graft.toml`: `[[layer]]` `build` and
+`toolchain`, `[blueprint.<name>]` `setup`, the `[integrate]` gate and
+resolver, and the `[radar]` check. `[integrate] shell` and `[radar] shell`
+narrow it for those two. A shell named here must exist on the machine that
+runs the command, and it is part of what `graft trust` approves: change it
+and the commands that run under it need approving again.
+
 ## `[blueprint.<name>]`
 
 A blueprint gives each graft its own runnable environment: ports, a
@@ -138,7 +156,7 @@ kind = "docker-volume"
 | Key | Meaning |
 | --- | --- |
 | `layers` | `[[layer]]` paths to apply. Without it, every layer applies. |
-| `setup` | Shell commands (`sh -c`) run in order in the new graft, confined like `graft run`, with the blueprint's environment. A failure removes the graft again. |
+| `setup` | Shell commands run in order in the new graft under the repository's shell ([`[shell] program`](#shell)), confined like `graft run`, with the blueprint's environment and one scratch `HOME` and `TMPDIR` shared by the whole list ([the sandbox's environment contract](sandbox.md#layer-builds-and-blueprint-setup)). A failure removes the graft again. |
 | `env_files` | Files to put into the graft. A path ending in `.example` or `.template` is a template in the graft's checkout, rendered to the same path without the suffix. Any other path is copied from Root's working tree (for ignored files such as `.secrets`). The table form `{ from = "...", to = "...", render = true }` covers the rest. |
 | `env` | Environment variables, as templates. `graft run`, `graft env` and setup commands use them. `COMPOSE_PROJECT_NAME` defaults to `graft-<name>`. |
 | `[[...port]]` | `name`, optional `container_port` (informational). A free loopback port is reserved per graft at `graft new` and kept until prune. |
@@ -186,7 +204,7 @@ timeout_secs = 120
 | --- | --- |
 | `test` | Shell command, run confined in the scratch checkout's top level with `GRAFT_RADAR=1` ([the sandbox's environment contract](sandbox.md)). Approve it with `graft trust`. Without it, Radar reports path, symbol and merge-conflict overlaps only. |
 | `timeout_secs` | How long one run may take (default 300). A run past it is killed and counts as failing. |
-| `shell` | The shell that runs `test`: a program name or an absolute path, default `bash` when it is on `PATH` and `sh` otherwise ([ADR 0053](decisions/0053-a-usable-gate-shell-and-home.md)). Changing it needs a new `graft trust`. |
+| `shell` | The shell that runs `test`: a program name or an absolute path, default `[shell] program`, else `bash` when it is on `PATH` and `sh` otherwise ([ADR 0053](decisions/0053-a-usable-gate-shell-and-home.md)). Changing it needs a new `graft trust`. |
 
 Layers already in the cache are cloned into the scratch checkouts; Radar
 never builds one.
@@ -248,7 +266,7 @@ branch = "main"               # the target, if not Root's current branch
 | `test` | Shell command run confined in the merged scratch checkout. Exit 0 lets the graft land; anything else stops it with the output in `graft queue`. Without it grafts land untested, and `graft integrate` says so (`note: no test gate configured; grafts land untested (set [integrate] test in graft.toml)`); `graft integrate --help` shows the snippet. |
 | `resolver` | Shell command run when files still conflict after the line and structural merges, with `GRAFT_CONFLICTS` (newline-separated paths, each holding git conflict markers), `GRAFT_INTEGRATE_INFO` (a directory with `graft.diff`, `root.diff`, `graft.oplog`, and `task.md` from `--task`) and `GRAFT_NAME`. It must leave no conflict markers. |
 | `timeout_secs` | Limit for the gate and the resolver (default 300). |
-| `shell` | The shell that runs `test` and `resolver`: a program name or an absolute path, default `bash` when it is on `PATH` and `sh` otherwise. A shell named here must exist on the machine that lands the graft, and changing it needs a new `graft trust` ([ADR 0053](decisions/0053-a-usable-gate-shell-and-home.md)). |
+| `shell` | The shell that runs `test` and `resolver`: a program name or an absolute path, default `[shell] program`, else `bash` when it is on `PATH` and `sh` otherwise. A shell named here must exist on the machine that lands the graft, and changing it needs a new `graft trust` ([ADR 0053](decisions/0053-a-usable-gate-shell-and-home.md)). |
 | `mode` | `commit` (default), `branch` (land on `refs/heads/graft/<name>` in Root), or `push`: as `branch`, then push it to `remote`, and with `pr = true` open a pull request into the target with `gh`. `push` is the only mode that uses the network. |
 | `remote` | The remote `push` mode pushes to (default `origin`). |
 | `pr` | With `mode = "push"`, open a pull request (default `false`). |

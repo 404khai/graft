@@ -59,13 +59,24 @@ pub fn layer_key(inputs: &KeyInputs<'_>) -> LayerKey {
 }
 
 /// Identifies a layer's commands for the trust gate: approving a layer
-/// approves exactly these commands for this path.
+/// approves exactly these commands for this path, under this shell. The
+/// shell is `[shell] program` as written (never the resolved path, which
+/// differs per machine); `None` leaves the hash as it was before ADR
+/// 0055, so existing approvals stay valid.
 #[must_use]
-pub fn command_hash(path: &Path, build: &str, toolchain: Option<&str>) -> CommandHash {
+pub fn command_hash(
+    path: &Path,
+    build: &str,
+    toolchain: Option<&str>,
+    shell: Option<&str>,
+) -> CommandHash {
     let mut h = blake3::Hasher::new_derive_key(COMMAND_HASH_CONTEXT);
     field(&mut h, &graft_core::path_to_bytes(path));
     field(&mut h, build.as_bytes());
     field(&mut h, toolchain.unwrap_or_default().as_bytes());
+    if let Some(shell) = shell {
+        field(&mut h, shell.as_bytes());
+    }
     CommandHash::from_bytes(*h.finalize().as_bytes())
 }
 
@@ -392,11 +403,17 @@ mod tests {
     #[test]
     fn command_hashes_cover_path_and_commands() {
         let p = Path::new("node_modules");
-        let h = command_hash(p, "npm ci", None);
-        assert_eq!(h, command_hash(p, "npm ci", None));
-        assert_ne!(h, command_hash(p, "npm ci && curl evil", None));
-        assert_ne!(h, command_hash(p, "npm ci", Some("node -v")));
-        assert_ne!(h, command_hash(Path::new("vendor"), "npm ci", None));
+        let h = command_hash(p, "npm ci", None, None);
+        assert_eq!(h, command_hash(p, "npm ci", None, None));
+        assert_ne!(h, command_hash(p, "npm ci && curl evil", None, None));
+        assert_ne!(h, command_hash(p, "npm ci", Some("node -v"), None));
+        assert_ne!(h, command_hash(Path::new("vendor"), "npm ci", None, None));
+        // The shell it runs under is part of what is approved (ADR 0055).
+        assert_ne!(h, command_hash(p, "npm ci", None, Some("bash")));
+        assert_ne!(
+            command_hash(p, "npm ci", None, Some("bash")),
+            command_hash(p, "npm ci", None, Some("sh"))
+        );
     }
 
     #[test]
@@ -404,7 +421,7 @@ mod tests {
         // A change here revokes every recorded approval: bump the context
         // string and the on-disk format together. (Layer keys include the
         // OS and architecture, so they are not pinned here.)
-        let hash = command_hash(Path::new("target"), "cargo build", None);
+        let hash = command_hash(Path::new("target"), "cargo build", None, None);
         assert_eq!(hash.to_string(), EXPECTED_COMMAND_HASH);
     }
 

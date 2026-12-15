@@ -15,6 +15,9 @@
 //!
 //! [sandbox]
 //! write = ["~/.cargo", "~/.npm"]  # extra writable paths for `graft run`
+//!
+//! [shell]
+//! program = "bash"                # the shell every repository command runs under
 //! ```
 //!
 //! Every error carries the file, line and column it refers to.
@@ -84,10 +87,17 @@ struct RawFile {
     #[serde(default)]
     layer: Vec<RawLayer>,
     sandbox: Option<RawSandbox>,
+    shell: Option<RawShell>,
     radar: Option<RawRadar>,
     integrate: Option<RawIntegrate>,
     #[serde(default)]
     blueprint: std::collections::BTreeMap<String, Spanned<blueprint::RawBlueprint>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawShell {
+    program: Option<Spanned<String>>,
 }
 
 #[derive(Deserialize)]
@@ -185,10 +195,10 @@ pub struct IntegrateSpec {
 
 /// The `shell` key of a table that runs repository commands: one program
 /// name or absolute path, never a shell command line of its own (ADR
-/// 0053).
+/// 0053). `setting` names it as the operator writes it, for messages.
 fn shell_program(
     at: &Locator<'_>,
-    table: &str,
+    setting: &str,
     raw: Option<Spanned<String>>,
 ) -> Result<Option<String>, BlueprintError> {
     let Some(sh) = raw else {
@@ -196,21 +206,47 @@ fn shell_program(
     };
     let name = sh.get_ref().trim();
     if name.is_empty() {
-        return Err(at.error(sh.span().start, format!("{table} shell must not be empty")));
+        return Err(at.error(sh.span().start, format!("{setting} must not be empty")));
     }
     if name.starts_with('-') {
         return Err(at.error(
             sh.span().start,
-            format!("{table} shell is a program name, not a shell option"),
+            format!("{setting} is a program name, not a shell option"),
         ));
     }
     if name.contains(char::is_whitespace) {
         return Err(at.error(
             sh.span().start,
-            format!("{table} shell {name:?} must be one program name or path, with no arguments"),
+            format!("{setting} {name:?} must be one program name or path, with no arguments"),
         ));
     }
     Ok(Some(name.to_owned()))
+}
+
+/// The `[shell]` table: the shell every repository command in
+/// `graft.toml` runs under — layer `build` and `toolchain` commands,
+/// blueprint `setup` commands, the Integrate gate and resolver, and
+/// Radar's behaviour check (ADR 0055). `None` means `bash` when it is on
+/// `PATH`, else `sh`.
+///
+/// # Errors
+///
+/// A [`BlueprintError`] for invalid TOML, unknown keys, a `[shell]` table
+/// with no `program`, or a program that is empty, an option or a command
+/// line.
+pub fn parse_shell(text: &str, file: &str) -> Result<Option<String>, BlueprintError> {
+    let at = Locator { file, text };
+    global_shell(&at)
+}
+
+fn global_shell(at: &Locator<'_>) -> Result<Option<String>, BlueprintError> {
+    let Some(raw) = parse_file(at)?.shell else {
+        return Ok(None);
+    };
+    let Some(program) = raw.program else {
+        return Err(at.error(0, "[shell] needs a program key, such as \"bash\""));
+    };
+    shell_program(at, "[shell] program", Some(program))
 }
 
 /// Parses the `[integrate]` table of a `graft.toml`.
@@ -233,7 +269,11 @@ pub fn parse_integrate(text: &str, file: &str) -> Result<IntegrateSpec, Blueprin
         pr: false,
         sidecars: SidecarPolicy::Drop,
     };
+    // `[shell] program` is the repository's shell; `[integrate] shell`
+    // narrows it for the gate and the resolver (ADR 0055).
+    let shared = global_shell(&at)?;
     let Some(raw) = parse_file(&at)?.integrate else {
+        spec.shell = shared;
         return Ok(spec);
     };
     let command =
@@ -249,7 +289,7 @@ pub fn parse_integrate(text: &str, file: &str) -> Result<IntegrateSpec, Blueprin
         };
     spec.test = command(raw.test, "test")?;
     spec.resolver = command(raw.resolver, "resolver")?;
-    spec.shell = shell_program(&at, "integrate", raw.shell)?;
+    spec.shell = shell_program(&at, "integrate shell", raw.shell)?.or(shared);
     if let Some(t) = raw.timeout_secs {
         if *t.get_ref() == 0 {
             return Err(at.error(t.span().start, "integrate timeout_secs must be at least 1"));
@@ -329,7 +369,11 @@ pub fn parse_radar(text: &str, file: &str) -> Result<RadarSpec, BlueprintError> 
         timeout_secs: DEFAULT_RADAR_TIMEOUT_SECS,
         shell: None,
     };
+    // `[shell] program` is the repository's shell; `[radar] shell`
+    // narrows it for the behaviour check (ADR 0055).
+    let shared = global_shell(&at)?;
     let Some(raw) = raw else {
+        spec.shell = shared;
         return Ok(spec);
     };
     if let Some(t) = raw.test {
@@ -345,7 +389,7 @@ pub fn parse_radar(text: &str, file: &str) -> Result<RadarSpec, BlueprintError> 
         }
         spec.timeout_secs = *t.get_ref();
     }
-    spec.shell = shell_program(&at, "radar", raw.shell)?;
+    spec.shell = shell_program(&at, "radar shell", raw.shell)?.or(shared);
     Ok(spec)
 }
 
@@ -658,6 +702,45 @@ mod tests {
         assert_eq!((e.line, e.column), (2, 8));
         assert!(parse_radar("[radar]\ntimeout_secs = 0\n", "graft.toml").is_err());
         assert!(parse_radar("[radar]\ntets = \"x\"\n", "graft.toml").is_err());
+    }
+
+    #[test]
+    fn parses_the_shell_table() {
+        assert_eq!(parse_shell("", "graft.toml").unwrap(), None);
+        assert_eq!(
+            parse_shell("[shell]\nprogram = \" bash \"\n", "graft.toml")
+                .unwrap()
+                .as_deref(),
+            Some("bash")
+        );
+        // One shell for every repository command, narrowed per table.
+        let text = "[shell]\nprogram = \"bash\"\n\n[radar]\ntest = \"t\"\nshell = \"zsh\"\n";
+        assert_eq!(
+            parse_shell(text, "graft.toml").unwrap().as_deref(),
+            Some("bash")
+        );
+        assert_eq!(
+            parse_radar(text, "graft.toml").unwrap().shell.as_deref(),
+            Some("zsh")
+        );
+        assert_eq!(
+            parse_integrate("[shell]\nprogram = \"bash\"\n", "graft.toml")
+                .unwrap()
+                .shell
+                .as_deref(),
+            Some("bash")
+        );
+        for (text, line, needle) in [
+            ("[shell]\nprogram = \"\"\n", 2, "must not be empty"),
+            ("[shell]\nprogram = \"-x\"\n", 2, "not a shell option"),
+            ("[shell]\nprogram = \"bash -x\"\n", 2, "no arguments"),
+            ("[shell]\n\nprogam = \"zsh\"\n", 3, "unknown field"),
+            ("[shell]\n", 1, "needs a program key"),
+        ] {
+            let e = parse_shell(text, "graft.toml").unwrap_err();
+            assert_eq!(e.line, line, "{text}: {e}");
+            assert!(e.message.contains(needle), "{text}: {e}");
+        }
     }
 
     #[test]
