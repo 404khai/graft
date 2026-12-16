@@ -10,7 +10,7 @@ use graft_core::{RootId, Timestamp};
 use graft_store::{RootRecord, SCHEMA_VERSION, Standing, Store, StoreError};
 use rusqlite::Connection;
 
-const MIGRATIONS: [&str; 11] = [
+const MIGRATIONS: [&str; 12] = [
     include_str!("../src/schema/v1.sql"),
     include_str!("../src/schema/v2.sql"),
     include_str!("../src/schema/v3.sql"),
@@ -22,6 +22,7 @@ const MIGRATIONS: [&str; 11] = [
     include_str!("../src/schema/v9.sql"),
     include_str!("../src/schema/v10.sql"),
     include_str!("../src/schema/v11.sql"),
+    include_str!("../src/schema/v12.sql"),
 ];
 
 fn record() -> RootRecord {
@@ -35,6 +36,11 @@ fn record() -> RootRecord {
 
 /// Leaves the database in `dir` as a graft at `version` would have.
 fn database_at(dir: &Path, version: u32) {
+    assert_eq!(
+        u32::try_from(MIGRATIONS.len()).unwrap(),
+        SCHEMA_VERSION,
+        "add every new migration here"
+    );
     std::fs::create_dir_all(dir).unwrap();
     let db = Store::db_path(dir);
     let conn = Connection::open(&db).unwrap();
@@ -152,9 +158,10 @@ fn inspection_reads_a_version_without_migrating_anything() {
 #[test]
 fn inspection_reports_a_newer_root_and_its_working_tree() {
     let dir = tempfile::tempdir().unwrap();
-    database_at(dir.path(), 11);
+    database_at(dir.path(), SCHEMA_VERSION);
     let conn = Connection::open(Store::db_path(dir.path())).unwrap();
-    conn.pragma_update(None, "user_version", 12).unwrap();
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
     drop(conn);
 
     let root = graft_store::inspect(dir.path());
