@@ -251,15 +251,23 @@ fn probe_denial_log_rate() {
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         let denied = !escape.exists();
         let named = stderr.contains("the sandbox refused");
-        let seen = first_logged(&escape, std::time::Duration::from_secs(15));
+        let tag = tag_of(&stderr).unwrap_or_default();
+        let (broad_cost, broad_found) = timed_query(&format!("eventMessage CONTAINS \"{tag}\""));
+        let (aimed_cost, aimed_found) = timed_query(&format!(
+            "subsystem == \"com.apple.sandbox.reporting\" AND eventMessage CONTAINS \"{tag}\""
+        ));
+        #[allow(clippy::print_stdout)]
+        {
+            println!(
+                "  query-cost broad={broad_cost:?} found={broad_found} aimed={aimed_cost:?} found={aimed_found} tag={tag}"
+            );
+        }
+        let seen = first_logged(&tag, std::time::Duration::from_secs(15));
         println!(
             "denial-probe {i}: denied={denied} named={named} run={took:?} \
              log_first_seen={seen:?} probe_says_logged={}\n{stderr}",
             denials_are_logged()
         );
-        if i == 0 {
-            dump_log_record(&escape);
-        }
         if !named {
             if seen.is_some() {
                 missed_logged += 1;
@@ -280,30 +288,47 @@ fn probe_denial_log_rate() {
     );
 }
 
-/// How long it took the unified log to hold a denial naming `path`'s file
-/// name, polled from now over a narrow window, up to `within`; each attempt's
-/// own cost is printed so storage latency is not confused with query cost.
+/// Times a `log show` query and returns (cost, whether it holds a denial).
 #[cfg(target_os = "macos")]
-fn first_logged(path: &Path, within: std::time::Duration) -> Option<std::time::Duration> {
-    let name = path.file_name()?.to_string_lossy().into_owned();
+fn timed_query(predicate: &str) -> (std::time::Duration, bool) {
+    let asked = std::time::Instant::now();
+    let out = std::process::Command::new("/usr/bin/log")
+        .args(["show", "--style", "ndjson", "--last", "20s", "--predicate"])
+        .arg(predicate)
+        .output();
+    let took = asked.elapsed();
+    let found = out.is_ok_and(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .any(|l| l.contains("deny("))
+    });
+    (took, found)
+}
+
+/// The tag `graft run` used, read back from its diagnostic line.
+#[cfg(target_os = "macos")]
+fn tag_of(stderr: &str) -> Option<String> {
+    let at = stderr.find("denial-debug tag=")? + "denial-debug tag=".len();
+    stderr[at..]
+        .split_whitespace()
+        .next()
+        .map(std::borrow::ToOwned::to_owned)
+}
+
+/// How long the unified log took to hold this tag's denial, polled with the
+/// aimed predicate from now, up to `within`.
+#[cfg(target_os = "macos")]
+fn first_logged(tag: &str, within: std::time::Duration) -> Option<std::time::Duration> {
+    let predicate =
+        format!("subsystem == \"com.apple.sandbox.reporting\" AND eventMessage CONTAINS \"{tag}\"");
     let start = std::time::Instant::now();
     let mut n = 0;
     while start.elapsed() < within {
-        let asked = std::time::Instant::now();
-        let out = std::process::Command::new("/usr/bin/log")
-            .args(["show", "--style", "ndjson", "--last", "20s", "--predicate"])
-            .arg(format!("eventMessage CONTAINS \"{name}\""))
-            .output();
-        let took = asked.elapsed();
-        let found = out.is_ok_and(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .any(|l| l.contains("deny("))
-        });
+        let (cost, found) = timed_query(&predicate);
         #[allow(clippy::print_stdout)]
         {
             println!(
-                "  log-poll {n} at {:?}: asked={took:?} found={found}",
+                "  aimed-poll {n} at {:?}: cost={cost:?} found={found}",
                 start.elapsed()
             );
         }
@@ -314,26 +339,6 @@ fn first_logged(path: &Path, within: std::time::Duration) -> Option<std::time::D
         std::thread::sleep(std::time::Duration::from_millis(250));
     }
     None
-}
-
-/// The unified log's own record of a denial naming `path`'s file name, as
-/// stored, so the predicate can be aimed at its subsystem and process.
-#[cfg(target_os = "macos")]
-fn dump_log_record(path: &Path) {
-    let name = path.file_name().unwrap().to_string_lossy().into_owned();
-    if let Ok(o) = std::process::Command::new("/usr/bin/log")
-        .args(["show", "--style", "ndjson", "--last", "120s", "--predicate"])
-        .arg(format!("eventMessage CONTAINS \"{name}\""))
-        .output()
-    {
-        #[allow(clippy::print_stdout)]
-        {
-            println!(
-                "  log-record for {name}:\n{}",
-                String::from_utf8_lossy(&o.stdout)
-            );
-        }
-    }
 }
 
 /// `--write` and `--dev-caches` widen one run only; `$HOME` stays read-only.
