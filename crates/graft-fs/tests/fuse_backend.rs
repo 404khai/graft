@@ -15,7 +15,7 @@ mod conformance;
 
 use std::path::Path;
 use std::process::Command;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use conformance::{Fixture, create};
 use graft_fs::view::LayerMount;
@@ -278,13 +278,11 @@ fn tools_see_the_same_tree_as_root() {
     backend.prune(&g.name, g.id).unwrap();
 }
 
-#[test]
-fn mounting_does_not_depend_on_repo_size() {
-    require_fuse();
-    let tmp = tempfile::tempdir().unwrap();
-    let fixture = Fixture::new_in(tmp.path());
-    let root = &fixture.dir.path().to_owned();
-    for d in 0..50 {
+/// A fixture Root with `files` files under `gen/`, committed.
+fn fixture_of(parent: &Path, files: usize) -> Fixture {
+    let fixture = Fixture::new_in(parent);
+    let root = fixture.dir.path();
+    for d in 0..files / 200 {
         let dir = root.join(format!("gen/d{d}"));
         std::fs::create_dir_all(&dir).unwrap();
         for i in 0..200 {
@@ -292,17 +290,62 @@ fn mounting_does_not_depend_on_repo_size() {
         }
     }
     conformance::git(root, &["add", "-A"]);
-    conformance::git(root, &["commit", "-q", "-m", "10k files"]);
+    conformance::git(root, &["commit", "-q", "-m", "generated"]);
     let base = conformance::git(root, &["rev-parse", "HEAD"])
         .parse()
         .unwrap();
-    let fixture = Fixture { base, ..fixture };
+    Fixture { base, ..fixture }
+}
+
+/// The fastest of `rounds` mounts of `fixture`, each pruned after. The
+/// fastest, not the average: one call stalled by the host is weather, and a
+/// mount whose cost follows the tree is slow in every round.
+fn fastest_mount(backend: &FuseBackend, fixture: &Fixture, name: &str, rounds: u32) -> Duration {
+    let mut best = Duration::MAX;
+    for round in 0..rounds {
+        let started = Instant::now();
+        let g = create(backend, fixture, &format!("{name}{round}"));
+        best = best.min(started.elapsed());
+        backend.prune(&g.name, g.id).unwrap();
+    }
+    best
+}
+
+/// How much more a fifty-times-larger tree may cost to mount. Mounting is a
+/// metadata operation: it does not read the tree, so its cost must not
+/// follow the tree's size. Measured on main the ratio sits between 0.6x and
+/// 1.4x (17 ms to 34 ms); a mount path that resolved an entry at a time
+/// would put it in the tens, which is what this leaves room to catch.
+const MAX_SIZE_RATIO: f64 = 10.0;
+
+/// A mount this slow is not the size effect under test; it is a host that
+/// never came back.
+const MOUNT_STALL: Duration = Duration::from_secs(30);
+
+#[test]
+fn mounting_does_not_depend_on_repo_size() {
+    require_fuse();
+    let tmp = tempfile::tempdir().unwrap();
     let backend = backend_in(tmp.path());
-    let started = Instant::now();
-    let g = create(&backend, &fixture, "big");
-    let took = started.elapsed();
-    eprintln!("mounted a 10k-file graft in {took:?}");
-    assert!(took.as_secs_f64() < 1.0, "{took:?}");
+    let small_fixture = fixture_of(tmp.path(), 200);
+    let big_fixture = fixture_of(tmp.path(), 10_000);
+    // The first mount in a process pages in the FUSE helper and the git
+    // objects, so it measures the machine rather than the tree.
+    fastest_mount(&backend, &small_fixture, "warm", 1);
+    let small = fastest_mount(&backend, &small_fixture, "small", 3);
+    let big = fastest_mount(&backend, &big_fixture, "big", 3);
+    let ratio = big.as_secs_f64() / small.as_secs_f64().max(f64::MIN_POSITIVE);
+    eprintln!("mounted a 200-file graft in {small:?} and a 10k-file one in {big:?} ({ratio:.1}x)");
+    // A shared runner is not a fixed number of seconds, so the claim is the
+    // ratio: both grafts are mounted by one process, on one machine, in the
+    // same moments, and the small one absorbs whatever the machine costs.
+    assert!(
+        ratio < MAX_SIZE_RATIO,
+        "a 10k-file graft took {big:?} against {small:?} for 200 files ({ratio:.1}x)"
+    );
+    assert!(big < MOUNT_STALL, "mounting a 10k-file graft took {big:?}");
+    // A big graft still serves the files under it.
+    let g = create(&backend, &big_fixture, "read");
     assert_eq!(
         std::fs::read_to_string(g.path.join("gen/d49/f199.txt")).unwrap(),
         "49/199"
