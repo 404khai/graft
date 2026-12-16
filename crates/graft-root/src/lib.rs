@@ -585,6 +585,46 @@ impl Repo {
             .map_err(|e| git_err("reading a tree")(Box::new(e)))
     }
 
+    /// Every path this repository's working tree would report as changed
+    /// against HEAD — staged, unstaged or (with `untracked`) untracked — the
+    /// way `git status --porcelain --untracked-files=<all|no>` answers it.
+    ///
+    /// Answered in process from the index and stat data, so a caller that only
+    /// needs to know whether the tree is clean does not pay for a `git status`
+    /// process and its walk.
+    ///
+    /// # Errors
+    ///
+    /// Git and I/O errors.
+    pub fn dirty_paths(&self, untracked: bool) -> Result<Vec<PathBuf>> {
+        let platform = self
+            .repo
+            .status(gix::progress::Discard)
+            .map_err(|e| git_err("starting a status")(Box::new(e)))?
+            .untracked_files(if untracked {
+                gix::status::UntrackedFiles::Files
+            } else {
+                gix::status::UntrackedFiles::None
+            })
+            .index_worktree_submodules(None)
+            .index_worktree_rewrites(None)
+            .tree_index_track_renames(gix::status::tree_index::TrackRenames::Disabled);
+        let iter = platform
+            .into_iter(Vec::new())
+            .map_err(|e| git_err("running a status")(Box::new(e)))?;
+        let mut paths = Vec::new();
+        for item in iter {
+            let item = item.map_err(|e| git_err("running a status")(Box::new(e)))?;
+            let path = gix::path::from_bstr(item.location())
+                .map_err(|e| git_err("converting a status path")(Box::new(e)))?
+                .into_owned();
+            paths.push(path);
+        }
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+
     /// Whether git would convert line endings on the way in or out because
     /// `core.autocrlf` is `true` or `input`: the one reason a path with no
     /// attribute of its own still has two forms.
