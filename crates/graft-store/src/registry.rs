@@ -12,7 +12,9 @@ use std::path::Path;
 use graft_core::{GraftHome, GraftName, RootId, Timestamp};
 use graft_root::Repo;
 
-use crate::{GraftRecord, Registration, Result, RootRecord, Store, StoreError};
+use crate::{
+    GraftRecord, Registration, Result, RootRecord, SCHEMA_VERSION, Standing, Store, StoreError,
+};
 
 /// Every registered Root under `home`, sorted by path then ID.
 ///
@@ -207,6 +209,11 @@ pub fn locate(home: &GraftHome, start: &Path) -> Result<Located> {
     if let Some(found) = find_adopted(home, &start)? {
         return Ok(found);
     }
+    // A Root this build cannot open is still this repository's Root: saying
+    // so beats sending the user to `graft init` (ADR 0079).
+    if let Some(e) = unreadable_root(home, &repo) {
+        return Err(e);
+    }
     Err(StoreError::NotRegistered {
         path: repo.workdir().to_owned(),
     })
@@ -394,6 +401,25 @@ pub fn second_roots(home: &GraftHome, repo: &Repo, this: RootId) -> Result<Vec<S
     }
     found.sort_by(|a, b| (&a.record.path, a.record.id).cmp(&(&b.record.path, b.record.id)));
     Ok(found)
+}
+
+/// Why the Root of `repo` cannot be read, when a Root under `home` records
+/// this repository's path but is written by a newer Graft. Read-only: it
+/// never migrates the database it describes.
+fn unreadable_root(home: &GraftHome, repo: &Repo) -> Option<StoreError> {
+    let workdir = repo.workdir();
+    crate::inspect_roots(home)
+        .ok()?
+        .into_iter()
+        .find(|r| r.path.as_deref() == Some(workdir) && r.standing() == Some(Standing::Newer))
+        .and_then(|r| {
+            Some(StoreError::SchemaTooNew {
+                path: r.database(),
+                found: r.found?,
+                supported: SCHEMA_VERSION,
+                written_by: r.writer.map(|w| w.version),
+            })
+        })
 }
 
 /// The Root whose repository shares `repo`'s git directory: the one `repo`

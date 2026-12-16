@@ -1660,6 +1660,7 @@ dependencies = [
  "graft-sched",
  "graft-store",
  "predicates",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

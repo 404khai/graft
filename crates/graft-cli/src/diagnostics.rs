@@ -130,7 +130,7 @@ fn roots(home: &GraftHome) -> Value {
         Ok(r) => r,
         Err(e) => return json!({"error": e.to_string()}),
     };
-    roots
+    let mut out: Vec<Value> = roots
         .iter()
         .map(|(record, store)| {
             let mut states: BTreeMap<String, u64> = BTreeMap::new();
@@ -152,6 +152,8 @@ fn roots(home: &GraftHome) -> Value {
                 "path": record.path.display().to_string(),
                 "schema_version": store.schema_version().ok(),
                 "supported_schema_version": graft_store::SCHEMA_VERSION,
+                "standing": standing(store.schema_version().ok()),
+                "written_by": graft_store::writer::read(&home.root_dir(&record.id)).map(|w| w.version),
                 "integrity": integrity,
                 "grafts": grafts.as_ref().map_or_else(
                     |e| json!({"error": e.to_string()}),
@@ -159,7 +161,44 @@ fn roots(home: &GraftHome) -> Value {
                 ),
             })
         })
-        .collect()
+        .collect();
+    // A Root this graft cannot open is the one a bug report is usually about,
+    // and `list_roots` leaves it out: read it without opening it instead.
+    let readable: Vec<String> = roots
+        .iter()
+        .map(|(record, _)| record.id.to_string())
+        .collect();
+    for root in graft_store::inspect_roots(home).unwrap_or_default() {
+        let id = root.id.map(|id| id.to_string());
+        if id
+            .as_deref()
+            .is_some_and(|id| readable.iter().any(|r| r == id))
+        {
+            continue;
+        }
+        out.push(json!({
+            "id": id,
+            "path": root.path.as_ref().map(|p| p.display().to_string()),
+            "schema_version": root.found,
+            "supported_schema_version": graft_store::SCHEMA_VERSION,
+            "standing": standing(root.found),
+            "written_by": root.written_by(),
+            "written_at": root.writer.as_ref().and_then(|w| w.opened.clone()),
+            "error": root.error,
+            "database": root.database().display().to_string(),
+        }));
+    }
+    Value::Array(out)
+}
+
+/// How a schema version compares with this build, as JSON reports name it.
+pub(crate) fn standing(found: Option<u32>) -> &'static str {
+    match found {
+        Some(version) if version == graft_store::SCHEMA_VERSION => "current",
+        Some(version) if version < graft_store::SCHEMA_VERSION => "older",
+        Some(_) => "newer",
+        None => "unreadable",
+    }
 }
 
 fn daemon(home: &GraftHome) -> Value {
