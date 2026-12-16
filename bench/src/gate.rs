@@ -29,6 +29,9 @@ pub enum Verdict {
     Ties,
     /// Higher by more than the noise.
     Loses,
+    /// The two methods are not doing the same work, so the values are not
+    /// comparable and the gate neither passes nor fails on them.
+    Uncompared,
 }
 
 impl Verdict {
@@ -37,6 +40,7 @@ impl Verdict {
             Self::Beats => "beats",
             Self::Ties => "ties ⚠",
             Self::Loses => "loses ✗",
+            Self::Uncompared => "not like-for-like ⚠",
         }
     }
 }
@@ -133,15 +137,27 @@ pub fn matrix_checks(rows: &[Row]) -> Vec<Check> {
             } else {
                 TIME_FLOOR_S
             };
+            // `graft new` builds the fixture's shared dependency layer, so on
+            // a fixture with one the create cell compares a create that
+            // installs against a `git worktree add` that installs nothing.
+            // `ready, first agent` measures the same work on both sides.
+            let installs = *name == "create"
+                && crate::fixture::spec(fixture)
+                    .is_ok_and(|s| s.kind == crate::fixture::Kind::Node);
+            let verdict = if installs {
+                Verdict::Uncompared
+            } else {
+                compare(&g, &b, floor)
+            };
             out.push(Check {
                 fixture: fixture.clone(),
                 metric: format!("{name} x{agents}"),
                 method: method.clone(),
-                verdict: compare(&g, &b, floor),
                 graft: g,
                 base: b,
                 bytes: *bytes,
                 inside: false,
+                verdict,
             });
         }
     }
@@ -188,8 +204,12 @@ pub fn workload_checks(rows: &[WorkloadRow]) -> Vec<Check> {
 /// does not lose inside a workspace, and no graft method loses anywhere.
 #[must_use]
 pub fn passes(checks: &[Check], default: &str) -> bool {
-    !checks.is_empty()
-        && checks.iter().all(|c| {
+    let compared: Vec<&Check> = checks
+        .iter()
+        .filter(|c| c.verdict != Verdict::Uncompared)
+        .collect();
+    !compared.is_empty()
+        && compared.iter().all(|c| {
             c.verdict != Verdict::Loses
                 && (c.method != default || c.inside || c.verdict == Verdict::Beats)
         })
@@ -271,6 +291,21 @@ pub fn render(checks: &[Check], default: &str) -> String {
             c.verdict.label()
         );
     }
+    let uncompared: Vec<&Check> = checks
+        .iter()
+        .filter(|c| c.verdict == Verdict::Uncompared)
+        .collect();
+    if !uncompared.is_empty() {
+        out.push_str(
+            "\nNot like-for-like: `graft new` builds the fixture's shared dependency \
+             layer, so on these cells the graft's create installs and a `git worktree \
+             add` installs nothing. `ready, first agent` measures the same work on \
+             both sides and is the value to read.\n",
+        );
+        for c in uncompared {
+            let _ = writeln!(out, "- {} {} ({})", c.fixture, c.metric, c.method);
+        }
+    }
     out
 }
 
@@ -294,6 +329,57 @@ mod tests {
         // 1.8 vs 2.0 with 20% spread on the baseline (0.4): within noise.
         assert_eq!(compare(&s(1.8, 0.05), &s(2.0, 0.2), 0.1), Verdict::Ties);
         assert_eq!(compare(&s(2.5, 0.05), &s(2.0, 0.05), 0.1), Verdict::Loses);
+    }
+
+    #[test]
+    fn a_create_that_installs_is_not_compared() {
+        // `small` is a Node fixture, so `graft new` builds its layer while a
+        // `git worktree add` installs nothing.
+        let m = crate::report::Metrics {
+            create_median_s: 0.527,
+            create_total_s: 0.527,
+            ready_first_s: 0.7,
+            ready_median_s: 0.7,
+            disk_added_bytes: 1,
+            inodes_added: None,
+            entries_added: 0,
+            rss_create_bytes: None,
+            rss_prune_bytes: None,
+            create_p95_s: 0.527,
+            prune_median_s: 0.07,
+            prune_p95_s: 0.07,
+        };
+        let row = |method: &str| crate::report::Row {
+            run: 1,
+            fixture: "small".to_owned(),
+            files: 1_000,
+            method: method.to_owned(),
+            agents: 1,
+            outcome: Ok(m.clone()),
+        };
+        let checks = matrix_checks(&[row("graft"), row("worktree")]);
+        let create = checks
+            .iter()
+            .find(|c| c.metric == "create x1")
+            .expect("a create check");
+        assert_eq!(create.verdict, Verdict::Uncompared);
+        assert!(
+            checks
+                .iter()
+                .any(|c| c.metric == "ready, first agent x1" && c.verdict != Verdict::Uncompared),
+            "the like-for-like cell has to stay compared"
+        );
+        // An uncompared cell is never a loss, and the worktree side is
+        // uncompared too, so neither method is judged on it.
+        assert!(checks.iter().all(|c| c.verdict != Verdict::Loses));
+        assert_eq!(
+            checks
+                .iter()
+                .filter(|c| c.verdict == Verdict::Uncompared)
+                .count(),
+            1,
+            "the graft's create is the uncompared cell"
+        );
     }
 
     #[test]

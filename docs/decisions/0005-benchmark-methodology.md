@@ -68,3 +68,19 @@ C + E + G.
   mostly its checkout. This is what users get, and the summary says so.
 - Large cells (≈200k files × 16 agents) may not fit on small runners or
   laptops; they appear as skipped, never as missing.
+
+## Correction: a create that installs is not compared with one that does not
+
+`graft new` applies the fixture's `[[layer]]` declarations, so on a fixture
+that declares one it installs as part of creating the workspace; `git worktree
+add` installs nothing, and the harness measures the install on that side in
+**ready** instead. The `create` cell on such a fixture therefore compared
+different work, and the largest "loss" in every gate report — `small create x1`
+at 4.84× — was that comparison and not a cost a user pays.
+
+`graft-bench gate` now marks the `create` cell of a fixture whose layers install
+as **not like-for-like**, excludes it from the pass/fail verdict, counts it in
+neither beats nor ties nor losses, and lists it under the tables with the reason.
+**ready, first agent** already measures create + install + a passing test on both
+sides and is the value to read. Nothing is hidden: the number stays in
+`summary.md` and in the gate table, labelled.
