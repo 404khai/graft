@@ -231,10 +231,10 @@ fn report_sandbox(
             "if the command needs them, pass write: [PATH] or dev_caches: true to graft_run, or add them to [sandbox] write in graft.toml",
         ).to_owned())
     };
-    if unreadable {
-        // The log never showed a denial made after this run, so it may be
-        // lagging, or dropping reports, or broken: saying nothing about the
-        // sandbox would claim the run wrote what it asked for.
+    if unreadable && !ended.status.success() {
+        // The log never showed a denial made after this failing run, so it
+        // may be lagging or dropping reports: silence would let the run's
+        // failure be read as the sandbox having refused nothing.
         hint = Some(
             crate::agent::suggest(
                 "the unified log did not show whether a write was refused during this run, so a refused write may be missing from this report",
