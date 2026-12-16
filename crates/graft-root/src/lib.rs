@@ -585,6 +585,109 @@ impl Repo {
             .map_err(|e| git_err("reading a tree")(Box::new(e)))
     }
 
+    /// Whether git would convert line endings on the way in or out because
+    /// `core.autocrlf` is `true` or `input`: the one reason a path with no
+    /// attribute of its own still has two forms.
+    #[must_use]
+    pub fn converts_line_endings(&self) -> bool {
+        self.repo
+            .config_snapshot()
+            .string("core.autocrlf")
+            .is_some_and(|v| {
+                let v = String::from_utf8_lossy(&v).to_ascii_lowercase();
+                v == "true" || v == "input"
+            })
+    }
+
+    /// The first line of `commit`'s message, without a trailing newline;
+    /// `None` if it has no message.
+    ///
+    /// # Errors
+    ///
+    /// If the commit cannot be read.
+    pub fn subject(&self, commit: &CommitId) -> Result<Option<String>> {
+        let oid = gix::ObjectId::from_hex(commit.as_str().as_bytes())
+            .map_err(|e| git_err("parsing a commit id")(Box::new(e)))?;
+        let commit = self
+            .repo
+            .find_commit(oid)
+            .map_err(|e| git_err("reading a commit")(Box::new(e)))?;
+        Ok(commit.message_raw().ok().map(|m| {
+            let m = String::from_utf8_lossy(m);
+            m.lines().next().unwrap_or_default().trim_end().to_owned()
+        }))
+    }
+
+    /// Copies into this repository every object `new` needs that it does not
+    /// have yet, reading them through the object store of the repository at
+    /// `from` (a graft checkout, which shares this one's objects through
+    /// `objects/info/alternates`).
+    ///
+    /// This is what makes a landing cheap: a commit built in a scratch
+    /// checkout adds a handful of objects, and copying them is a few file
+    /// writes instead of a `git push` that spawns `receive-pack`,
+    /// `pack-objects` and `unpack-objects`. Returns how many were copied.
+    ///
+    /// # Errors
+    ///
+    /// If an object cannot be read from `from` or written here.
+    pub fn copy_objects_from(&self, from: &Path, new: &CommitId) -> Result<usize> {
+        use gix::objs::Write as _;
+        let source =
+            gix::open(from).map_err(|e| git_err("opening a graft checkout")(Box::new(e)))?;
+        let target = new
+            .as_str()
+            .parse::<gix::ObjectId>()
+            .map_err(|e| git_err("parsing a commit id")(Box::new(e)))?;
+        let mut stack = vec![target];
+        let mut copied = 0;
+        let mut seen = std::collections::HashSet::new();
+        while let Some(oid) = stack.pop() {
+            if !seen.insert(oid) || self.repo.has_object(oid) {
+                continue;
+            }
+            let object = source
+                .find_object(oid)
+                .map_err(|e| git_err("reading an object")(Box::new(e)))?;
+            let kind = object.kind;
+            let data = object.data.clone();
+            match kind {
+                gix::object::Kind::Commit => {
+                    let commit = object
+                        .try_into_commit()
+                        .map_err(|e| git_err("reading a commit")(Box::new(e)))?;
+                    for parent in commit.parent_ids() {
+                        stack.push(parent.detach());
+                    }
+                    stack.push(
+                        commit
+                            .tree_id()
+                            .map_err(|e| git_err("reading a tree")(Box::new(e)))?
+                            .detach(),
+                    );
+                }
+                gix::object::Kind::Tree => {
+                    let tree = object
+                        .try_into_tree()
+                        .map_err(|e| git_err("reading a tree")(Box::new(e)))?;
+                    for entry in tree.iter() {
+                        let entry =
+                            entry.map_err(|e| git_err("reading a tree entry")(Box::new(e)))?;
+                        if entry.mode().is_tree() || entry.mode().is_blob_or_symlink() {
+                            stack.push(entry.object_id());
+                        }
+                    }
+                }
+                gix::object::Kind::Blob | gix::object::Kind::Tag => {}
+            }
+            self.repo
+                .write_buf(kind, &data)
+                .map_err(|e| git_err("writing an object")(Box::new(e)))?;
+            copied += 1;
+        }
+        Ok(copied)
+    }
+
     /// The [`RootId`] this repository would be registered under now.
     ///
     /// # Errors
