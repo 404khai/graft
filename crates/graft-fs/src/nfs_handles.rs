@@ -1,4 +1,4 @@
-//! The write handles of the NFS adapter (ADR 0009, ADR 0060).
+//! The write handles of the NFS adapter (ADR 0009, ADR 0061).
 //!
 //! NFS version 3 has no open or close, so the server keeps one write handle
 //! per inode and releases it — journaling the file — once the file has gone

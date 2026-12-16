@@ -437,7 +437,7 @@ fn kept_page_cache_never_hides_a_write() {
 }
 
 /// A file closed in a graft is in its delta, byte for byte, while seven
-/// other writers are closing theirs (ADR 0060). graftd journals a file when
+/// other writers are closing theirs (ADR 0061). graftd journals a file when
 /// its close arrives, so the kernel may not acknowledge a write before the
 /// daemon has its bytes: with `FUSE_WRITEBACK_CACHE` a close could journal a
 /// file whose data was still on its way, and the delta kept the old bytes.

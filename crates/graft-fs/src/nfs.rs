@@ -138,7 +138,7 @@ fn blocking<T>(op: &'static str, f: impl FnOnce() -> T) -> T {
 /// The NFS file system of one graft.
 pub(crate) struct NfsFs {
     view: Arc<GraftView>,
-    /// Files with an open write handle, one per inode (ADR 0060).
+    /// Files with an open write handle, one per inode (ADR 0061).
     writers: Mutex<NfsHandles>,
 }
 
@@ -167,7 +167,7 @@ impl NfsFs {
     /// Keeps the handle `fh` opened by CREATE as the inode's write handle,
     /// unless a write opened one first, in which case that one is kept and
     /// `fh` is closed: a handle dropped from the table would never be
-    /// released, so the file would never reach its last close (ADR 0060).
+    /// released, so the file would never reach its last close (ADR 0061).
     fn track(&self, ino: Ino, fh: u64) {
         let extra = self
             .writers
@@ -681,7 +681,7 @@ impl Mounted {
 mod tests {
     //! The procedure handlers, driven without mounting anything (which
     //! only macOS can do), so the adapter's write path is tested on Linux
-    //! CI as well (ADR 0060).
+    //! CI as well (ADR 0061).
     #![allow(clippy::unwrap_used)]
 
     use std::path::Path;
@@ -816,7 +816,7 @@ mod tests {
 
     /// The failure `conformance::concurrent_writers` reported on macOS:
     /// 400 change rows against 401, because a file left with an untracked
-    /// second handle — two CREATEs used to do that, ADR 0060 — was never
+    /// second handle — two CREATEs used to do that, ADR 0061 — was never
     /// journaled. Journaling on every close, not only the last, keeps the
     /// bytes in the delta.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

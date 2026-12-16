@@ -1,4 +1,4 @@
-# 0060: Journal only bytes graftd already has
+# 0061: Journal only bytes graftd already has
 
 Status: accepted
 

@@ -108,7 +108,7 @@ contents about three runs in five, with every other change in this branch
 disabled. Removing the two counters and keeping the `ENOTSUP` answers makes the
 suite pass on repeated runs. Two atomic increments should not be able to do
 that, so the mechanism is unexplained rather than fixed; the counters bought
-nothing, so they are gone. **ADR 0060 found the cause**: it was the
+nothing, so they are gone. **ADR 0061 found the cause**: it was the
 `FUSE_WRITEBACK_CACHE` this branch enabled, not the counters — a journal copy
 could be taken before a write the kernel had not yet delivered. The counters
 only shifted the timing, and five runs per configuration cannot tell a 20 %

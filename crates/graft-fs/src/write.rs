@@ -304,7 +304,7 @@ impl GraftView {
             return Ok(());
         };
         // The copy is taken with no write in the middle of it, and a write
-        // that lands after it sets `dirty` again (ADR 0060).
+        // that lands after it sets `dirty` again (ADR 0061).
         let _snapshot = lock(&s.bytes);
         if !s.dirty.swap(false, Ordering::AcqRel) {
             if sync {
@@ -531,7 +531,7 @@ impl GraftView {
         }
         // Held until the bytes are in the file: a journal copy taken
         // meanwhile waits for them, and one taken before them leaves the
-        // file dirty, so they are journaled by the next copy (ADR 0060).
+        // file dirty, so they are journaled by the next copy (ADR 0061).
         let mut writing = None;
         let file = match &h.src {
             Src::Staged(s) => {

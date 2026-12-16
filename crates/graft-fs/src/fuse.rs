@@ -42,7 +42,7 @@ const MAX_BACKGROUND: u16 = 64;
 /// `FUSE_WRITEBACK_CACHE` is deliberately not among the capabilities: it
 /// lets the kernel acknowledge a write before graftd has its bytes, so a
 /// close can reach the daemon first and journal the file without them
-/// (ADR 0060). Every other capability here is safe for a daemon that keeps
+/// (ADR 0061). Every other capability here is safe for a daemon that keeps
 /// its own copy of the tree.
 fn negotiate(config: &mut KernelConfig) {
     for cap in [
