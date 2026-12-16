@@ -2022,12 +2022,14 @@ fn attempt(
     let mut scratch = Scratch::for_head(ctx, kept.take(), head)?;
     // What the target holds for each incoming path, read while the checkout
     // is exactly its head, before any of the graft's history goes in.
-    let before = baselines(&scratch.dir, &diffs)?;
+    let before = time("integrate: baselines", || baselines(&scratch.dir, &diffs))?;
     // Whether a resolver or test gate ran in the checkout: then it is
     // never reused.
     let mut ran = false;
     let result = (|scratch: &mut Scratch| -> anyhow::Result<Outcome> {
-        let merger = Merger::detect();
+        let merger = time("integrate: merger", || {
+            Ok::<_, anyhow::Error>(Merger::detect())
+        })?;
         let source = ctx.dir(record);
         let mut log = String::new();
         let prepared = match time("integrate: replay", || {
@@ -2067,7 +2069,7 @@ fn attempt(
                 return Ok(stop);
             }
         }
-        let lost = lost_paths(&before, &dir)?;
+        let lost = time("integrate: lost paths", || lost_paths(&before, &dir))?;
         if let Some(warning) = stale_warning(
             &lost,
             record.name.as_str(),
@@ -2184,7 +2186,9 @@ fn finish_tree(
     ran: &mut bool,
     log: &mut String,
 ) -> anyhow::Result<Option<Outcome>> {
-    drop_sidecars(dir, spec, diffs, log)?;
+    time("integrate: sidecars", || {
+        drop_sidecars(dir, spec, diffs, log)
+    })?;
     if spec.test.is_some() && !*ran {
         link_layers(ctx, head, dir)?;
         *ran = true;
@@ -2669,13 +2673,18 @@ fn process(
             None => Outcome::stop(IntegrationState::Failed, "the graft no longer exists"),
         };
         let mut outcome = outcome;
-        note_checkout(ctx, &entry, &mut outcome, out);
-        ctx.located.store.set_integration(
-            entry.id,
-            outcome.state,
-            &outcome.output,
-            outcome.commit.as_deref(),
-        )?;
+        time("integrate: note checkout", || {
+            note_checkout(ctx, &entry, &mut outcome, out);
+            Ok::<_, anyhow::Error>(())
+        })?;
+        time("integrate: record outcome", || {
+            ctx.located.store.set_integration(
+                entry.id,
+                outcome.state,
+                &outcome.output,
+                outcome.commit.as_deref(),
+            )
+        })?;
         ungated |= outcome.ungated;
         results.push(serde_json::json!({
             "graft": entry.graft_name.as_str(),
@@ -2756,7 +2765,7 @@ pub(crate) fn integrate(
     args: &IntegrateArgs,
     env: &Environment,
 ) -> anyhow::Result<(Output, std::process::ExitCode)> {
-    let mut ctx = open(env)?;
+    let mut ctx = time("integrate: open", || open(env))?;
     let target = target_branch(&ctx, args.onto.as_deref())?;
     start_of(&ctx, &target, args.create_branch)?;
     if let Some(t) = &args.task
@@ -2774,17 +2783,20 @@ pub(crate) fn integrate(
             );
         }
     }
-    for n in &args.names {
-        let name = parse_name(n)?;
-        let record = find(&ctx.located.store, &name)?;
-        ctx.located.store.enqueue(
-            record.id,
-            &name,
-            &target,
-            args.message.as_deref(),
-            args.dry_run,
-        )?;
-    }
+    time("integrate: enqueue", || -> anyhow::Result<()> {
+        for n in &args.names {
+            let name = parse_name(n)?;
+            let record = find(&ctx.located.store, &name)?;
+            ctx.located.store.enqueue(
+                record.id,
+                &name,
+                &target,
+                args.message.as_deref(),
+                args.dry_run,
+            )?;
+        }
+        Ok(())
+    })?;
     let mut out = Output::default();
     // Flag overlapping live grafts before anything lands (Radar, ADR 0016).
     // An overlap is a pair, so one live graft cannot have any, and finding
@@ -2798,7 +2810,9 @@ pub(crate) fn integrate(
         })?
     };
     out.warnings.extend(lines);
-    let ok = process(&mut ctx, args, &mut out, &overlaps)?;
+    let ok = time("integrate: process", || {
+        process(&mut ctx, args, &mut out, &overlaps)
+    })?;
     let code = if ok {
         std::process::ExitCode::SUCCESS
     } else {
