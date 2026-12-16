@@ -83,7 +83,7 @@ graft ls                  # name, base, state, changed files, unshared disk
 graft status auth         # what changed since the base
 graft diff auth           # as a unified diff; --stat for a summary
 graft diff                # in a graft, its diff; in Root, a summary of every live graft
-graft prune auth          # refuses if work would be lost; --discard throws it away
+graft prune auth          # refuses if work would be lost or a process is in it; --discard overrides
 graft forget              # remove this Root's records; no file is touched
 ```
 

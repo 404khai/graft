@@ -181,7 +181,8 @@ pub(crate) struct PruneArgs {
     name: String,
     /// Prune even if work would be lost: changes in the graft's working
     /// tree that are in no commit (a landed graft's stale tree has one too),
-    /// or commits Root does not have. That work is discarded.
+    /// or commits Root does not have, or a process working in it. That work
+    /// is discarded, and the process loses its files.
     #[arg(long, visible_alias = "force")]
     discard: bool,
     /// Print JSON: `{name, pruned}`.
@@ -1946,6 +1947,61 @@ fn would_lose(name: &GraftName, why: &str, record: &GraftRecord) -> anyhow::Erro
     )
 }
 
+/// Refuses to remove `dir` while a process is working inside it, naming the
+/// processes (ADR 0077). `skip` holds pids that serve the directory rather
+/// than work in it (graftd, for a virtual graft).
+fn refuse_if_in_use(
+    name: &GraftName,
+    dir: &Path,
+    skip: &[u32],
+    out: &mut Output,
+) -> anyhow::Result<()> {
+    match crate::inuse::inside(dir, skip) {
+        crate::inuse::Scan::Looked(found) if found.is_empty() => Ok(()),
+        crate::inuse::Scan::Looked(found) => Err(in_use(name, &found)),
+        // Not being able to look is not a reason to refuse, but it is a
+        // reason not to claim the directory is free.
+        crate::inuse::Scan::Unsupported(why) => {
+            out.warnings.push(format!(
+                "could not check whether a process is working in graft {name} ({why}); nothing was checked"
+            ));
+            Ok(())
+        }
+    }
+}
+
+/// The refusal to prune graft `name` while `found` work inside it. Pruning
+/// does not stop them: that is the caller's, or `--discard`'s, decision.
+fn in_use(name: &GraftName, found: &[crate::inuse::Holder]) -> anyhow::Error {
+    const NAMED: usize = 10;
+    let mut named = crate::inuse::lines(found);
+    if found.len() > NAMED {
+        named.truncate(NAMED);
+        named.push(format!("  and {} more process(es)", found.len() - NAMED));
+    }
+    let discard = crate::agent::suggest(
+        "rerun with --discard (or --force) to remove the graft anyway",
+        "call graft_prune with force: true and confirm: true to remove it anyway",
+    );
+    let one = found.len() == 1;
+    let stop = if one { "it" } else { "them" };
+    crate::agent::coded(
+        "graft_in_use",
+        format!(
+            "graft {name} is in use: {count} process{es} {is} working in it, and pruning would pull the files {theirs} out from under {stop}:\n{}",
+            named.join("\n"),
+            count = found.len(),
+            es = if one { "" } else { "es" },
+            is = if one { "is" } else { "are" },
+            theirs = if one { "it" } else { "them" },
+        ),
+        Some(format!(
+            "stop {} and prune again; or {discard}",
+            if one { "it" } else { "them" }
+        )),
+    )
+}
+
 /// One line on a commit pruning would lose.
 pub(crate) fn describe_lost(lost: &graft_root::graft::Unintegrated) -> String {
     let reference = lost
@@ -2114,6 +2170,17 @@ pub(crate) fn prune(args: &PruneArgs, env: &Environment) -> anyhow::Result<Outpu
     if record.backend.is_virtual() {
         return prune_virtual(&mut ctx, &record, args.discard, args.json);
     }
+    let mut out = Output::default();
+    // A process working in the tree loses the files under it. An adopted
+    // graft's directory is not graft's to delete, so nothing is taken from
+    // it (ADR 0077).
+    if !args.discard
+        && record.state != GraftState::Pruned
+        && record.workdir.is_none()
+        && path.is_dir()
+    {
+        refuse_if_in_use(&name, &path, &[], &mut out)?;
+    }
     // The lost-work check below covers the graft's branch only when its
     // working tree is still there to check.
     let checked = args.discard
@@ -2145,7 +2212,6 @@ pub(crate) fn prune(args: &PruneArgs, env: &Environment) -> anyhow::Result<Outpu
     if record.state != GraftState::Pruned {
         ctx.located.store.set_state(record.id, GraftState::Pruned)?;
     }
-    let mut out = Output::default();
     crate::blueprints::release(&mut ctx, &record, &mut out)?;
     // An adopted graft is not graft's to remove: its directory stays where
     // the agent put it, and graft only forgets the record (ADR 0051).
@@ -2305,6 +2371,12 @@ fn prune_virtual(
     let mut saved = None;
     if record.state != GraftState::Pruned && !force {
         let mount = ctx.backend.path(name);
+        // graftd serves the mount and holds it open; it is not a process
+        // working in the graft (ADR 0077).
+        let serving: Vec<u32> = client.ping().map(|p| vec![p.pid]).unwrap_or_default();
+        if mount.is_dir() {
+            refuse_if_in_use(name, &mount, &serving, &mut out)?;
+        }
         let since = since_base(ctx, record)?;
         if let Some(why) = crate::virtual_grafts::work_at_risk(
             &ctx.home,

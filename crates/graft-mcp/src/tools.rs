@@ -333,12 +333,12 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_prune",
             "Remove a graft",
-            "Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes in its working tree that are in no commit, including a landed graft's stale tree (it landed, so only what it holds beyond the landed commit counts), and commits Root does not have. Work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}.",
+            "Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes in its working tree that are in no commit, including a landed graft's stale tree (it landed, so only what it holds beyond the landed commit counts), and commits Root does not have. Work whose files are already on a branch (materialized, or pushed for a PR) is not lost. Also refuses while a process is working in the graft (code graft_in_use): its working directory, executable or an open file is inside, and removing the tree would pull those files out from under it; the processes are named. force discards both and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}.",
             json!({
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": NAME},
-                    "force": {"type": "boolean", "description": "Discard that work (the CLI also takes --discard)."},
+                    "force": {"type": "boolean", "description": "Discard that work, and any process working in the graft (the CLI also takes --discard)."},
                     "confirm": {"type": "boolean", "description": "Required (true) with force."}
                 },
                 "required": ["name"],
