@@ -135,17 +135,19 @@ fn a_failed_run_names_the_writes_the_sandbox_refused() {
         assert!(stderr.contains(&escape.display().to_string()), "{stderr}");
         assert!(stderr.contains("--write PATH"), "{stderr}");
     } else {
-        // macOS drops kernel sandbox reports from the unified log when it
-        // is overloaded; then there is nothing for Graft to read. Only a
-        // log that records a plain sandbox-exec denial right now makes the
-        // missing list Graft's fault.
+        // Only a log that holds *this run's* denial makes the missing list
+        // Graft's fault: macOS drops kernel sandbox reports when it is
+        // overloaded, and a probe elsewhere says nothing about this one.
+        let (held, asked) = logged_denial(&escape);
         assert!(
-            !denials_are_logged(),
-            "the log records denials, but graft run named none: {stderr}"
+            !held,
+            "the log holds this run's denial, but graft run named none: {stderr}\n{asked}"
         );
         #[allow(clippy::print_stderr)] // a skipped check must say so
         {
-            eprintln!("skipped: the unified log is dropping sandbox reports, so no denial list");
+            eprintln!(
+                "skipped: the unified log never held this run's denial, so there was none to name:\n{asked}"
+            );
         }
     }
     assert!(!escape.exists());
@@ -155,29 +157,50 @@ fn a_failed_run_names_the_writes_the_sandbox_refused() {
         .stderr(predicate::str::contains("sandbox").not());
 }
 
-/// Whether the unified log records a Seatbelt denial at the moment: a
-/// tagged `sandbox-exec` denial is looked for, as `graft run` looks.
+/// Whether the unified log holds the sandbox denial for `path`, asked until
+/// it shows up, with the queries and their matches as evidence.
+///
+/// logd stores a kernel sandbox report seconds after the fact on a loaded
+/// machine, so a single early look would report the log's pace rather than
+/// Graft's reading: this waits up to 20 s for the denial, and only then says
+/// whether there was one for Graft to name.
 #[cfg(target_os = "macos")]
-pub(super) fn denials_are_logged() -> bool {
-    let tag = format!(
-        "graft-test-probe-{}",
-        graft_core::GraftId::random().unwrap()
-    );
-    let profile = format!(
-        "(version 1)(allow default)(deny file-write* (with message \"{tag}\"))(allow file-write* (literal \"/dev/null\"))"
-    );
-    let target = std::env::temp_dir().join(&tag);
-    let _ = std::process::Command::new("/usr/bin/sandbox-exec")
-        .args(["-p", &profile, "/usr/bin/touch"])
-        .arg(&target)
-        .output();
-    let _ = std::fs::remove_file(&target);
-    std::thread::sleep(std::time::Duration::from_secs(1));
-    std::process::Command::new("/usr/bin/log")
-        .args(["show", "--style", "ndjson", "--last", "30s", "--predicate"])
-        .arg(format!("eventMessage CONTAINS \"{tag}\""))
-        .output()
-        .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("deny("))
+pub(super) fn logged_denial(path: &Path) -> (bool, String) {
+    let needle = path.display().to_string();
+    let predicate = format!("eventMessage CONTAINS \"{needle}\"");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut asked = String::new();
+    loop {
+        let out = std::process::Command::new("/usr/bin/log")
+            .args(["show", "--style", "ndjson", "--last", "300s", "--predicate"])
+            .arg(&predicate)
+            .output();
+        let mut hits: Vec<String> = Vec::new();
+        if let Ok(o) = &out {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                if line.contains(" deny(") {
+                    hits.push(line.to_owned());
+                }
+            }
+        }
+        let _ = std::fmt::Write::write_fmt(
+            &mut asked,
+            format_args!(
+                "log show --last 300s --predicate '{predicate}': {} match(es)\n",
+                hits.len()
+            ),
+        );
+        for hit in hits.iter().take(3) {
+            let _ = std::fmt::Write::write_fmt(&mut asked, format_args!("  {hit}\n"));
+        }
+        if !hits.is_empty() {
+            return (true, asked);
+        }
+        if std::time::Instant::now() >= deadline {
+            return (false, asked);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -192,13 +215,16 @@ fn a_successful_run_warns_about_refused_writes() {
     assert!(!escape.exists());
     let stderr = String::from_utf8_lossy(&out.get_output().stderr);
     if !stderr.contains("the sandbox refused") {
+        let (held, asked) = logged_denial(&escape);
         assert!(
-            !denials_are_logged(),
-            "the log records denials, but graft run named none: {stderr}"
+            !held,
+            "the log holds this run's denial, but graft run named none: {stderr}\n{asked}"
         );
         #[allow(clippy::print_stderr)]
         {
-            eprintln!("skipped: the unified log is dropping sandbox reports, so no denial warning");
+            eprintln!(
+                "skipped: the unified log never held this run's denial, so there was nothing to warn about:\n{asked}"
+            );
         }
         return;
     }

@@ -115,7 +115,7 @@ pub(crate) fn run(args: &RunArgs, env: &Environment) -> anyhow::Result<(Output, 
     let command = command_or_shell(&args.command);
     let ended = run_in(&ctx, &record, &write, &command, &mut out, None)?;
     let took = started.elapsed();
-    let sandbox = report_sandbox(&ended, &command, took);
+    let sandbox = report_sandbox(&ended, &command, started);
     out.warnings.extend(sandbox.note());
     crate::agent::report_run(ended.status, took, &sandbox);
     Ok((out, exit_code(ended.status)))
@@ -209,12 +209,20 @@ fn dev_cache_paths() -> Vec<PathBuf> {
 
 /// Looks for the sandbox's part in a completed run: the writes it denied
 /// (macOS logs them, tagged), and a hint for what to do about them.
-fn report_sandbox(ended: &Ended, command: &[OsString], took: std::time::Duration) -> SandboxReport {
-    let denied = ended
+fn report_sandbox(
+    ended: &Ended,
+    command: &[OsString],
+    started: std::time::Instant,
+) -> SandboxReport {
+    let logged = ended
         .tag
         .as_deref()
-        .map(|tag| logged_denials(tag, took))
-        .unwrap_or_default();
+        .map_or(Logged::Read(Vec::new()), |tag| logged_denials(tag, started));
+    let unreadable = matches!(logged, Logged::Unreadable);
+    let denied = match logged {
+        Logged::Read(paths) => paths,
+        Logged::Unreadable => Vec::new(),
+    };
     let mut hint = if denied.is_empty() {
         None
     } else {
@@ -223,6 +231,18 @@ fn report_sandbox(ended: &Ended, command: &[OsString], took: std::time::Duration
             "if the command needs them, pass write: [PATH] or dev_caches: true to graft_run, or add them to [sandbox] write in graft.toml",
         ).to_owned())
     };
+    if unreadable {
+        // The log never showed a denial made after this run, so it may be
+        // lagging, or dropping reports, or broken: saying nothing about the
+        // sandbox would claim the run wrote what it asked for.
+        hint = Some(
+            crate::agent::suggest(
+                "the unified log did not show whether a write was refused during this run, so a refused write may be missing from this report",
+                "the unified log did not show whether a write was refused during this run, so a refused write may be missing from sandbox.denied",
+            )
+            .to_owned(),
+        );
+    }
     if cfg!(target_os = "macos") && !ended.status.success() && runs_swiftpm(command) {
         let swift = "SwiftPM sandboxes manifests and plugins itself, which macOS refuses inside graft run's sandbox (`sandbox_apply: Operation not permitted`): pass --disable-sandbox to swift (graft run still confines it), with dev caches allowed";
         hint = Some(match hint {
@@ -244,52 +264,147 @@ fn runs_swiftpm(command: &[OsString]) -> bool {
     })
 }
 
-/// Paths of the writes Seatbelt denied under `tag` in the last `took`
-/// (plus a margin), from the unified log; empty where there is no log.
-fn logged_denials(tag: &str, took: std::time::Duration) -> Vec<String> {
-    #[cfg(target_os = "macos")]
-    {
-        // The kernel logs a denial as it happens, but `log show` sees it
-        // only once logd has stored it: about a second on a loaded CI
-        // runner. Ask again with growing pauses (2 s in all) until it
-        // shows up.
-        let secs = took.as_secs() + 10;
-        for pause_ms in [300, 700, 1000] {
-            std::thread::sleep(std::time::Duration::from_millis(pause_ms));
-            let out = Command::new("/usr/bin/log")
-                .args(["show", "--style", "ndjson", "--last"])
-                .arg(format!("{secs}s"))
-                .arg("--predicate")
-                .arg(format!("eventMessage CONTAINS \"{tag}\""))
-                .stdin(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .output();
-            match out {
-                Ok(o) if o.status.success() => {
-                    let denied = parse_denials(&String::from_utf8_lossy(&o.stdout));
-                    if !denied.is_empty() {
-                        return denied;
-                    }
-                }
-                // No usable log: asking again will not help.
-                Ok(_) | Err(_) => return Vec::new(),
+/// What the unified log holds for one run's denials.
+#[derive(Debug)]
+enum Logged {
+    /// The log has caught up past the run: every denial it holds for the
+    /// run, possibly none.
+    Read(Vec<String>),
+    /// The log did not record even a denial made after the run, so whether
+    /// the run's writes were refused cannot be said.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    Unreadable,
+}
+
+/// The tag of the denial made after a run, to learn whether the log is
+/// recording denials at all. It shares the run's session, without the run
+/// tag's prefix, so it never matches as a denial of the run.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn probe_tag(tag: &str) -> String {
+    match tag.strip_prefix("graft-run-") {
+        Some(session) => format!("graft-probe-{session}"),
+        None => format!("graft-probe-{tag}"),
+    }
+}
+
+/// The longest a run waits for the log to catch up. logd stores a kernel
+/// sandbox report some seconds after the fact on a loaded machine (about
+/// 5 s observed at worst on a CI runner), and a report it drops never
+/// arrives, so this is a bound on the wait, not a promise about the log.
+#[cfg(target_os = "macos")]
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// How long a run waits when its probe denial could not be made, so there is
+/// no way to tell the log has caught up.
+#[cfg(target_os = "macos")]
+const SETTLE_UNPROBED: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The writes Seatbelt denied under `tag` since `started`, from the unified
+/// log, once the log can be trusted to be current.
+///
+/// The kernel logs a denial as it happens, but `log show` sees it only once
+/// logd has stored it, which on a loaded CI runner takes seconds. Asking a
+/// fixed number of times therefore reports "no denials" for a run whose
+/// denial was merely late. Instead, a denial is made *after* the run and the
+/// log is asked until it holds that one: everything older is stored by then,
+/// so the answer can be believed, and an ordinary run pays only until that
+/// denial lands.
+#[cfg(target_os = "macos")]
+fn logged_denials(tag: &str, started: std::time::Instant) -> Logged {
+    let probe = probe_tag(tag);
+    let probing = emit_probe(&probe);
+    let deadline = std::time::Instant::now() + SETTLE;
+    let unprobed = std::time::Instant::now() + SETTLE_UNPROBED;
+    let mut pause = std::time::Duration::from_millis(120);
+    let mut answered = false;
+    let mut caught_up = false;
+    loop {
+        std::thread::sleep(pause);
+        // The window is anchored on the run's own start, so no retry can
+        // slide it past the denial it is looking for.
+        if let Some(ndjson) = ask(&tag_predicate(tag, &probe), started.elapsed()) {
+            answered = true;
+            caught_up |= mentions_denial(&ndjson, &probe);
+            let denied = parse_denials(&ndjson, tag);
+            if !denied.is_empty() {
+                return Logged::Read(denied);
+            }
+            if caught_up || (!probing && std::time::Instant::now() >= unprobed) {
+                return Logged::Read(Vec::new());
             }
         }
-        Vec::new()
+        if std::time::Instant::now() >= deadline {
+            // Nothing was answered, or the log never showed a later denial:
+            // reporting the run as denial-free would be a guess.
+            return Logged::Unreadable;
+        }
+        pause = (pause * 2).min(std::time::Duration::from_secs(1));
     }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = (tag, took);
-        Vec::new()
-    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn logged_denials(tag: &str, started: std::time::Instant) -> Logged {
+    let _ = (tag, started);
+    Logged::Read(Vec::new())
+}
+
+/// The `log show` predicate for a run's denials and its probe.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn tag_predicate(tag: &str, probe: &str) -> String {
+    format!("eventMessage CONTAINS \"{tag}\" OR eventMessage CONTAINS \"{probe}\"")
+}
+
+/// `log show` over `since` (plus a margin) as ndjson; `None` where the log
+/// could not be read, which a busy log store causes and a retry fixes.
+#[cfg(target_os = "macos")]
+fn ask(predicate: &str, since: std::time::Duration) -> Option<String> {
+    let secs = since.as_secs() + 3;
+    let out = Command::new("/usr/bin/log")
+        .args(["show", "--style", "ndjson", "--last"])
+        .arg(format!("{secs}s"))
+        .arg("--predicate")
+        .arg(predicate)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Makes Seatbelt log one denial under `probe`; false where it could not be
+/// made, leaving the log's currency unknown.
+#[cfg(target_os = "macos")]
+fn emit_probe(probe: &str) -> bool {
+    let target = std::env::temp_dir().join(probe);
+    let made = graft_sandbox::seatbelt_denial_probe(probe, &target)
+        .status()
+        .is_ok_and(|status| !status.success());
+    let _ = std::fs::remove_file(&target);
+    made
+}
+
+/// Whether the log holds a denial tagged `probe` (our own `log show`
+/// invocations are logged with the probe in their arguments, so the denial
+/// itself is what is looked for).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn mentions_denial(ndjson: &str, probe: &str) -> bool {
+    ndjson.lines().any(|line| {
+        serde_json::from_str::<serde_json::Value>(line)
+            .ok()
+            .and_then(|v| v["eventMessage"].as_str().map(str::to_owned))
+            .is_some_and(|msg| msg.contains(probe) && msg.contains(" deny("))
+    })
 }
 
 /// Denied paths from `log show --style ndjson` lines such as
 /// `Sandbox: touch(42) deny(1) file-write-create /a b/c\n<tag>`, unique,
-/// in order.
+/// in order. Only events carrying `tag` count: the log holds other
+/// processes' denials too.
 // Only macOS has the log; the parser is unit-tested everywhere.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn parse_denials(ndjson: &str) -> Vec<String> {
+fn parse_denials(ndjson: &str, tag: &str) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     for line in ndjson.lines() {
         let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
@@ -298,6 +413,9 @@ fn parse_denials(ndjson: &str) -> Vec<String> {
         let Some(msg) = v["eventMessage"].as_str() else {
             continue;
         };
+        if !msg.contains(tag) {
+            continue;
+        }
         let first = msg.lines().next().unwrap_or_default();
         let Some(at) = first.find(" deny(") else {
             continue;
@@ -710,17 +828,36 @@ mod tests {
             r#"{"eventMessage":"Sandbox: clang(43) deny(3) file-write-data /var/folders/c0/C/clang/ModuleCache\ngraft-run-t"}"#,
             r#"{"eventMessage":"Sandbox: touch(44) deny(1) file-write-create /Users/a/Library/Caches/x y\ngraft-run-t"}"#,
             r#"{"eventMessage":"Sandbox: cat(45) deny(1) file-read-data /secret\ngraft-run-t"}"#,
-            r#"{"eventMessage":"log run noninteractively"}"#,
+            // Another process's denial, and our own query, carry a tag too.
+            r#"{"eventMessage":"Sandbox: touch(46) deny(1) file-write-create /tmp/other\ngraft-run-u"}"#,
+            r#"{"eventMessage":"Sandbox: touch(47) deny(1) file-write-create /tmp/probe\ngraft-probe-t"}"#,
+            r#"{"eventMessage":"log run noninteractively, args: 'log' 'show' '--predicate' 'eventMessage CONTAINS \"graft-run-t\"'"}"#,
             "not json",
         ]
         .join("\n");
         assert_eq!(
-            parse_denials(&log),
+            parse_denials(&log, "graft-run-t"),
             [
                 "/Users/a/Library/Caches/x y",
                 "/var/folders/c0/C/clang/ModuleCache"
             ]
         );
+        assert_eq!(parse_denials(&log, "graft-run-v"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn only_a_probe_denial_shows_the_log_caught_up() {
+        let denial = r#"{"eventMessage":"Sandbox: touch(42) deny(1) file-write-create /tmp/p\ngraft-probe-s"}"#;
+        // Our own `log show` mentions the probe in its arguments but denies
+        // nothing, and a run denial is not the probe's.
+        let query = r#"{"eventMessage":"log run noninteractively, args: 'log' 'show' '--predicate' 'eventMessage CONTAINS \"graft-probe-s\"'"}"#;
+        let run =
+            r#"{"eventMessage":"Sandbox: sh(43) deny(1) file-write-create /home/e\ngraft-run-s"}"#;
+        assert!(mentions_denial(denial, "graft-probe-s"));
+        assert!(!mentions_denial(query, "graft-probe-s"));
+        assert!(!mentions_denial(run, "graft-probe-s"));
+        assert_eq!(probe_tag("graft-run-abc"), "graft-probe-abc");
+        assert!(!probe_tag("graft-run-abc").contains("graft-run-"));
     }
 
     #[test]
