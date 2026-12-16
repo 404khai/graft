@@ -117,11 +117,13 @@ fn a_listening_process_in_a_graft_is_named_with_its_graft() {
     let listener = Listener::start(&s.path("web"), 0);
     let port = listener.port.to_string();
 
-    s.run(&["ports"])
-        .success()
-        .stdout(predicate::str::contains(&port))
-        .stdout(predicate::str::contains("web"))
-        .stdout(predicate::str::contains("python3"));
+    let listing =
+        String::from_utf8(s.run(&["ports"]).success().get_output().stdout.clone()).unwrap();
+    assert!(listing.contains(&port), "{listing}");
+    assert!(listing.contains("web"), "{listing}");
+    // /proc gives the command line; macOS `lsof` gives the kernel's name for
+    // it, `Python`.
+    assert!(listing.to_lowercase().contains("python"), "{listing}");
 
     let out = s.run(&["ports", "--json"]).success();
     let json: serde_json::Value = serde_json::from_slice(&out.get_output().stdout).unwrap();
