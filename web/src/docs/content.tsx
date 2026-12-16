@@ -151,9 +151,11 @@ graft new docs --backend fuse     # virtual: constant-time create, served by gra
             </p>
             <Code>{`graft new auth -- claude          # create the graft and start the agent in it
 graft run auth -- npm test        # one command, confined
-graft run auth                    # a confined shell, for a longer loop`}</Code>
+graft run auth                    # a confined shell, for a longer loop
+graft run auth --cwd web -- npm test   # a monorepo package, no sh -c cd`}</Code>
             <p>
-              <code>--write /abs/path</code> allows one more path for that run only;{" "}
+              <code>--cwd</code> starts the command in a subdirectory of the graft (a path outside
+              it is refused); <code>--write /abs/path</code> allows one more path for that run only;{" "}
               <code>--dev-caches</code> allows the toolchain caches a compiler needs outside the graft
               (<code>~/.cache</code> on Linux, clang and SwiftPM caches on macOS). Use{" "}
               <code>graft exec</code> instead when you want the working directory and no confinement.

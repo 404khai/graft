@@ -244,6 +244,10 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
           "minItems": 1,
           "type": "array"
         },
+        "cwd": {
+          "description": "Run in this directory instead of the graft's root: a relative path is inside the graft, and a path that leaves the graft is refused.",
+          "type": "string"
+        },
         "dev_caches": {
           "description": "Also make toolchain caches writable: on macOS the per-user cache and temp directories (clang module cache, xcrun) and SwiftPM's caches; on Linux ~/.cache. Shared with other runs, so off by default.",
           "type": "boolean"
@@ -457,7 +461,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "readOnlyHint": false,
       "title": "Land grafts in Root"
     },
-    "description": "Merge grafts onto a branch of Root through the integrate queue, preserving ordered commits, messages and authors by default; squash: true opts into one combined commit. Uncommitted changes become one final commit. Structural merge and the [integrate] test gate run before any Root ref moves. Requires confirm: true unless dry_run. Returns JSON {results: [{graft, target, state, code, commit, commits, commit_count, output}], gated, radar}; commit is the final commit, commits lists every landed (or dry-run candidate) hash. Radar reports overlaps without blocking. Failed requests are tool errors with the first failed request's code and results in output.",
+    "description": "Merge grafts onto a branch of Root through the integrate queue, preserving ordered commits, messages and authors by default; squash: true opts into one combined commit. Uncommitted changes become one final commit. Structural merge and the [integrate] test gate run before any Root ref moves. Requires confirm: true unless dry_run. Returns JSON {results: [{graft, target, state, code, commit, commits, commit_count, landing, output}], gated, radar}; commit is the final commit, commits lists every landed (or dry-run candidate) hash, and landing is what it wrote ({paths, added, modified, deleted, changes: [{path, status}]}), null for a request that landed nothing. Radar reports overlaps without blocking. Failed requests are tool errors with the first failed request's code and results in output.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -558,7 +562,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "readOnlyHint": false,
       "title": "Remove a graft"
     },
-    "description": "Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes in its working tree that are in no commit, including a landed graft's stale tree (it landed, so only what it holds beyond the landed commit counts), and commits Root does not have. Work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}.",
+    "description": "Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes in its working tree that are in no commit, including a landed graft's stale tree (it landed, so only what it holds beyond the landed commit counts), and commits Root does not have. Work whose files are already on a branch (materialized, or pushed for a PR) is not lost. Also refuses while a process is working in the graft (code graft_in_use): its working directory, executable or an open file is inside, and removing the tree would pull those files out from under it; the processes are named. force discards both and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -567,7 +571,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
           "type": "boolean"
         },
         "force": {
-          "description": "Discard that work (the CLI also takes --discard).",
+          "description": "Discard that work, and any process working in the graft (the CLI also takes --discard).",
           "type": "boolean"
         },
         "name": {

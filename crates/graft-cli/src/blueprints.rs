@@ -266,6 +266,7 @@ pub(crate) fn provision(
         let ended = crate::run::run_in(
             ctx,
             record,
+            None,
             &command,
             out,
             crate::run::Confinement {

@@ -159,7 +159,7 @@ kind = "docker-volume"
 | `setup` | Shell commands run in order in the new graft under the repository's shell ([`[shell] program`](#shell)), confined like `graft run`, with the blueprint's environment and one scratch `HOME` and `TMPDIR` shared by the whole list ([the sandbox's environment contract](sandbox.md#layer-builds-and-blueprint-setup)). A failure removes the graft again. |
 | `env_files` | Files to put into the graft. A path ending in `.example` or `.template` is a template in the graft's checkout, rendered to the same path without the suffix. Any other path is copied from Root's working tree (for ignored files such as `.secrets`). The table form `{ from = "...", to = "...", render = true }` covers the rest. |
 | `env` | Environment variables, as templates. `graft run`, `graft env` and setup commands use them. `COMPOSE_PROJECT_NAME` defaults to `graft-<name>`. |
-| `[[...port]]` | `name`, optional `container_port` (informational). A free loopback port is reserved per graft at `graft new` and kept until prune. |
+| `[[...port]]` | `name`, optional `container_port` (informational). A free loopback port is reserved per graft at `graft new` and kept until prune; `graft ports` lists it with the ports the graft's processes actually listen on. |
 | `[[...service]]` | `name` and `kind`: `postgres-template` (needs `template`: `createdb --template` makes `<template>_<graft>`), `docker-volume` or `docker-network` (`docker ... create`, named per graft and labelled). Graft drives the `createdb`/`dropdb` and `docker` CLIs; libpq reads `PGHOST`, `PGUSER` and so on as usual. |
 
 ### Templates

@@ -13,6 +13,10 @@ on:
         description: Release tag to publish the formula of (e.g. v0.1.0)
         required: true
 
+concurrency:
+  group: homebrew-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 

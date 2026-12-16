@@ -935,6 +935,9 @@ fn integrate_history_appends_dirty_changes_and_gate_failure_lands_nothing() {
 struct Fixture {
     home: tempfile::TempDir,
     repo: tempfile::TempDir,
+    /// Environment every `graft` this fixture runs gets on top of the
+    /// caller's: `None` removes a variable the test runner set.
+    env: Vec<(&'static str, Option<&'static str>)>,
 }
 
 #[test]
@@ -1031,6 +1034,14 @@ fn out(dir: &Path, args: &[&str]) -> String {
 
 impl Fixture {
     fn new(toml: &str, files: &[(&str, &str)]) -> Self {
+        Self::with_env(toml, files, &[])
+    }
+
+    fn with_env(
+        toml: &str,
+        files: &[(&str, &str)],
+        env: &[(&'static str, Option<&'static str>)],
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         let repo = git_repo();
         git(repo.path(), &["config", "user.name", "Graft Test"]);
@@ -1044,7 +1055,11 @@ impl Fixture {
         git(repo.path(), &["add", "-A"]);
         git(repo.path(), &["commit", "-qm", "fixture"]);
         git(repo.path(), &["branch", "land"]);
-        let f = Self { home, repo };
+        let f = Self {
+            home,
+            repo,
+            env: env.to_vec(),
+        };
         f.ok(&["init"]);
         f.ok(&["trust"]);
         f
@@ -1056,6 +1071,12 @@ impl Fixture {
             .env_remove("GRAFT_FS")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
+        for (key, value) in &self.env {
+            match value {
+                Some(value) => c.env(key, value),
+                None => c.env_remove(key),
+            };
+        }
         c
     }
 
@@ -1113,6 +1134,48 @@ impl Fixture {
 const GATE: &str = "[integrate]\ntest = \"sh check.sh\"\ntimeout_secs = 60\n";
 const CHECK: &str =
     "#!/bin/sh\n# The gate: fails if any graft left a file called broken.\ntest ! -e broken\n";
+
+/// A gate runs with a home of its own, so pnpm would resolve a store the
+/// tree's markers do not name and purge the cloned tree before the test
+/// (ADR 0076). The store the marker names is the one the gate gets.
+#[test]
+fn the_gate_runs_with_the_store_its_dependency_markers_name() {
+    let store = tempfile::tempdir().unwrap();
+    let toml = format!(
+        "[integrate]\ntest = 'test \"$npm_config_store_dir\" = \"{}\"'\nshell = \"sh\"\ntimeout_secs = 60\n",
+        store.path().display()
+    );
+    let marker = format!(
+        "layoutVersion: 5\npackageManager: pnpm@10.18.3\nstoreDir: {}\n",
+        store.path().display()
+    );
+    let f = Fixture::new(&toml, &[("web/node_modules/.modules.yaml", &marker)]);
+    let a = f.new_graft("a");
+    std::fs::write(a.join("change.txt"), "x\n").unwrap();
+    let report = f.ok(&["integrate", "a", "--onto", "land"]);
+    assert!(report.contains("landed   a → land"), "{report}");
+}
+
+/// A gate has no terminal either: when the store is not on this machine,
+/// pnpm is allowed the reinstall it would otherwise abort on.
+#[test]
+fn the_gate_lets_pnpm_reinstall_where_no_one_can_be_asked() {
+    let toml = "[integrate]\ntest = 'test \"$CI\" = \"1\"'\nshell = \"sh\"\ntimeout_secs = 60\n";
+    // A CI runner sets `CI` itself, which is exactly the "already said yes"
+    // case: clear it so this tests what graft adds.
+    let f = Fixture::with_env(
+        toml,
+        &[(
+            "web/node_modules/.modules.yaml",
+            "storeDir: /nonexistent/pnpm/store/v10\n",
+        )],
+        &[("CI", None)],
+    );
+    let a = f.new_graft("a");
+    std::fs::write(a.join("change.txt"), "x\n").unwrap();
+    let report = f.ok(&["integrate", "a", "--onto", "land"]);
+    assert!(report.contains("landed   a → land"), "{report}");
+}
 
 #[test]
 fn non_overlapping_grafts_integrate_unattended() {
@@ -2882,4 +2945,51 @@ fn prune_of_a_landed_graft_whose_queue_request_is_gone() {
     std::fs::write(dirty.join("b.txt"), "b\nlanded\nlater\n").unwrap();
     let err = f.fails(&["prune", "dirty"]);
     assert!(err.contains("has landed") && err.contains("b.txt"), "{err}");
+}
+
+#[test]
+fn integrate_reports_the_paths_the_landing_wrote() {
+    let f = Fixture::new("", &[("kept.txt", "kept\n"), ("gone.txt", "gone\n")]);
+    let dir = f.new_graft("edits");
+    std::fs::write(dir.join("kept.txt"), "edited\n").unwrap();
+    std::fs::remove_file(dir.join("gone.txt")).unwrap();
+    std::fs::write(dir.join("added.txt"), "added\n").unwrap();
+    let before = f.rev("land");
+    let report = f.ok(&["integrate", "edits", "--onto", "land"]);
+    assert!(
+        report.contains("landing: 3 paths (1 added, 1 modified, 1 deleted)\n"),
+        "{report}"
+    );
+    // The same set git names between the branch before and after.
+    let after = f.rev("land");
+    let mut written: Vec<(String, String)> = out(
+        f.repo.path(),
+        &["diff", "--name-status", "--no-renames", &before, &after],
+    )
+    .lines()
+    .map(|line| {
+        let (status, path) = line.split_once('\t').unwrap();
+        (path.to_owned(), status.to_owned())
+    })
+    .collect();
+    written.sort();
+    assert_eq!(
+        written,
+        vec![
+            ("added.txt".to_owned(), "A".to_owned()),
+            ("gone.txt".to_owned(), "D".to_owned()),
+            ("kept.txt".to_owned(), "M".to_owned()),
+        ]
+    );
+
+    // And in the JSON, per graft.
+    let dir = f.new_graft("more");
+    std::fs::write(dir.join("more.txt"), "more\n").unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&f.ok(&["integrate", "more", "--onto", "land", "--json"])).unwrap();
+    assert_eq!(json["results"][0]["landing"]["paths"], 1, "{json}");
+    assert_eq!(
+        json["results"][0]["landing"]["changes"][0]["path"], "more.txt",
+        "{json}"
+    );
 }

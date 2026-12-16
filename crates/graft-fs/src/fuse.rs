@@ -476,6 +476,14 @@ impl Filesystem for FuseFs {
             let (entry, attr) =
                 match stats::timed(FsOp::ReaddirPlus, || self.view.dir_entry_plus(fh.0, e)) {
                     Ok(pair) => pair,
+                    // The name went between the listing and this reply: the
+                    // kernel skips an entry that answers `ENOENT`, and the
+                    // rest of the directory is still worth replying.
+                    Err(Errno::ENOENT) => {
+                        i += 1;
+                        e += 1;
+                        continue;
+                    }
                     Err(e) => {
                         reply.error(errno(e));
                         return;

@@ -52,6 +52,22 @@ changes would conflict, plus any that conflict with Root, without a
 scratch checkout, a `[radar] test` or `graft trust` (Andre/CAPY-1 report).
 `graft_radar` takes `forecast`/`names` for the same answer over MCP.
 
+`graft ports` names the graft behind every listening TCP port — port, pid,
+command and the working directory that ties them together — and `--free`
+prints a port nothing is listening on and no live graft's blueprint has
+reserved, for `PORT="$(graft ports --free)"`. The reading is honest about
+itself: another user's process is invisible, the Linux reading counts the
+listening sockets it saw but could not attribute while `lsof` cannot tell,
+`--json` carries the same, and a reading that cannot look says nothing was
+checked instead of reporting no port held (ADR 0083, Astrix field report).
+Tests: `a_listening_process_in_a_graft_is_named_with_its_graft`,
+`a_process_outside_every_graft_is_listed_as_outside`,
+`free_names_a_port_nothing_holds_and_skips_one_that_is_bound`,
+`free_prints_the_port_and_the_caveat_apart`,
+`ports_says_nothing_was_checked_when_it_cannot_read_the_process_table`,
+plus `ports_env_files_and_env_are_per_graft` and
+`two_grafts_run_servers_and_tests_side_by_side` for blueprint ports.
+
 Integrate's test gate and resolver get a writable `HOME`, XDG directories
 and `TMPDIR` of their own under the Root's `tmp/`, outside the checkout
 and removed afterwards, so a suite that writes a `user://` cache or logs
@@ -120,12 +136,28 @@ Tests: `prune_refuses_uncommitted_edits_in_a_landed_graft`,
 `prune_refuses_to_forget_a_landed_adopted_tree_with_later_work`,
 `prune_refuses_writes_made_to_a_landed_graft` (virtual).
 
+Prune in use (GRAF-40, ADR 0077): prune also refuses while a process is
+working in the tree it would delete — its working directory, executable or an
+open file is inside — with code `graft_in_use`, naming each pid, command and
+path, and taking `--discard` as the override. Linux reads
+`/proc/<pid>/{cwd,exe,fd}`, macOS one `lsof -F pcfn` pass; `graftd` serving a
+virtual mount is not a holder, an adopted graft's directory is not touched,
+and a scan that cannot look warns that nothing was checked instead of claiming
+the tree is free (`GRAFT_INUSE_SCANNER` forces a reading).
+Tests: `prune_refuses_while_a_process_works_in_the_graft`,
+`prune_refuses_while_a_process_holds_a_file_open_in_the_graft`,
+`prune_discards_a_graft_a_process_is_working_in`,
+`prune_of_a_graft_nothing_holds_is_unchanged`,
+`prune_says_so_when_in_use_cannot_be_checked`,
+`prune_names_a_process_found_by_lsof` (e2e `inuse`),
+`graft_prune_refuses_while_a_process_works_in_the_graft` (mcp).
+
 ## Phase 0 — Foundation
 
 Status: done (#1)
 
 - [x] `cargo build`, `cargo test`, `cargo clippy -D warnings`, `cargo fmt --check`, `cargo deny check` pass on Linux and macOS in CI.
-  - Understood on both platforms at the time. macOS keeps the checks Linux cannot answer (APFS test suite, NFS backend, `install.sh` under bsdtar, formula audit). Clippy, `cargo deny check` and the doc build are platform-independent and now run on Linux only: their macOS twins were cancelled unrun on the contended macOS runner pool and blocked merges too. Every job now has a `timeout-minutes`, the two release-plumbing macOS jobs run only on `main` and on PRs touching packaging, and `.github/workflows/ci-rescue.yml` reruns a run whose macOS jobs were never given a runner instead of leaving the merge blocked.
+  - Understood on both platforms at the time. macOS keeps the checks Linux cannot answer (APFS test suite, NFS backend, `install.sh` under bsdtar, formula audit). Clippy, `cargo deny check` and the doc build are platform-independent and now run on Linux only: their macOS twins were cancelled unrun on the contended macOS runner pool and blocked merges too. Every job now has a `timeout-minutes`, the two release-plumbing macOS jobs run only on `main` and on PRs touching packaging, and `.github/workflows/ci-rescue.yml` reruns a run whose macOS jobs were never given a runner instead of leaving the merge blocked. It also sweeps every 15 minutes for a run still open hours later with its macOS jobs queued and nothing else left to do, and requeues those jobs once the wait reaches 30 minutes per attempt (measured 2026-12-16: a stuck queue now costs one requeue instead of a stalled PR).
 - [x] `graft doctor` correctly reports reflink support on APFS and btrfs, and its absence on ext4.
   - APFS: supported (clonefile), on the macOS runner and locally.
   - ext4: not supported, on the Ubuntu runner and a loop mount.
@@ -403,6 +435,8 @@ Follow-up from the Astrid field report (`reports/graft_report_astrid.md`): `graf
 
 Follow-up from the Astrid field report (`reports/graft_report_astrid.md`, ADR 0029): a failed `graft run` on macOS names the writes the sandbox refused (`sandbox: {denied, hint}` in `graft_run`), read from Seatbelt's log by a per-run tag; `--dev-caches` (`dev_caches`) makes toolchain caches writable; `graft_run` takes `write`; a failed SwiftPM run explains that SwiftPM's own sandbox cannot nest and suggests `--disable-sandbox`. A Swift package's `swift test` now passes inside `graft run`.
 
+Follow-up from the Astrid field report (round 4, ADR 0075 and ADR 0076): `graft path`, `graft status`, `graft diff`, `graft prune` and `graft run` find a graft by name from any directory — this Root first, then the one registered Root that has that name — so a helper script outside every repository works; a name two Roots use is refused with `ambiguous_graft` until `--root` picks one. `graft run --cwd <dir>` (`cwd` on `graft_run`) starts the command in a subdirectory of the graft, with a path that leaves the graft refused. `--clone-ignored` already took a directory a `.gitignore` in a subdirectory ignores (a SwiftPM `apps/app-mac/.build`), pinned by `clone_ignored_takes_a_directory_a_nested_gitignore_ignores`.
+
 Diagnostics (ADR 0030, `feat/diagnostics-report`): `graft doctor --json`; `graft doctor --report` (`--report-to FILE`) writes one redacted JSON bundle for bug reports (findings, Roots with schema version and integrity, graftd status and log tail, crash files); `graft` and `graftd` write panics to `$GRAFT_HOME/crashes/`; `graft_doctor` exposes both over MCP. Request IDs (ADR 0031, `feat/request-ids`): every command has one (`$GRAFT_REQUEST_ID` or random), on its log lines and sent to graftd, which logs each request with it; MCP errors carry `request_id`; `run/graftd.log` rotates to `graftd.log.1` at 8 MiB when graftd starts; logs are colour-free off a terminal. `graft fsck` (ADR 0032, `feat/graft-fsck`): read-only check of the database, op log replay against the delta, blob existence and hashes, layers, working trees and stray `mounts/` entries; `graft_fsck` over MCP; the FUSE/NFS lifecycle test runs it after real writes. `graft stats` (ADR 0033, `feat/graftd-stats`): per-operation counts, errors and latency (mean, bucketed p50/p99, max) for every FUSE/NFS request, content cache hits, uptime, mounts and Linux RSS, from graftd over JSON-RPC; `graft_stats` over MCP; included in `graft doctor --report`. Opt-in telemetry (ADR 0034, `feat/opt-in-telemetry`): off by default; `graft telemetry on|off|status|show|send`; anonymous per-command events queued locally and sent daily, in the background, only to a configured `[telemetry] endpoint` (no default); `DO_NOT_TRACK` respected; `graft_telemetry` over MCP (status and off freely, on only with `confirm: true` at the user's request). Collector (ADR 0035, `telemetry/collector/`): a Cloudflare Worker on D1 (free plan) that checks each event against an allow-list and stores daily counts only, with a token-protected `/v1/summary`; deploy steps in its README.
 
 - [x] An MCP client test harness can run the full cycle: plan → new → run → radar → integrate → prune.
@@ -421,6 +455,8 @@ Follow-up from the Planx field report: `graft diff --stat` prints a git-style di
 `graft diff` patches preserve added/deleted file modes and empty-side hunk offsets; a git-apply round-trip covers regular files, executables, symlinks and empty files.
 
 Status: in review (`chore/first-release`, ADR 0020). Chunk-level copy-up is not done: no measurement shows whole-file copy-up as a cost (it stays with the deferred performance work). Licensed MIT, the maintainer's choice.
+
+What a landing wrote is now reported where it happens (ADR 0080, `feat/landing-report`): `graft materialize --branch` prints `landing: 12 paths (8 added, 3 modified, 1 deleted)` from `git diff --name-status` of the commit it made, `graft land` and `graft integrate` print the same per landing and in their JSON (`landing: {paths, added, modified, deleted, changes: [{path, status}]}`), and `graft materialize --dry-run` prints that set for a landing that has not happened while writing nothing (no objects, no branch, no push). `graft new` reports the tree it made (`working tree: 812 files and 1 symbolic link, 12.4 MiB`) from the stat each file was already written with, so no walk was added. Tests: `a_dry_run_names_exactly_the_paths_the_landing_writes` (the dry run's set equals git's diff of the real commit, for a new branch, `--append` and `--parent`), `a_dry_run_writes_nothing`, `a_landing_says_how_many_paths_it_wrote`, `land_reports_what_it_put_on_the_branch`, `integrate_reports_the_paths_the_landing_wrote`, `new_says_how_big_the_working_tree_it_made_is`, and in graft-root `changes_with_edits_names_what_committing_the_tree_changes` and `a_change_the_clean_filters_erase_is_not_a_change`.
 
 Materialize for pull requests (ADR 0042, `feat/materialize-pr-workflow`): `graft materialize --branch` takes `-m`/`-F`, `--trailer`, `--no-graft-trailer`, `--author`, `--parent`, `--append` (refuses to undo changes already on the branch) and `--push [REMOTE]`; `graft prune` accepts a graft whose files are exactly a commit on a local, remote-tracking or pushed branch (`saved_on` in JSON) and its refusal hint names materialize, push and `--append`. Tests: `materialize_writes_the_message_trailers_and_author_given`, `materialize_append_adds_only_new_work_to_the_branch`, `materialize_push_sends_the_branch_to_the_remote`, `prune_accepts_work_that_is_on_a_materialized_or_pushed_branch`.
 

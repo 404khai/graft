@@ -65,6 +65,9 @@ pub struct CheckoutStats {
     pub symlinks: u64,
     /// Submodule directories created (left empty, as `git clone` does).
     pub submodules: u64,
+    /// Bytes of the files written and cloned, as the stat each one already
+    /// took reports it: the size of the tree, to git's own precision.
+    pub bytes: u64,
     /// Paths that collided with an earlier path (case-insensitive
     /// filesystems) and were skipped, as git does with a warning.
     pub collisions: Vec<String>,
@@ -891,8 +894,14 @@ fn materialize(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         match outcome {
-            Outcome::Cloned(_) => s.cloned += 1,
-            Outcome::Written(_) => s.written += 1,
+            Outcome::Cloned(stat) => {
+                s.cloned += 1;
+                s.bytes += u64::from(stat.size);
+            }
+            Outcome::Written(stat) => {
+                s.written += 1;
+                s.bytes += u64::from(stat.size);
+            }
             Outcome::Symlink => s.symlinks += 1,
             Outcome::Submodule => s.submodules += 1,
             Outcome::Collision => s.collisions.push(job.path.to_string()),

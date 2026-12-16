@@ -104,7 +104,7 @@ instead of its recorded base, for reviewing a delta against a pristine
 tree.
 
 Schema v13 adds `grafts.kind`, `grafts.ref` and `grafts.overlays`, and
-format version 24 records it; every migration is additive.
+format version 25 records it; every migration is additive.
 
 ## Consequences
 

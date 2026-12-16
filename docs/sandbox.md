@@ -108,8 +108,51 @@ lockfile or toolchain change). A cache that must survive belongs in a
 | `GRAFT_LAYER` | the layer's path (`[[layer]]` build and toolchain commands) |
 | `GRAFT_CONFLICTS`, `GRAFT_INTEGRATE_INFO` | the resolver's conflicting paths and its input directory (outside the checkout) |
 | `GRAFT_RADAR` | `1` in a Radar behaviour check |
+| `npm_config_store_dir`, `pnpm_config_store_dir` | the pnpm store the dependency trees in the run name, when they name one that is here (below) |
+| `CI` | `1`, only for a run with no terminal and only where a pnpm tree names a store that is not on this machine (below) |
 
 The working directory is the top of the checkout.
+
+## Package managers and a cloned `node_modules`
+
+`graft new --clone-ignored web/node_modules` copies the tree verbatim, so a
+package manager finds its own markers in it and trusts it. pnpm is the one
+that also records an absolute path: `node_modules/.modules.yaml` holds
+`storeDir`, and pnpm resolves that store differently when the project is on
+another volume from `$HOME` — it falls back to `<volume>/.pnpm-store/v<version>`.
+A graft lives under `$GRAFT_HOME`, often on another volume, so the two paths
+disagree, and pnpm purges the cloned tree. With no terminal it aborts:
+
+```
+ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY
+```
+
+Graft does not edit the marker (ADR 0076). A run instead names the store the
+marker names, in `npm_config_store_dir` and `pnpm_config_store_dir`, so pnpm
+finds what it expects and runs nothing. That covers `graft run`, the test
+gate, the resolver and Radar checks; a store you set yourself in the
+environment wins.
+
+Where the store the marker names is not on this machine at all — a layer built
+elsewhere, a tree copied between machines — nothing can make the tree trusted
+honestly. A run with no terminal then gets `CI=1`, so pnpm rebuilds the
+graft's copy rather than aborting on a prompt no one can answer, and `graft
+run` prints a warning saying so. Root's copy is untouched: what is rebuilt is
+the graft's own tree.
+
+Nothing of this appears in the delta: no store is written into the graft, and
+the tree `--clone-ignored` brought in is ignored by the Root's `.gitignore`
+already. `graft doctor` says which trees are in play and whether a graft will
+trust them:
+
+```
+deps          web/node_modules: pnpm (pnpm@10.18.3), store /home/u/.local/share/pnpm/store/v10 (trusted)
+```
+
+A run that needs to *install* (`pnpm add`, a changed lockfile) writes the
+store and its lock files, which a confined run does not allow by default:
+pass `graft run --write <store dir>` (and `--write /tmp` on pnpm 12, which
+keeps its store operation lock there).
 
 ## The shell
 

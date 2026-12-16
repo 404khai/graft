@@ -84,7 +84,8 @@ pub(crate) struct IntegrateArgs {
     #[arg(long)]
     push: bool,
     /// Print JSON: `{"results": [{graft, target, state, code, commit, commits, commit_count,
-    /// checkout, output}], "gated": bool, "radar": [overlaps involving them]}`.
+    /// landing, checkout, output}], "gated": bool, "radar": [overlaps involving them]}`,
+    /// where `landing` is `{paths, added, modified, deleted, changes: [{path, status}]}`.
     #[arg(long)]
     json: bool,
 }
@@ -1427,6 +1428,8 @@ struct Outcome {
     notes: Vec<String>,
     /// What Root's checkout holds after the landing (ADR 0058).
     checkout: Option<CheckoutState>,
+    /// What the landing wrote: its paths and how each changed (ADR 0080).
+    landing: Option<crate::landing::Landing>,
 }
 
 impl Outcome {
@@ -1453,6 +1456,9 @@ impl Outcome {
         {
             let _ = writeln!(summary, "{line}");
         }
+        if let Some(landing) = &self.landing {
+            let _ = writeln!(summary, "landing: {}", landing.summary());
+        }
         for note in &self.notes {
             let _ = writeln!(summary, "  {note}");
         }
@@ -1469,6 +1475,7 @@ impl Outcome {
             code: None,
             notes: Vec::new(),
             checkout: None,
+            landing: None,
         }
     }
 
@@ -1502,6 +1509,7 @@ impl Outcome {
             code: None,
             notes: Vec::new(),
             checkout: None,
+            landing: None,
         }
     }
 }
@@ -2361,13 +2369,17 @@ fn attempt(
             publish(ctx, &spec, &entry.target, record, &msg_path, &mut log)?;
         }
         // What Root's checkout holds now, so `landed` never stands alone
-        // (ADR 0058).
-        let landed = landing_paths(&dir, head.as_str(), &new)?;
-        let checkout = checkout_state(&ctx.located.record.path, &new, &landed)?;
+        // (ADR 0058), and what the landing wrote (ADR 0080).
+        let landing = crate::timing::time("integrate: landing", || {
+            crate::landing::Landing::between(&dir, head.as_str(), &new)
+        })?;
+        let paths: Vec<PathBuf> = landing.changes().iter().map(|c| c.path.clone()).collect();
+        let checkout = checkout_state(&ctx.located.record.path, &new, &paths)?;
         let mut outcome = Outcome::passed(IntegrationState::Landed, log.clone(), Some(new), &spec);
         outcome.commits = commits;
         outcome.notes = notes_of(&log);
         outcome.checkout = Some(checkout);
+        outcome.landing = Some(landing);
         Ok(outcome)
     })(&mut scratch);
     // Reuse only a checkout that holds exactly what just landed on the
@@ -2497,23 +2509,10 @@ fn dirty_paths(dir: &Path, untracked: bool) -> anyhow::Result<Vec<PathBuf>> {
 /// The paths landing `new` on `head` would write in Root: `dir` is a
 /// checkout that holds both commits.
 fn landing_paths(dir: &Path, head: &str, new: &str) -> anyhow::Result<Vec<PathBuf>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(["diff", "--name-only", "-z", "--no-renames", head, new])
-        .output()
-        .context("running git diff")?;
-    if !out.status.success() {
-        bail!(
-            "git diff failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    Ok(out
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|p| !p.is_empty())
-        .map(|p| PathBuf::from(OsStr::from_bytes(p)))
+    Ok(crate::landing::Landing::between(dir, head, new)?
+        .changes()
+        .iter()
+        .map(|c| c.path.clone())
         .collect())
 }
 
@@ -2913,6 +2912,7 @@ fn process(
             "commit": outcome.commit,
             "commits": outcome.commits,
             "commit_count": outcome.commits.len(),
+            "landing": outcome.landing.as_ref().map(crate::landing::Landing::json),
             "checkout": outcome.checkout.as_ref().map(CheckoutState::as_str),
             "output": outcome.output.trim_end(),
         }));

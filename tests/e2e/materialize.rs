@@ -605,3 +605,206 @@ fn materialize_refuses_root_s_checked_out_branch() {
     );
     assert_eq!(out(r, &["status", "--porcelain"]), "");
 }
+
+/// The `(path, status)` pairs `git diff --name-status` names between two
+/// commits, with a typechange counted as a modification.
+fn changed(dir: &Path, from: &str, to: &str) -> Vec<(String, String)> {
+    let o = Command::new("git")
+        .args(["diff", "--name-status", "--no-renames", from, to])
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "git diff: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let mut changes: Vec<(String, String)> = String::from_utf8(o.stdout)
+        .unwrap()
+        .lines()
+        .map(|line| {
+            let (status, path) = line.split_once('\t').unwrap();
+            let status = if status == "T" { "M" } else { status };
+            (path.to_owned(), status.to_owned())
+        })
+        .collect();
+    changes.sort();
+    changes
+}
+
+/// The landing `graft materialize --json` reported, as `(path, status)`.
+fn reported(json: &str) -> Vec<(String, String)> {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap();
+    let mut changes: Vec<(String, String)> = v["landing"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["path"].as_str().unwrap().to_owned(),
+                c["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    changes.sort();
+    changes
+}
+
+/// The landing's counts, summed from the paths.
+fn counted(changes: &[(String, String)]) -> (u64, u64, u64) {
+    let n = |letter: &str| changes.iter().filter(|c| c.1 == letter).count() as u64;
+    (n("A"), n("M"), n("D"))
+}
+
+#[test]
+fn a_dry_run_names_exactly_the_paths_the_landing_writes() {
+    let f = Fixture::new();
+    let a = f.new_graft("a");
+    // Every kind of change a landing can carry, in one graft.
+    std::fs::write(a.join("edit.txt"), "edited\n").unwrap();
+    std::fs::remove_file(a.join("gone.txt")).unwrap();
+    std::fs::write(a.join("new.txt"), "new\n").unwrap();
+    std::fs::create_dir_all(a.join("added/deep")).unwrap();
+    std::fs::write(a.join("added/deep/f.txt"), "deep\n").unwrap();
+    std::fs::set_permissions(a.join("script.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("keep.txt", a.join("link")).unwrap();
+
+    // A branch of its own, a commit appended to it, and a branch built on
+    // a commit of Root that is not the graft's base.
+    let base = out(f.repo.path(), &["rev-parse", "HEAD"]);
+    let cases: [(&[&str], bool); 3] = [
+        (&["--branch", "feat/dry"], false),
+        (&["--branch", "feat/dry", "--append"], true),
+        (
+            &["--branch", "feat/parented", "--parent", base.as_str()],
+            false,
+        ),
+    ];
+    for (flags, append) in cases {
+        if append {
+            // An append lands only what changed since the branch's tip.
+            std::fs::write(a.join("second.txt"), "second\n").unwrap();
+        }
+        let mut dry = vec!["materialize", "a"];
+        dry.extend_from_slice(flags);
+        dry.extend_from_slice(&["--dry-run", "--json"]);
+        let predicted = reported(&f.ok(&dry));
+
+        let mut real = vec!["materialize", "a"];
+        real.extend_from_slice(flags);
+        real.extend_from_slice(&["--json"]);
+        let json = f.ok(&real);
+        let landed = reported(&json);
+        let report: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let commit = report["commit"].as_str().unwrap().to_owned();
+        let written = changed(f.repo.path(), &format!("{commit}^"), &commit);
+        assert_eq!(
+            predicted, written,
+            "{flags:?}: the dry run named a different set than git wrote"
+        );
+        assert_eq!(landed, written, "{flags:?}: the report was not the landing");
+        let (added, modified, deleted) = counted(&written);
+        assert_eq!(
+            (
+                report["landing"]["paths"].as_u64().unwrap(),
+                report["landing"]["added"].as_u64().unwrap(),
+                report["landing"]["modified"].as_u64().unwrap(),
+                report["landing"]["deleted"].as_u64().unwrap(),
+            ),
+            (written.len() as u64, added, modified, deleted),
+            "{flags:?}: the counts were not the landing"
+        );
+    }
+}
+
+#[test]
+fn a_landing_says_how_many_paths_it_wrote() {
+    let f = Fixture::new();
+    let a = f.new_graft("a");
+    std::fs::write(a.join("edit.txt"), "edited\n").unwrap();
+    std::fs::write(a.join("new.txt"), "new\n").unwrap();
+    std::fs::remove_file(a.join("gone.txt")).unwrap();
+    let out = f.ok(&["materialize", "a", "--branch", "feat/counted"]);
+    assert!(
+        out.contains("  landing: 3 paths (1 added, 1 modified, 1 deleted)\n"),
+        "{out}"
+    );
+    // Appending one more change counts only that one.
+    std::fs::write(a.join("more.txt"), "more\n").unwrap();
+    let out = f.ok(&["materialize", "a", "--branch", "feat/counted", "--append"]);
+    assert!(
+        out.contains("  landing: 1 path (1 added, 0 modified, 0 deleted)\n"),
+        "{out}"
+    );
+}
+
+#[test]
+fn a_dry_run_writes_nothing() {
+    let f = Fixture::new();
+    let a = f.new_graft("a");
+    std::fs::write(a.join("edit.txt"), "edited\n").unwrap();
+    let objects = || {
+        let o = Command::new("git")
+            .args(["count-objects", "-v"])
+            .current_dir(f.repo.path())
+            .output()
+            .unwrap();
+        String::from_utf8(o.stdout)
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let before = (objects(), f.ok(&["ls", "--json"]));
+    let out = f.ok(&["materialize", "a", "--branch", "feat/dry", "--dry-run"]);
+    assert!(out.contains("Nothing was written"), "{out}");
+    assert!(
+        out.contains("1 path (0 added, 1 modified, 0 deleted)"),
+        "{out}"
+    );
+    assert!(
+        out.contains("  M  edit.txt"),
+        "{out} human output lists the paths"
+    );
+    assert_eq!(
+        (objects(), f.ok(&["ls", "--json"])),
+        before,
+        "the dry run wrote an object"
+    );
+    // No branch was made, so the same command can still make it.
+    assert!(!f.ok(&["ls", "--json"]).contains("feat/dry"));
+    f.ok(&["materialize", "a", "--branch", "feat/dry"]);
+}
+
+#[test]
+fn materialize_reports_what_a_push_sends() {
+    let f = Fixture::new();
+    let a = f.new_graft("a");
+    let origin = f.origin();
+    std::fs::write(a.join("edit.txt"), "edited\n").unwrap();
+    let out = f.ok(&[
+        "materialize",
+        "a",
+        "--branch",
+        "feat/pushed",
+        "--push",
+        "--json",
+    ]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["pushed"], true);
+    assert_eq!(v["landing"]["paths"], 1);
+    assert_eq!(v["landing"]["modified"], 1);
+    let pushed = Command::new("git")
+        .args(["show", "--name-status", "--format=", "feat/pushed"])
+        .current_dir(origin.path())
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(pushed.stdout)
+            .unwrap()
+            .contains("edit.txt")
+    );
+}

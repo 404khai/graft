@@ -843,6 +843,7 @@ fn watch(args: &RadarArgs, env: &Environment, ctx: &mut Ctx) -> anyhow::Result<O
             checker = Some(std::thread::spawn(move || {
                 let run = || -> anyhow::Result<()> {
                     let located = graft_store::registry::locate(&home, &cwd)?;
+                    crate::schema_note::migrated(&located.store);
                     let root_dir = home.root_dir(&located.record.id);
                     let mut c = Ctx {
                         backend: ReflinkBackend::new(root_dir.join("mounts")),

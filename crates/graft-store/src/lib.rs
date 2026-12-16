@@ -27,6 +27,7 @@ pub mod blobs;
 mod claims;
 pub mod delta;
 mod error;
+pub mod inspect;
 mod journal;
 mod queue;
 mod radar;
@@ -35,6 +36,7 @@ pub mod registry;
 mod resources;
 mod rings;
 mod schema;
+pub mod writer;
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -47,12 +49,14 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 pub use claims::{AdmissionRow, ClaimRow};
 pub use error::{Result, StoreError};
+pub use inspect::{RootSchema, Standing, inspect, inspect_roots};
 pub use journal::{Journaled, Staged, StagedChange};
 pub use queue::{Integration, IntegrationState};
 pub use radar::{CheckOutcome, RadarCheck};
 pub use resources::{Resource, ResourceKind};
 pub use rings::{Rewound, Ring};
 pub use schema::SCHEMA_VERSION;
+pub use writer::Writer;
 
 /// File name of the metadata database inside a Root's directory.
 pub const DB_FILE_NAME: &str = "graft.db";
@@ -152,6 +156,16 @@ pub struct LayerRecord {
 pub struct Store {
     conn: Connection,
     path: PathBuf,
+    upgraded: Option<SchemaUpgrade>,
+}
+
+/// What opening a Root migrated, for a caller that should warn about it.
+#[derive(Debug)]
+struct SchemaUpgrade {
+    /// The version the database was at.
+    from: u32,
+    /// The graft recorded as having opened it before this one.
+    written_by: Option<String>,
 }
 
 /// Creates `dir` and missing parents, readable only by the current user.
@@ -253,7 +267,11 @@ impl Store {
     }
 
     fn configure(conn: Connection, path: PathBuf) -> Result<Self> {
-        let mut store = Self { conn, path };
+        let mut store = Self {
+            conn,
+            path,
+            upgraded: None,
+        };
         store
             .conn
             .busy_timeout(BUSY_TIMEOUT)
@@ -273,16 +291,25 @@ impl Store {
             Ok(schema::Migrated::UpToDate) => {}
             Ok(schema::Migrated::Upgraded { from }) => {
                 tracing::debug!(path = %store.path.display(), from, to = SCHEMA_VERSION, "migrated schema");
+                // A database this call created is new, not migrated.
+                if from > 0 {
+                    store.upgraded = Some(SchemaUpgrade {
+                        from,
+                        written_by: writer::read(store.root_dir()).map(|w| w.version),
+                    });
+                }
             }
             Err(schema::MigrateError::TooNew(found)) => {
                 return Err(StoreError::SchemaTooNew {
                     path: store.path.clone(),
                     found,
                     supported: SCHEMA_VERSION,
+                    written_by: writer::read(store.root_dir()).map(|w| w.version),
                 });
             }
             Err(schema::MigrateError::Sqlite(e)) => return Err(store.sql(e)),
         }
+        writer::record(store.root_dir());
         Ok(store)
     }
 
@@ -329,6 +356,23 @@ impl Store {
     #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The Root's directory, `$GRAFT_HOME/roots/<root-id>`.
+    #[must_use]
+    pub fn root_dir(&self) -> &Path {
+        self.path.parent().unwrap_or(&self.path)
+    }
+
+    /// What this open migrated, when it migrated: the schema version the
+    /// database was at, and the graft recorded as having written it before.
+    /// Migrations are one-way, so a caller that gets `Some` here is the one
+    /// that made the Root unreadable to older grafts (ADR 0079).
+    #[must_use]
+    pub fn schema_upgraded(&self) -> Option<(u32, Option<&str>)> {
+        self.upgraded
+            .as_ref()
+            .map(|u| (u.from, u.written_by.as_deref()))
     }
 
     /// The schema version of the open database.

@@ -189,12 +189,14 @@ graft/
 - Linux-only, because they are toolchain-independent and the macOS runner pool
   is contended: fmt, clippy, `cargo deny check`, doc build, and the FUSE,
   privileged-FS, Blueprint-service and Integrate jobs.
-- Benchmarks run on demand and on PRs labelled `bench`, never as a required check.
+- Benchmarks run on demand and on PRs labelled `bench`, never as a required check. `bench`, `profile`, `release` and `fuzz` trigger on the label alone, not on every push: a `synchronize` trigger created a run per push whose every job was skipped (three extra runs for every push to every pull request), and nothing stopped two labelled pull requests from running their matrices at once.
+- Every workflow declares a `concurrency` group, so a superseded run replaces the one it supersedes instead of competing with it for runners.
 - macOS coverage is kept to what Linux cannot answer: the workspace test suite on APFS (reflinks through `clonefile`, Seatbelt, `graft doctor`), the NFS backend, `install.sh` under bsdtar, and the Homebrew formula.
 - Hosted macOS runners are capacity constrained and sometimes never start a queued job at all ("The job was not acquired by Runner of type hosted even after multiple attempts"). A job that a merge waits on must therefore be short, bounded and self-healing:
   - every job sets `timeout-minutes`, so a hung test fails in minutes instead of holding a macOS runner for the six-hour default;
   - the two release-plumbing macOS jobs (formula audit, `install.sh` on APFS) never gate a merge, so they run on every push to `main` and on pull requests that touch `packaging/`, `scripts/install.sh` or the release workflows, freeing the pool for the checks that do gate a merge;
   - `.github/workflows/ci-rescue.yml` reruns a run whose only failures were unprovisioned runners, at most three attempts, and never a superseded run or one that failed on its own (`scripts/ci-rescue-macos.sh`). Do not rerun those by hand.
+  - the same workflow sweeps every 15 minutes for a run that is still open with its macOS jobs queued and never started. Once the wait reaches 30 minutes per attempt, and only when every other job of that run has finished (never while one is running), it cancels the run and reruns its failed jobs, which requeues the never-started macOS jobs and repeats no green Linux job. GitHub refuses to rerun one job of a live run, so this is the only lever that does not need a new push.
 
 ---
 

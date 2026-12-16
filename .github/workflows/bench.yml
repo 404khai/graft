@@ -12,7 +12,14 @@ on:
         description: Agent counts for the harness matrix
         default: "1,4,8,16"
   pull_request:
-    types: [labeled, synchronize]
+    types: [labeled]
+
+# Benchmarks never gate merges and a labelled run can hold a macOS runner for
+# hours, so a superseded one is cancelled instead of stacking: two pushes used
+# to leave two matrices competing for the same pool.
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read

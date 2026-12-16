@@ -306,3 +306,81 @@ fn prune_refuses_edits_left_in_a_landed_grafts_tree() {
     f.ok(&["prune", "api", "--discard"]);
     assert!(!dir.exists());
 }
+
+/// The `(path, status)` pairs `git diff --name-status` names between two
+/// commits, with a typechange counted as a modification.
+fn changed(dir: &Path, from: &str, to: &str) -> Vec<(String, String)> {
+    let mut changes: Vec<(String, String)> =
+        out(dir, &["diff", "--name-status", "--no-renames", from, to])
+            .lines()
+            .map(|line| {
+                let (status, path) = line.split_once('\t').unwrap();
+                let status = if status == "T" { "M" } else { status };
+                (path.to_owned(), status.to_owned())
+            })
+            .collect();
+    changes.sort();
+    changes
+}
+
+/// The landing `--json` reported, as `(path, status)`.
+fn reported(json: &str) -> (Vec<(String, String)>, serde_json::Value) {
+    let v: serde_json::Value = serde_json::from_str(json).unwrap();
+    let mut changes: Vec<(String, String)> = v["landing"]["changes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["path"].as_str().unwrap().to_owned(),
+                c["status"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    changes.sort();
+    (changes, v)
+}
+
+#[test]
+fn land_reports_what_it_put_on_the_branch() {
+    let f = Fixture::new();
+    let one = f.new_graft("one");
+    let two = f.new_graft("two");
+    std::fs::write(one.join("added.txt"), "added\n").unwrap();
+    std::fs::write(one.join("README.md"), "edited\n").unwrap();
+    std::fs::remove_file(two.join("README.md")).unwrap();
+    std::fs::write(two.join("two.txt"), "two\n").unwrap();
+    let before = f.head().trim().to_owned();
+    let report = f.ok(&["land", "one", "two", "--json"]);
+    let (changes, v) = reported(&report);
+    // The landing is what the branch gained, as git names it.
+    let after = f.head().trim().to_owned();
+    assert_eq!(changes, changed(f.repo.path(), &before, &after));
+    let n = |letter: &str| changes.iter().filter(|c| c.1 == letter).count() as u64;
+    assert_eq!(
+        (
+            v["landing"]["paths"].as_u64().unwrap(),
+            v["landing"]["added"].as_u64().unwrap(),
+            v["landing"]["modified"].as_u64().unwrap(),
+            v["landing"]["deleted"].as_u64().unwrap(),
+        ),
+        (changes.len() as u64, n("A"), n("M"), n("D")),
+        "{changes:?}"
+    );
+    // Each graft's own landing is reported too.
+    for result in v["results"].as_array().unwrap() {
+        assert!(
+            result["landing"]["paths"].as_u64().unwrap() >= 1,
+            "{result}"
+        );
+    }
+
+    // The same counts in the human output.
+    let dir = f.new_graft("three");
+    std::fs::write(dir.join("three.txt"), "three\n").unwrap();
+    let report = f.ok(&["land", "three"]);
+    assert!(
+        report.contains("landing: 1 path (1 added, 0 modified, 0 deleted)\n"),
+        "{report}"
+    );
+}

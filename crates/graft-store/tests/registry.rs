@@ -171,3 +171,72 @@ fn no_roots_before_the_first_registration() {
     let home = GraftHome::from_path(home_dir.path().join("missing")).unwrap();
     assert!(list_roots(&home).unwrap().is_empty());
 }
+
+/// A graft name is looked up across every Root: one Root holding it is a
+/// match, none is empty, and both Roots are named when both use it.
+#[test]
+fn a_graft_name_is_found_in_any_root() {
+    use graft_core::{BackendKind, GraftName};
+    use graft_store::registry::{grafts_named, pruned_grafts_named};
+
+    let (home_dir, home, first_dir) = setup();
+    let second_dir = tempfile::tempdir().unwrap();
+    init_repo(second_dir.path(), "second");
+    let (first, mut first_store, _) =
+        register(&home, &Repo::discover(first_dir.path()).unwrap()).unwrap();
+    let (second, mut second_store, _) =
+        register(&home, &Repo::discover(second_dir.path()).unwrap()).unwrap();
+    let name: GraftName = "auth".parse().unwrap();
+    assert!(grafts_named(&home, &name).unwrap().is_empty());
+
+    let base = Repo::discover(first_dir.path())
+        .unwrap()
+        .head_commit()
+        .unwrap();
+    first_store
+        .create_graft(&name, &base, BackendKind::Reflink)
+        .unwrap();
+    let found = grafts_named(&home, &name).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].located.record.id, first.id);
+    assert_eq!(found[0].graft.name, name);
+
+    let base = Repo::discover(second_dir.path())
+        .unwrap()
+        .head_commit()
+        .unwrap();
+    second_store
+        .create_graft(&name, &base, BackendKind::Reflink)
+        .unwrap();
+    // Ordered by Root path, so both are there rather than in a fixed order.
+    let mut ids: Vec<_> = grafts_named(&home, &name)
+        .unwrap()
+        .iter()
+        .map(|f| f.located.record.id)
+        .collect();
+    ids.sort();
+    let mut both = vec![first.id, second.id];
+    both.sort();
+    assert_eq!(ids, both);
+
+    // A name with a '-' suffix is not the same name.
+    assert!(
+        grafts_named(&home, &"auth2".parse().unwrap())
+            .unwrap()
+            .is_empty()
+    );
+
+    // A pruned record is found only by the pruned lookup, which resumes a
+    // prune that stopped halfway.
+    let record = second_store.graft(&name).unwrap().unwrap();
+    second_store
+        .set_state(record.id, graft_core::GraftState::Pruned)
+        .unwrap();
+    let found = grafts_named(&home, &name).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].located.record.id, first.id);
+    let pruned = pruned_grafts_named(&home, &name).unwrap();
+    assert_eq!(pruned.len(), 1);
+    assert_eq!(pruned[0].located.record.id, second.id);
+    let _ = home_dir;
+}

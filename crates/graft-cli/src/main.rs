@@ -12,6 +12,7 @@ mod blueprints;
 mod compare;
 mod copy_warning;
 mod daemon;
+mod deps;
 mod diagnostics;
 mod doctor;
 mod exec;
@@ -20,15 +21,19 @@ mod fsck;
 mod grafts;
 mod integrate;
 mod land;
+mod landing;
 mod layers;
 mod materialize;
 mod plan;
+mod ports;
+mod processes;
 mod radar;
 mod reflink_rings;
 mod refs;
 mod rings;
 mod root;
 mod run;
+mod schema_note;
 mod shell;
 mod sidecars;
 mod stats;
@@ -56,7 +61,10 @@ struct Cli {
     /// The Root to act on: a path inside its repository (or one of its
     /// grafts). Defaults to the current directory; from a directory in no
     /// repository, such as `/workspace` holding `/workspace/repo`, the one
-    /// Root registered below it.
+    /// Root registered below it. A command that names a graft finds it in
+    /// this directory's Root first, then in the one registered Root that has
+    /// a graft of that name, so `graft path <name>` works anywhere; pass
+    /// this when two Roots use the name.
     #[arg(long, global = true, value_name = "PATH")]
     root: Option<std::path::PathBuf>,
     #[command(subcommand)]
@@ -168,6 +176,33 @@ ends. Exit status 0 means your tree adds no failure.",
     Claim(plan::ClaimArgs),
     /// List live claims and recently refused writes.
     Claims(plan::ClaimsArgs),
+    /// Show the TCP ports graft processes listen on and which graft each
+    /// belongs to; --free names a port no process is listening on.
+    #[command(
+        long_about = "Show the TCP ports graft processes listen on and which graft each belongs to
+
+A dev server is a process with a working directory and a socket, and the
+working directory says which graft it serves. Three agents starting vite in
+three grafts get 5173, 5174 and 5175, and nothing in `graft ls`, `graft
+radar` or git says who owns what. This reads the process table and names the
+graft behind every listening port, so \"is this port mine?\" is answered from
+graft's own output.
+
+Linux reads /proc/net/tcp and each process's open sockets; macOS asks
+`lsof -n -P -iTCP -sTCP:LISTEN`. Both see only the processes they may read:
+another user's process is invisible, and the Linux reading reports how many
+listening sockets it could not attribute while lsof cannot tell. When
+neither can be read, graft says nothing was checked rather than reporting
+that no port is held.
+
+--free prints one port that nothing is listening on and no live graft has
+reserved, for PORT=\"$(graft ports --free)\". That is a reading of this
+moment, not a reservation: it proves no known graft process holds the port,
+not that nothing on the machine will take it first. Two agents asking at the
+same moment get the same port, so give each its own --from.",
+        after_help = "Examples:\n  graft ports\n  graft ports --json\n  PORT=\"$(graft ports --free)\"\n  PORT=\"$(graft ports --free --from 5200)\""
+    )]
+    Ports(ports::PortsArgs),
     /// Show overlapping work across live grafts: same file, same symbol,
     /// merge conflicts, or tests that fail only when merged; --forecast
     /// merges a set in memory to name what integrating it would conflict on.
@@ -426,6 +461,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "plan",
     "claim",
     "claims",
+    "ports",
     "radar",
     "run",
     "integrate",
@@ -525,6 +561,7 @@ fn execute(command: Command, env: &Environment) -> anyhow::Result<ExitCode> {
         Command::Plan(args) => ok(plan::run_plan(&args, env))?,
         Command::Claim(args) => plan::claim(&args, env)?,
         Command::Claims(args) => ok(plan::claims(&args, env))?,
+        Command::Ports(args) => ok(ports::ports(&args, env))?,
         Command::Radar(args) => ok(radar::radar(&args, env))?,
         Command::Run(args) => run::run(&args, env)?,
         Command::Confine(args) => (Output::default(), run::confine(&args)?),

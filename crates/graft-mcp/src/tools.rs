@@ -186,6 +186,7 @@ pub fn tools() -> Vec<Tool> {
                 "properties": {
                     "name": {"type": "string", "description": NAME},
                     "command": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Program and arguments, e.g. [\"cargo\", \"test\"]."},
+                    "cwd": {"type": "string", "description": "Run in this directory instead of the graft's root: a relative path is inside the graft, and a path that leaves the graft is refused."},
                     "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 86400, "description": "Kill it after this many seconds (default 600)."},
                     "write": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths outside the graft to make writable for this run only, e.g. a tool's cache."},
                     "dev_caches": {"type": "boolean", "description": "Also make toolchain caches writable: on macOS the per-user cache and temp directories (clang module cache, xcrun) and SwiftPM's caches; on Linux ~/.cache. Shared with other runs, so off by default."}
@@ -292,7 +293,7 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_integrate",
             "Land grafts in Root",
-            "Merge grafts onto a branch of Root through the integrate queue, preserving ordered commits, messages and authors by default; squash: true opts into one combined commit. Uncommitted changes become one final commit. Structural merge and the [integrate] test gate run before any Root ref moves. Requires confirm: true unless dry_run. Returns JSON {results: [{graft, target, state, code, commit, commits, commit_count, output}], gated, radar}; commit is the final commit, commits lists every landed (or dry-run candidate) hash. Radar reports overlaps without blocking. Failed requests are tool errors with the first failed request's code and results in output.",
+            "Merge grafts onto a branch of Root through the integrate queue, preserving ordered commits, messages and authors by default; squash: true opts into one combined commit. Uncommitted changes become one final commit. Structural merge and the [integrate] test gate run before any Root ref moves. Requires confirm: true unless dry_run. Returns JSON {results: [{graft, target, state, code, commit, commits, commit_count, landing, output}], gated, radar}; commit is the final commit, commits lists every landed (or dry-run candidate) hash, and landing is what it wrote ({paths, added, modified, deleted, changes: [{path, status}]}), null for a request that landed nothing. Radar reports overlaps without blocking. Failed requests are tool errors with the first failed request's code and results in output.",
             json!({
                 "type": "object",
                 "properties": {
@@ -332,12 +333,12 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_prune",
             "Remove a graft",
-            "Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes in its working tree that are in no commit, including a landed graft's stale tree (it landed, so only what it holds beyond the landed commit counts), and commits Root does not have. Work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}.",
+            "Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes in its working tree that are in no commit, including a landed graft's stale tree (it landed, so only what it holds beyond the landed commit counts), and commits Root does not have. Work whose files are already on a branch (materialized, or pushed for a PR) is not lost. Also refuses while a process is working in the graft (code graft_in_use): its working directory, executable or an open file is inside, and removing the tree would pull those files out from under it; the processes are named. force discards both and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}.",
             json!({
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": NAME},
-                    "force": {"type": "boolean", "description": "Discard that work (the CLI also takes --discard)."},
+                    "force": {"type": "boolean", "description": "Discard that work, and any process working in the graft (the CLI also takes --discard)."},
                     "confirm": {"type": "boolean", "description": "Required (true) with force."}
                 },
                 "required": ["name"],
@@ -578,6 +579,9 @@ pub fn invocation(name: &str, args: &JsonObject) -> Result<Invocation, String> {
         }
         "graft_run" => {
             a.extend(["run".to_owned(), required(args, "name")?]);
+            if let Some(dir) = word(args, "cwd")? {
+                a.push(format!("--cwd={dir}"));
+            }
             if args.contains_key("write") {
                 for p in strings(args, "write")? {
                     if !p.starts_with('/') {
@@ -775,6 +779,14 @@ mod tests {
         assert_eq!(
             call("graft_path", json!({"name": "a"})).unwrap(),
             ["path", "--json", "a"]
+        );
+        assert_eq!(
+            call(
+                "graft_run",
+                json!({"name": "a", "command": ["npm", "test"], "cwd": "web"})
+            )
+            .unwrap(),
+            ["run", "a", "--cwd=web", "--", "npm", "test"]
         );
         assert_eq!(
             call("graft_list", json!({})).unwrap(),

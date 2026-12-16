@@ -545,3 +545,202 @@ fn closing_a_file_journals_every_byte() {
     );
     backend.prune(&g.name, g.id).unwrap();
 }
+
+/// Everything a reader sees of a file another thread has finished writing is
+/// that file: its size, its bytes, and the same through a directory walk that
+/// asks for every entry's attributes (KHA-9).
+///
+/// A build tool creates an object file empty and fills it in place. The
+/// kernel caches whatever a `readdirplus` reply says for its whole attribute
+/// timeout, so an answer taken from the directory's snapshot rather than from
+/// the delta made `rustc` see a 2 MiB object as 0 bytes — "memory map must
+/// have a non-zero length" — and made `execve` of a freshly built binary fail
+/// with `Exec format error`. The same mechanism truncated the objects
+/// `rust-lld` read, which is how it reached the benchmark. It needs sustained
+/// concurrent load: a build alone does not walk a directory while a file in
+/// it is still being filled.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn reads_hold_while_other_threads_write() {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const WRITERS: usize = 4;
+    const FILES: usize = 25;
+    /// Above a page and above the read the kernel asks for at once.
+    const BODY: usize = 1 << 20;
+    /// How many completed files one walk reads back in full. A walk hands
+    /// every entry's attributes to the kernel (which is the strain that
+    /// matters); reading all of them would spend the test's time on bytes.
+    const READ_PER_PASS: usize = 3;
+
+    /// The bytes of file `t`:`i`: distinct per pair, so a page from one file
+    /// cannot pass for another's.
+    fn body(t: usize, i: usize) -> Vec<u8> {
+        let mut seed = (t as u64) << 32 | i as u64;
+        let mut out = Vec::with_capacity(BODY);
+        while out.len() < BODY {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            out.extend_from_slice(&seed.to_le_bytes());
+        }
+        out.truncate(BODY);
+        out
+    }
+
+    require_fuse();
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new_in(tmp.path());
+    let backend = backend_in(tmp.path());
+    let g = create(&backend, &fixture, "load");
+    let deps = g.path.join("target/deps");
+    std::fs::create_dir_all(&deps).unwrap();
+    let lower: Vec<u8> = std::fs::read(g.path.join("large.bin")).unwrap();
+
+    // Writers raise `done` as they finish; the walkers run until every one
+    // has, so the readers never outlive the writes they are reading.
+    let done = std::sync::Arc::new(AtomicUsize::new(0));
+    let checked = Arc::new(AtomicUsize::new(0));
+    let wrong: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // One walk of the directory, checking every file whose marker says it is
+    // complete.
+    let pass = |root: &Path,
+                wrong: &Mutex<Vec<String>>,
+                checked: &AtomicUsize,
+                lower: &[u8],
+                nth: usize,
+                count: usize| {
+        let deps = root.join("target/deps");
+        let deps = &deps;
+        let mut complete: Vec<String> = Vec::new();
+        for e in std::fs::read_dir(deps).unwrap().flatten() {
+            // Asking for every entry's attributes is what `ls -l`, `find`
+            // and cargo's own listings do.
+            let _ = e.metadata();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = name.strip_suffix(".done") {
+                complete.push(stem.to_owned());
+            }
+        }
+        for stem in complete.iter().skip(nth).take(count) {
+            let rest = stem.trim_start_matches('t');
+            let (t, i) = rest.split_once('-').unwrap();
+            let want = body(t.parse().unwrap(), i.parse().unwrap());
+            let out = deps.join(format!("{stem}.o"));
+            match std::fs::metadata(&out) {
+                Ok(m) if m.len() == want.len() as u64 => {}
+                Ok(m) => {
+                    wrong.lock().unwrap().push(format!(
+                        "{stem}.o: size {} not {}",
+                        m.len(),
+                        want.len()
+                    ));
+                    continue;
+                }
+                Err(e) => {
+                    wrong.lock().unwrap().push(format!("{stem}.o: {e}"));
+                    continue;
+                }
+            }
+            match std::fs::read(&out) {
+                Ok(got) if got == want => {}
+                Ok(got) => wrong.lock().unwrap().push(format!(
+                    "{stem}.o: {} bytes, first difference at {:?}",
+                    got.len(),
+                    got.iter().zip(&want).position(|(a, b)| a != b)
+                )),
+                Err(e) => wrong.lock().unwrap().push(format!("{stem}.o: {e}")),
+            }
+            checked.fetch_add(1, Ordering::AcqRel);
+        }
+        // The lower tree is read the same way throughout.
+        if nth.is_multiple_of(8) {
+            let big = std::fs::read(root.join("large.bin")).unwrap();
+            assert!(
+                big == lower,
+                "a lower file changed under concurrent writes ({} bytes, want {})",
+                big.len(),
+                lower.len()
+            );
+        }
+    };
+
+    std::thread::scope(|scope| {
+        for t in 0..WRITERS {
+            let deps = deps.clone();
+            let done = Arc::clone(&done);
+            let wrong = Arc::clone(&wrong);
+            let checked = Arc::clone(&checked);
+            scope.spawn(move || {
+                for i in 0..FILES {
+                    // Created empty under its final name and filled in place,
+                    // as `rustc` writes an object file, so the name is in the
+                    // directory while it is still empty.
+                    let name = format!("t{t}-{i}.o");
+                    let mut f = std::fs::File::create(deps.join(&name)).unwrap();
+                    let want = body(t, i);
+                    f.write_all(&want[..BODY / 2]).unwrap();
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    f.write_all(&want[BODY / 2..]).unwrap();
+                    drop(f);
+                    // A build reads back what it has just written, after
+                    // listing the directory it lives in: `metadata` here is
+                    // the stat that made `rustc` refuse to map an object.
+                    for e in std::fs::read_dir(&deps).unwrap().flatten() {
+                        let _ = e.metadata();
+                    }
+                    match std::fs::metadata(deps.join(&name)) {
+                        Ok(m) if m.len() == want.len() as u64 => {}
+                        Ok(m) => wrong.lock().unwrap().push(format!(
+                            "{name}: its writer sees size {} not {}",
+                            m.len(),
+                            want.len()
+                        )),
+                        Err(e) => wrong.lock().unwrap().push(format!("{name}: {e}")),
+                    }
+                    checked.fetch_add(1, Ordering::AcqRel);
+                    std::fs::write(deps.join(format!("t{t}-{i}.done")), b"").unwrap();
+                }
+                done.fetch_add(1, Ordering::AcqRel);
+            });
+        }
+        for _ in 0..2 {
+            let root = g.path.clone();
+            let wrong = Arc::clone(&wrong);
+            let checked = Arc::clone(&checked);
+            let done = Arc::clone(&done);
+            let lower = &lower;
+            scope.spawn(move || {
+                let mut nth = 0;
+                while done.load(Ordering::Acquire) < WRITERS {
+                    pass(&root, &wrong, &checked, lower, nth, READ_PER_PASS);
+                    nth += READ_PER_PASS;
+                    // The walk is a strain, not a firehose: the writers must
+                    // still make progress while it runs.
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            });
+        }
+    });
+    // Once every writer has stopped, one more walk checks the rest, so the
+    // test cannot pass on an empty directory.
+    pass(&g.path, &wrong, &checked, &lower, 0, usize::MAX);
+
+    let wrong = Arc::into_inner(wrong).unwrap().into_inner().unwrap();
+    assert!(
+        wrong.is_empty(),
+        "{} of {} files did not read back (first: {:#?})",
+        wrong.len(),
+        checked.load(Ordering::Acquire) + wrong.len(),
+        &wrong[..wrong.len().min(5)]
+    );
+    assert!(
+        checked.load(Ordering::Acquire) >= WRITERS * FILES,
+        "only {} files were checked",
+        checked.load(Ordering::Acquire)
+    );
+    backend.prune(&g.name, g.id).unwrap();
+}

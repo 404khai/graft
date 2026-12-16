@@ -124,6 +124,22 @@ fn ports_env_files_and_env_are_per_graft() {
     assert!(env.contains("API_TOKEN=<redacted>\n"), "{env}");
     assert!(env.contains("COMPOSE_PROJECT_NAME=graft-a\n"), "{env}");
     assert_eq!(f.env_var("a", "API_TOKEN"), "token-a");
+    // graft ports names each graft's reserved port, so a port taken by a
+    // blueprint is visible without `graft env` (GRAF-45).
+    let listing: serde_json::Value = serde_json::from_str(&f.ok(&["ports", "--json"])).unwrap();
+    for (g, p) in [("a", &pa), ("b", &pb)] {
+        let entry = listing["grafts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == *g)
+            .unwrap_or_else(|| panic!("{g} in {listing}"));
+        assert_eq!(
+            entry["reserved_ports"],
+            serde_json::json!([p.parse::<u16>().unwrap()]),
+            "{g}: {listing}"
+        );
+    }
     // graft run gives the command the same environment.
     f.graft()
         .args(["run", "b", "--", "sh", "-c", "echo $APP_PORT $API_TOKEN"])
@@ -309,6 +325,23 @@ fn wait_for(url: &str) -> String {
     panic!("{url} never answered");
 }
 
+/// The ports `graft ports --json` attributes to graft `g`.
+fn listening_ports(f: &Fixture, g: &str) -> Vec<u64> {
+    let listing: serde_json::Value = serde_json::from_str(&f.ok(&["ports", "--json"])).unwrap();
+    let entry = listing["grafts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["name"] == g)
+        .unwrap_or_else(|| panic!("{g} in {listing}"));
+    entry["ports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["port"].as_u64().unwrap())
+        .collect()
+}
+
 /// AGENTS.md Phase 11: two grafts of the web fixture run their dev servers
 /// and test suites at the same time with no port or database collision,
 /// and prune removes the graft's database and port.
@@ -350,6 +383,13 @@ fn two_grafts_run_servers_and_tests_side_by_side() {
         assert_eq!(
             wait_for(&format!("http://127.0.0.1:{p}/name.txt")),
             format!("{g}\n")
+        );
+    }
+    // graft ports attributes each running server to its graft (GRAF-45).
+    for (g, p) in ["a", "b"].iter().zip(&ports) {
+        assert!(
+            listening_ports(&f, g).contains(&p.parse::<u64>().unwrap()),
+            "{g} listens on {p}"
         );
     }
     // Both test suites at once, each against its own database.

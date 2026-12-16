@@ -316,7 +316,12 @@ jobs:
 
   nfs:
     name: nfs tests (macos)
-    runs-on: macos-latest
+    # The x86_64 macOS image instead of arm64: same macOS, same NFS loopback,
+    # same check name, but measured on 2026-12-16 it acquired a runner in 96 s
+    # while `macos-latest` and `macos-14` sat queued for over 20 minutes with
+    # the same commit submitted. The workspace test job keeps `macos-latest`
+    # so the arm64 APFS and Seatbelt coverage stays on a required check.
+    runs-on: macos-15-intel
     timeout-minutes: 35
     env:
       GRAFT_TEST_NFS: "1"

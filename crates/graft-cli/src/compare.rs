@@ -171,6 +171,7 @@ fn run_side(
     let ended = crate::run::run_in(
         ctx,
         record,
+        None,
         command,
         out,
         Confinement {
