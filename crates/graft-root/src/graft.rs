@@ -1469,26 +1469,6 @@ impl GraftRepo {
     ///
     /// Git and I/O errors.
     pub fn changed_paths(&self) -> Result<Vec<PathBuf>> {
-        self.changed_paths_after(None)
-    }
-
-    /// [`GraftRepo::changed_paths`], plus every tracked path whose inode
-    /// changed since `before` was taken.
-    ///
-    /// The stat comparison above sees what the index recorded, and this crate
-    /// records an entry's `ctime` from the file's birth time: a process that
-    /// rewrites a file to the same length and puts its modification time back
-    /// leaves size, mtime and birth time as they were, so it reads as clean.
-    /// The form a gate's edit can take is exactly that (a generated file
-    /// rewritten in place with `touch -r`), and the inode's change time is the
-    /// one stamp no process can set, so a caller that knows writes it must not
-    /// miss happened after a point takes [`GraftRepo::change_times`] there and
-    /// passes it here. Nothing about the caller's clock enters the comparison.
-    ///
-    /// # Errors
-    ///
-    /// Git and I/O errors.
-    pub fn changed_paths_after(&self, before: Option<&ChangeTimes>) -> Result<Vec<PathBuf>> {
         let index = self
             .repo
             .index_or_empty()
@@ -1506,23 +1486,64 @@ impl GraftRepo {
                 paths.insert(rela);
             }
         }
+        let mut paths: Vec<PathBuf> = paths.into_iter().collect();
+        paths.sort();
+        Ok(paths)
+    }
+
+    /// [`GraftRepo::changed_paths`] plus every tracked path whose inode
+    /// changed since `before` was taken.
+    ///
+    /// # Errors
+    ///
+    /// Git and I/O errors.
+    pub fn changed_paths_after(&self, before: Option<&ChangeTimes>) -> Result<Vec<PathBuf>> {
+        let mut paths = self.changed_paths()?;
         if let Some(before) = before {
-            for (path, ()) in index.entries_with_paths_by_filter_map(|_, _| Some(())) {
-                let rela = rel_to_path(path)?;
-                if paths.contains(&rela) {
-                    continue;
-                }
-                // A tracked file that cannot be stat'd is a deletion, which
-                // the status above already reported.
-                let Ok(meta) = std::fs::symlink_metadata(self.workdir.join(&rela)) else {
-                    continue;
-                };
-                if before.0.get(&rela) != Some(&changed_at(&meta)) {
-                    paths.insert(rela);
+            let mut seen: HashSet<PathBuf> = paths.iter().cloned().collect();
+            for path in self.touched_since(before)? {
+                if seen.insert(path.clone()) {
+                    paths.push(path);
                 }
             }
+            paths.sort();
         }
-        let mut paths: Vec<PathBuf> = paths.into_iter().collect();
+        Ok(paths)
+    }
+
+    /// Every tracked path whose inode changed since `before` was taken, which
+    /// no process can set back.
+    ///
+    /// The stat comparisons in this crate see what the index recorded, and an
+    /// entry's `ctime` there is filled from the file's birth time: a process
+    /// that rewrites a file to the same length and puts its modification time
+    /// back leaves size, mtime and birth time as they were, so it reads as
+    /// clean. The form a gate's edit can take is exactly that (a generated
+    /// file rewritten in place with `touch -r`), so a caller that knows writes
+    /// it must not miss happened after a point takes
+    /// [`GraftRepo::change_times`] there and asks here. Nothing about the
+    /// caller's clock enters the comparison.
+    ///
+    /// # Errors
+    ///
+    /// Git and I/O errors.
+    pub fn touched_since(&self, before: &ChangeTimes) -> Result<Vec<PathBuf>> {
+        let index = self
+            .repo
+            .index_or_empty()
+            .map_err(|e| git_err("reading the graft index")(boxed(e)))?;
+        let mut paths = Vec::new();
+        for (path, ()) in index.entries_with_paths_by_filter_map(|_, _| Some(())) {
+            let rela = rel_to_path(path)?;
+            // A tracked file that cannot be stat'd is a deletion, which the
+            // caller's own comparison reports.
+            let Ok(meta) = std::fs::symlink_metadata(self.workdir.join(&rela)) else {
+                continue;
+            };
+            if before.0.get(&rela) != Some(&changed_at(&meta)) {
+                paths.push(rela);
+            }
+        }
         paths.sort();
         Ok(paths)
     }
