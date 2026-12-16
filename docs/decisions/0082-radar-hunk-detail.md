@@ -1,4 +1,4 @@
-# 0079: Hunk detail in radar's overlaps
+# 0082: Hunk detail in radar's overlaps
 
 Status: accepted
 

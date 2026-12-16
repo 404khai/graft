@@ -363,7 +363,7 @@ Status: done (PR #24, ADR 0016). Radar runs in the CLI over every live graft's c
 - [x] Radar adds < 5% overhead to write latency (*target*).
   - Radar is not on the write path. `write_latency_with_radar_watching`: 2,000 small writes in a reflink graft took ×0.97 as long with `graft radar --watch` at its default 1 s interval (no measurable overhead). **At `--interval 0.1` it was ×1.30–×1.54** (each scan is a git status of every graft), so the target holds only at the default interval or slower. Measured on this loaded Mac, not a quiet machine.
 
-Follow-up (Astrix ASTR-1 report 3, ADR 0079): a path overlap said only that
+Follow-up (Astrix ASTR-1 report 3, ADR 0082): a path overlap said only that
 two grafts changed the same file, so a crew that saw it had to fetch the
 sibling branch and read its diff (their edit at line ~247, the other's at 14
 and 200–215: no collision at all). Every path and symbol overlap now carries
