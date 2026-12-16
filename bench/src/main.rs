@@ -974,6 +974,16 @@ fn run_landing(args: &LandArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The header's `machine` row: which machine and which commit a directory
+/// was measured on.
+fn run_machine(dir: &Path) -> Option<String> {
+    let head = std::fs::read_to_string(dir.join("header.md")).ok()?;
+    head.lines().find_map(|line| {
+        line.strip_prefix("| machine |")
+            .map(|rest| rest.trim().trim_end_matches('|').trim().to_owned())
+    })
+}
+
 /// Writes `gate.md` and returns whether the gate passed.
 fn run_gate(dir: &Path, default: &str) -> anyhow::Result<bool> {
     let mut checks = Vec::new();
@@ -995,7 +1005,7 @@ fn run_gate(dir: &Path, default: &str) -> anyhow::Result<bool> {
             .cmp(&report::fixture_order(&b.fixture))
             .then_with(|| a.fixture.cmp(&b.fixture))
     });
-    let md = gate::render(&checks, default);
+    let md = gate::render(&checks, default, run_machine(dir).as_deref());
     std::fs::write(dir.join("gate.md"), &md)?;
     let passed = gate::passes(&checks, default);
     eprintln!(
