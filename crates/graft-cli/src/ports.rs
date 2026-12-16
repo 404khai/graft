@@ -32,7 +32,13 @@ pub(crate) struct PortsArgs {
     #[arg(long)]
     free: bool,
     /// The first port `--free` considers: vite's default, 5173.
-    #[arg(long, value_name = "PORT", requires = "free", default_value_t = FROM)]
+    #[arg(
+        long,
+        value_name = "PORT",
+        requires = "free",
+        default_value_t = FROM,
+        value_parser = clap::value_parser!(u16).range(1..)
+    )]
     from: u16,
 }
 
