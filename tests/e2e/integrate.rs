@@ -2031,8 +2031,53 @@ fn gated_requests_get_layers_and_a_clean_scratch_each() {
     );
     assert!(!report.contains("no test gate"), "{report}");
     assert_eq!(steps(&stderr, "integrate: check out scratch tree"), 1);
-    assert_eq!(steps(&stderr, "integrate: reset scratch tree"), 1);
+    // The gate ran, so the second request cleans what it left behind instead
+    // of resetting the whole checkout; the gate above is what proves it.
+    assert_eq!(steps(&stderr, "integrate: reset scratch tree"), 0);
+    assert_eq!(steps(&stderr, "integrate: clean scratch leftovers"), 1);
     assert_eq!(steps(&stderr, "integrate: link layers"), 2);
+    assert_eq!(f.scratch_dirs(), 1, "the landing bay is the only checkout");
+    f.assert_root_clean();
+}
+
+/// A landing that follows another into the same Root reuses the bay the
+/// first one left at the head it landed: the checkout is not rebuilt or
+/// reset, and what the last gate left behind is cleaned before the next one
+/// runs.
+#[test]
+fn a_later_landing_reuses_the_bay_the_last_one_landed() {
+    let check = "#!/bin/sh\ntest -f src/a.txt && test ! -e .gate-ran && touch .gate-ran\n";
+    let f = Fixture::new(
+        GATE,
+        &[
+            ("check.sh", check),
+            (".gitignore", ".gate-ran\n"),
+            ("src/a.txt", "a\n"),
+            ("src/b.txt", "b\n"),
+        ],
+    );
+    let a = f.new_graft("a");
+    std::fs::write(a.join("src/a.txt"), "a changed\n").unwrap();
+    let (first, stderr) = f.integrate_timed(&["a", "--onto", "main", "--update-checkout"]);
+    assert!(first.contains("landed   a → main"), "{first}");
+    assert_eq!(steps(&stderr, "integrate: check out scratch tree"), 1);
+
+    let b = f.new_graft("b");
+    std::fs::write(b.join("src/b.txt"), "b changed\n").unwrap();
+    let (second, stderr) = f.integrate_timed(&["b", "--onto", "main", "--update-checkout"]);
+    assert!(second.contains("landed   b → main"), "{second}");
+    // The gate above fails if the first run's `.gate-ran` is still there.
+    assert_eq!(
+        steps(&stderr, "integrate: check out scratch tree"),
+        0,
+        "the bay the last landing left at the head was rebuilt"
+    );
+    assert_eq!(
+        steps(&stderr, "integrate: reset scratch tree"),
+        0,
+        "the bay the last landing left at the head was reset"
+    );
+    assert_eq!(steps(&stderr, "integrate: clean scratch leftovers"), 1);
     assert_eq!(f.scratch_dirs(), 1, "the landing bay is the only checkout");
     f.assert_root_clean();
 }

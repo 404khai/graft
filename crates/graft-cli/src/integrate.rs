@@ -1737,7 +1737,10 @@ const BAY_STATE: &str = "GRAFT_BAY";
 struct BayState {
     /// The commit the checkout was left at.
     head: Option<String>,
-    /// A gate, resolver or failed attempt ran in it since then.
+    /// A gate or resolver ran in it, so untracked or ignored files it left
+    /// may still be there: they have to go before the next gate runs.
+    leftover: bool,
+    /// A failed attempt left it mid-flight: it has to be reset before use.
     dirty: bool,
 }
 
@@ -1762,6 +1765,9 @@ struct Scratch {
     head: CommitId,
     /// Something ran in it since `head`: clean it before the next use.
     dirty: bool,
+    /// A gate or resolver ran here and may have left untracked or ignored
+    /// files behind, which `git clean` removes before the next use.
+    leftover: bool,
 }
 
 impl Scratch {
@@ -1791,6 +1797,7 @@ impl Scratch {
             dir: created.path,
             head: head.clone(),
             dirty: false,
+            leftover: false,
         };
         // The checkout's files are already what `head` checks out under the
         // attributes in force: `create_worktree` clones a file from Root's
@@ -1823,7 +1830,9 @@ impl Scratch {
                 dir,
                 head: head.clone(),
                 dirty: false,
+                leftover: state.leftover,
             };
+            bay.clean_leftovers()?;
             bay.begin()?;
             return Ok(bay);
         }
@@ -1834,6 +1843,7 @@ impl Scratch {
             dir,
             head: head.clone(),
             dirty: state.dirty || state.head.as_deref() != Some(head.as_str()),
+            leftover: state.leftover,
         };
         match bay.reset(head) {
             Ok(()) => Ok(bay),
@@ -1858,6 +1868,19 @@ impl Scratch {
         self.save()
     }
 
+    /// Removes what a gate or resolver left behind, so the next one sees a
+    /// checkout of `head` and nothing else.
+    fn clean_leftovers(&mut self) -> anyhow::Result<()> {
+        if !self.leftover {
+            return Ok(());
+        }
+        time("integrate: clean scratch leftovers", || {
+            git(&self.dir, &["clean", "-xffdq"])
+        })?;
+        self.leftover = false;
+        Ok(())
+    }
+
     /// Puts the checkout back at `head` and cleans what ran in it.
     fn reset(&mut self, head: &CommitId) -> anyhow::Result<()> {
         time("integrate: reset scratch tree", || -> anyhow::Result<()> {
@@ -1877,7 +1900,11 @@ impl Scratch {
     /// `head`.
     fn for_head(ctx: &Ctx, kept: Option<Self>, head: &CommitId) -> anyhow::Result<Self> {
         match kept {
-            Some(s) if s.head == *head && !s.dirty => Ok(s),
+            Some(mut s) if s.head == *head && !s.dirty => {
+                s.clean_leftovers()?;
+                s.begin()?;
+                Ok(s)
+            }
             Some(mut s) => {
                 s.reset(head)?;
                 Ok(s)
@@ -1889,15 +1916,15 @@ impl Scratch {
     /// Says what the checkout holds, for the next run.
     fn save(&self) -> anyhow::Result<()> {
         let path = self.dir.join(".git").join(BAY_STATE);
-        std::fs::write(
-            &path,
-            format!(
-                "{}\n{}\n",
-                self.head.as_str(),
-                if self.dirty { "dirty" } else { "clean" }
-            ),
-        )
-        .with_context(|| format!("writing {}", path.display()))
+        let state = if self.dirty {
+            "dirty"
+        } else if self.leftover {
+            "leftover"
+        } else {
+            "clean"
+        };
+        std::fs::write(&path, format!("{}\n{state}\n", self.head.as_str()))
+            .with_context(|| format!("writing {}", path.display()))
     }
 
     /// Keeps the checkout for the next landing, recording what it holds.
@@ -1920,15 +1947,17 @@ fn read_bay_state(dir: &Path) -> BayState {
     let Ok(text) = std::fs::read_to_string(dir.join(".git").join(BAY_STATE)) else {
         return BayState {
             head: None,
+            leftover: false,
             dirty: true,
         };
     };
     let mut lines = text.lines();
     let head = lines.next().map(str::trim).filter(|h| !h.is_empty());
-    let clean = lines.next().map(str::trim) == Some("clean");
+    let state = lines.next().map_or("dirty", str::trim);
     BayState {
         head: head.map(str::to_owned),
-        dirty: !clean,
+        leftover: state == "leftover",
+        dirty: state != "clean" && state != "leftover",
     }
 }
 
@@ -2342,18 +2371,20 @@ fn attempt(
     })(&mut scratch);
     // Reuse only a checkout that holds exactly what just landed on the
     // target, and only in commit mode, where that is the target's head.
-    let reusable = !ran
-        && spec.mode == IntegrateMode::Commit
+    let reusable = spec.mode == IntegrateMode::Commit
         && matches!(&result, Ok(o) if o.state == IntegrationState::Landed);
     if reusable
         && let Ok(Outcome {
             commit: Some(c), ..
         }) = &result
     {
-        // Nothing ran in it (that is what makes it reusable), so the tree is
-        // exactly the commit it landed: clean at the new head.
+        // A landing commits everything the gate wrote (docs/blueprint.md), so
+        // the tree is exactly the commit it landed. Only what the gate left
+        // untracked or ignored is not, and that is cleaned before the next
+        // gate runs.
         scratch.head = c.parse()?;
         scratch.dirty = false;
+        scratch.leftover = ran;
         scratch.save()?;
         *kept = Some(scratch);
     }
