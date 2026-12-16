@@ -27,6 +27,25 @@ one, whose layer is cached), then `graft prune --wait`:
 Time changes of ±5% at these sizes are inside this VM's run-to-run spread;
 the memory changes are not (the before and after samples do not overlap).
 
+## The fair comparison: until the tests can run
+
+`runnable.csv`, five alternating rounds on the same volume. `graft new` builds
+the layer; the worktree side is `git worktree add --detach` followed by the
+`npm ci --offline --no-audit --no-fund --ignore-scripts` its tests need (the
+same command the fixture's `graft.toml` declares as its layer build, and the
+same one the create matrix runs for a worktree before its ready step). Both
+workspaces then run `npm test` successfully.
+
+| fixture | `graft new` (layer included) | `git worktree add` + `npm ci` |
+| --- | ---: | ---: |
+| small (1k files) | 0.50 s, 102.7 MB | 0.46 s, 91.4 MB |
+| medium (30k files) | 2.20 s, 199.6 MB | 2.31 s, 188.9 MB |
+
+The baseline's 3.8x on create and 19x on create RSS compare an end state with
+a step. Against a worktree that has done its install, graft is at parity in
+time and 1.1x in memory; the difference is graft's client (15 MB against
+`git worktree add`'s 5.5 MB), with `npm ci`'s 93 MB on both sides.
+
 ## Where the first agent's memory and time go
 
 `small`, cold create, before: **103 MB** peak, and 93 MB of it is not graft.

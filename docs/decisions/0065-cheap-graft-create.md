@@ -35,6 +35,26 @@ The first-agent gap is mostly the install too: 0.30 s of the 0.47 s cold create
 is `npm ci`, 0.04 s is the checkout, 0.05 s is linking the built layer back into
 the graft, and the remainder is graft's own bookkeeping.
 
+## The fair comparison
+
+The baseline's two losses on that fixture compare `graft new`, which builds the
+layer, with `git worktree add`, which does not — a worktree agent cannot run
+`npm test` either until it runs its own `npm ci`. Measured on the same volume,
+five alternating rounds, peak RSS of the whole process tree and wall time until
+the test suite can run (and a check that `npm test` then passes):
+
+| fixture | `graft new` (layer build included) | `git worktree add` + `npm ci` |
+| --- | ---: | ---: |
+| small (1k files) | 0.50 s, 102.7 MB | 0.46 s, 91.4 MB |
+| medium (30k files) | 2.20 s, 199.6 MB | 2.31 s, 188.9 MB |
+
+So the 3.8x and the 19x are artefacts of comparing an end state with a step:
+against a worktree that has done the install its tests need, creation is at
+parity in time (9% behind on `small`, 5% ahead on `medium`, inside the spread
+of both) and about 1.1x in memory. What is left of the memory gap is graft's
+own client, 15 MB against `git worktree add`'s 5.5 MB; `npm ci`'s 93 MB is the
+same on both sides.
+
 ## Options considered
 
 1. **Defer layer builds to the background** ("lazy", or "parallel with the first
@@ -95,6 +115,10 @@ Inside the checkout path:
   copy itself is now what `graft new` costs. The first agent on a Node repo
   still pays its package manager (0.30 s of 0.43 s, 93 MB of 103 MB), and that
   is named in the report rather than hidden.
+- The ranked losses stop being losses once the comparison includes the
+  install: see "The fair comparison" above. What remains is graft's 15 MB
+  client against git's 5.5 MB, and a `graft new` that builds its layer in-band
+  because a worktree that has not run `npm ci` is not usable either.
 - Prune's 13 MB does not scale with the tree and is a fixed floor: 5.1 MB of
   resident code for a 25 MB binary, 6.2 MB to open Root (gitoxide and SQLite
   pages; peak heap is 0.4 MB), and 1.3 MB for the lost-work check.
