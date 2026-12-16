@@ -516,3 +516,92 @@ fn prune_refuses_staged_work_the_branch_does_not_have() {
     git(&a, &["add", "edit.txt"]);
     f.ok(&["prune", "a"]);
 }
+
+#[test]
+fn materialize_branch_is_the_tree_git_add_would_record() {
+    let f = Fixture::new();
+    let r = f.repo.path();
+    let a = f.new_graft("a");
+    // Changes of every shape a tree has to hold: a modification, an
+    // addition in a new directory, a deletion, an executable, a symlink, a
+    // directory that becomes a file and a file that becomes a directory.
+    std::fs::write(a.join("edit.txt"), "edited in the graft\n").unwrap();
+    std::fs::create_dir_all(a.join("new/deep")).unwrap();
+    std::fs::write(a.join("new/deep/file.txt"), "new\n").unwrap();
+    std::fs::remove_file(a.join("gone.txt")).unwrap();
+    std::fs::write(a.join("run.sh"), "#!/bin/sh\necho run\n").unwrap();
+    std::fs::set_permissions(a.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("edit.txt", a.join("link")).unwrap();
+    std::fs::remove_file(a.join("dir/nested.txt")).unwrap();
+    std::fs::remove_dir(a.join("dir")).unwrap();
+    std::fs::write(a.join("dir"), "now a file\n").unwrap();
+    std::fs::remove_file(a.join("keep.txt")).unwrap();
+    std::fs::create_dir(a.join("keep.txt")).unwrap();
+    std::fs::write(a.join("keep.txt/inside.txt"), "inside\n").unwrap();
+
+    f.ok(&["materialize", "a", "--branch", "packed"]);
+    let have = out(r, &["rev-parse", "packed^{tree}"]);
+
+    // The same changes made in a plain checkout of the same base: what git
+    // itself records for them.
+    let wt = tempfile::tempdir().unwrap();
+    let wt = wt.path();
+    git(
+        r,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "--detach",
+            wt.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    std::fs::write(wt.join("edit.txt"), "edited in the graft\n").unwrap();
+    std::fs::create_dir_all(wt.join("new/deep")).unwrap();
+    std::fs::write(wt.join("new/deep/file.txt"), "new\n").unwrap();
+    std::fs::remove_file(wt.join("gone.txt")).unwrap();
+    std::fs::write(wt.join("run.sh"), "#!/bin/sh\necho run\n").unwrap();
+    std::fs::set_permissions(wt.join("run.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink("edit.txt", wt.join("link")).unwrap();
+    std::fs::remove_file(wt.join("dir/nested.txt")).unwrap();
+    std::fs::remove_dir(wt.join("dir")).unwrap();
+    std::fs::write(wt.join("dir"), "now a file\n").unwrap();
+    std::fs::remove_file(wt.join("keep.txt")).unwrap();
+    std::fs::create_dir(wt.join("keep.txt")).unwrap();
+    std::fs::write(wt.join("keep.txt/inside.txt"), "inside\n").unwrap();
+    git(wt, &["add", "-A"]);
+    let want = out(wt, &["write-tree"]);
+    git(r, &["worktree", "remove", "--force", wt.to_str().unwrap()]);
+
+    assert_eq!(
+        out(r, &["ls-tree", "-r", &have]),
+        out(r, &["ls-tree", "-r", &want])
+    );
+    assert_eq!(have, want);
+    // The branch is one commit on the graft's base, and every object it
+    // names is intact.
+    assert_eq!(
+        out(r, &["rev-parse", "packed^"]),
+        out(r, &["rev-parse", "HEAD"])
+    );
+    git(r, &["fsck", "--strict"]);
+}
+
+#[test]
+fn materialize_refuses_root_s_checked_out_branch() {
+    let f = Fixture::new();
+    let r = f.repo.path();
+    let a = f.new_graft("a");
+    std::fs::write(a.join("edit.txt"), "edited\n").unwrap();
+    // Building on a branch Root has checked out would move it under Root's
+    // working tree: refused, as `git push` into Root refuses it.
+    let e = f.fails(&["materialize", "a", "--branch", "main", "--parent", "main"]);
+    assert!(e.contains("checked out"), "{e}");
+    // Root's branch did not move.
+    assert_eq!(
+        out(r, &["rev-parse", "main"]),
+        out(r, &["rev-parse", "HEAD"])
+    );
+    assert_eq!(out(r, &["status", "--porcelain"]), "");
+}
