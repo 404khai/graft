@@ -4,7 +4,7 @@
 //! verbatim, markers included, which is what makes a package manager trust
 //! it: pnpm reads `node_modules/.modules.yaml`, compares its `layoutVersion`,
 //! `storeDir` and `virtualStoreDir` with the ones it would write itself, and
-//! runs nothing when they agree (ADR 0076).
+//! runs nothing when they agree (ADR 0084).
 //!
 //! The one part of that marker a copy cannot keep true by itself is
 //! `storeDir`: an absolute path, chosen per machine *and* per filesystem,
