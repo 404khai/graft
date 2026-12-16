@@ -26,7 +26,7 @@ object ([ADR 0025](decisions/0025-mcp-errors-for-agents.md)):
 | `not_found` | No such graft (or ring). |
 | `layer_build_failed` | A `graft.toml` layer build failed; nothing was created. `message` ends with the build's output. |
 | `backend_unsupported` | The graft's backend cannot do this (bud, ring and rewind need a virtual graft). |
-| `work_would_be_lost` | `graft_prune` without `force` on a graft with work neither Root nor any branch has. |
+| `work_would_be_lost` | `graft_prune` without `force` on a graft with work neither Root nor any branch has: uncommitted changes (including edits made in a landed graft's stale tree), or commits Root does not have. |
 | `checkout_would_fall_behind` | `graft_integrate` onto the branch Root has checked out, without `update_checkout: true` (a dry run reports it too). |
 | `root_not_clean` | `update_checkout` without `allow_dirty`, and Root has changes to tracked files. |
 | `root_dirty_overlap` | `allow_dirty`, but some of Root's uncommitted changes are files this integration lands; the paths are named and nothing is overwritten. |
@@ -272,10 +272,10 @@ Return a landed graft to live, moved onto the branch it landed on, so a review r
 
 ### `graft_prune`
 
-Remove a graft. Refuses if work would be lost (code work_would_be_lost); work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}. (destructive)
+Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes in its working tree that are in no commit, including a landed graft's stale tree (since it landed, only what it holds beyond the landed commit counts), and commits Root does not have. Work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}. (destructive)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `confirm` | boolean | no | Required (true) with force. |
-| `force` | boolean | no | Discard uncommitted or unintegrated work. |
+| `force` | boolean | no | Discard that work (the CLI also takes `--discard`). |
 | `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |

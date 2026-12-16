@@ -275,3 +275,34 @@ fn integrate_reports_what_the_root_checkout_holds() {
     assert_eq!(json["results"][0]["checkout"], "current");
     assert_eq!(f.head(), out(f.repo.path(), &["rev-parse", "HEAD"]));
 }
+
+/// `graft land` leaves the graft's stale tree where it was. Edits made there
+/// after the push are in no commit, so `graft prune` names them and refuses
+/// until `--discard` says to throw them away (GRAF-29, ADR 0060).
+#[test]
+fn prune_refuses_edits_left_in_a_landed_grafts_tree() {
+    let f = Fixture::new();
+    let dir = f.new_graft("api");
+    std::fs::write(dir.join("README.md"), "hello\nlanded\n").unwrap();
+    git(&dir, &["commit", "-qam", "landed"]);
+    f.ok(&["land", "api"]);
+
+    std::fs::write(dir.join("README.md"), "hello\nlanded\nlater\n").unwrap();
+    std::fs::write(dir.join("scratch.txt"), "scratch\n").unwrap();
+    let (stdout, stderr) = f.fail(&["prune", "api"]);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(
+        stderr.contains("has landed")
+            && stderr.contains("uncommitted changes it did not land: README.md, scratch.txt"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("--discard"), "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("README.md")).unwrap(),
+        "hello\nlanded\nlater\n",
+        "a refused prune touched the tree"
+    );
+
+    f.ok(&["prune", "api", "--discard"]);
+    assert!(!dir.exists());
+}
