@@ -1012,10 +1012,14 @@ impl GraftView {
         // copied up first.
         let s = self.open_staged(w, ino, path, size == 0)?;
         let result = (|| {
-            let _bytes = lock(&s.bytes);
-            s.file.set_len(size)?;
-            s.dirty.store(true, Ordering::Release);
-            *lock(&s.kind) = WriteKind::Truncate;
+            {
+                // Held only for the length change: `finalize` below takes it
+                // again for the copy it journals.
+                let _bytes = lock(&s.bytes);
+                s.file.set_len(size)?;
+                s.dirty.store(true, Ordering::Release);
+                *lock(&s.kind) = WriteKind::Truncate;
+            }
             if was_open {
                 Ok(())
             } else {
