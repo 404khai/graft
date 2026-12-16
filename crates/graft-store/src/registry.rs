@@ -12,7 +12,7 @@ use std::path::Path;
 use graft_core::{GraftHome, GraftName, RootId, Timestamp};
 use graft_root::Repo;
 
-use crate::{Registration, Result, RootRecord, Store, StoreError};
+use crate::{GraftRecord, Registration, Result, RootRecord, Store, StoreError};
 
 /// Every registered Root under `home`, sorted by path then ID.
 ///
@@ -210,6 +210,73 @@ pub fn locate(home: &GraftHome, start: &Path) -> Result<Located> {
     Err(StoreError::NotRegistered {
         path: repo.workdir().to_owned(),
     })
+}
+
+/// A graft found by name in some Root, whether or not it is near `start`.
+#[derive(Debug)]
+pub struct NamedGraft {
+    /// The Root the graft belongs to.
+    pub located: Located,
+    /// The graft itself, in any state.
+    pub graft: GraftRecord,
+}
+
+/// Every registered Root holding a graft named `name`, in any state.
+///
+/// Graft names are unique per Root, not across the registry, so the result
+/// has one entry per Root that uses the name: empty when no Root does, and
+/// more than one when several do, which the caller reports as ambiguous
+/// rather than picking one (ADR 0075). Roots whose recorded path no longer
+/// holds a repository are skipped: their grafts cannot be read or run.
+///
+/// # Errors
+///
+/// As for [`list_roots`], plus store and repository errors for the Roots
+/// that hold a graft of that name.
+pub fn grafts_named(home: &GraftHome, name: &GraftName) -> Result<Vec<NamedGraft>> {
+    named(home, name, false)
+}
+
+/// Every registered Root holding a pruned record for `name`: the trace of a
+/// prune that was interrupted after it marked the record, which the next
+/// `graft prune` finishes.
+///
+/// # Errors
+///
+/// As for [`grafts_named`].
+pub fn pruned_grafts_named(home: &GraftHome, name: &GraftName) -> Result<Vec<NamedGraft>> {
+    named(home, name, true)
+}
+
+fn named(home: &GraftHome, name: &GraftName, pruned: bool) -> Result<Vec<NamedGraft>> {
+    let mut found = Vec::new();
+    for (record, store) in list_roots(home)? {
+        let graft = if pruned {
+            store.pruned_graft(name)?
+        } else {
+            store.graft(name)?
+        };
+        let Some(graft) = graft else {
+            continue;
+        };
+        let repo = match Repo::discover(&record.path) {
+            Ok(repo) => repo,
+            Err(e) => {
+                tracing::warn!(root = %record.path.display(), name = %name, error = %e, "Root holding this graft name cannot be read; skipping");
+                continue;
+            }
+        };
+        found.push(NamedGraft {
+            located: Located {
+                record,
+                store,
+                repo,
+                inside_graft: None,
+            },
+            graft,
+        });
+    }
+    Ok(found)
 }
 
 /// Where a Root's recorded path stands now.

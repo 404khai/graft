@@ -263,7 +263,7 @@ pub(crate) fn provision(
             "-c".into(),
             cmd.as_str().into(),
         ];
-        let ended = crate::run::run_in(ctx, record, &[], &command, out, Some(&home))?;
+        let ended = crate::run::run_in(ctx, record, &[], None, &command, out, Some(&home))?;
         if !ended.status.success() {
             let shell = shell.program().display();
             bail!(

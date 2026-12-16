@@ -54,7 +54,10 @@ struct Cli {
     /// The Root to act on: a path inside its repository (or one of its
     /// grafts). Defaults to the current directory; from a directory in no
     /// repository, such as `/workspace` holding `/workspace/repo`, the one
-    /// Root registered below it.
+    /// Root registered below it. A command that names a graft finds it in
+    /// this directory's Root first, then in the one registered Root that has
+    /// a graft of that name, so `graft path <name>` works anywhere; pass
+    /// this when two Roots use the name.
     #[arg(long, global = true, value_name = "PATH")]
     root: Option<std::path::PathBuf>,
     #[command(subcommand)]
