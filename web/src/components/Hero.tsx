@@ -22,7 +22,7 @@ export function Hero() {
       />
       <span className="pill">
         <i aria-hidden="true" />
-        0.3.0 — now on Linux &amp; macOS
+        0.4.0 — now on Linux &amp; macOS
       </span>
       <h1>
         One root. Every agent its own <em>graft.</em>

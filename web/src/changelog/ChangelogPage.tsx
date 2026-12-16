@@ -22,6 +22,7 @@ type Entry = {
 
 /** Newest first. Dates are when each release was tagged. */
 const RELEASES = [
+  { version: "0.4.0", date: "2026-12-16" },
   { version: "0.3.0", date: "2026-12-16" },
   { version: "0.2.1", date: "2026-11-29" },
   { version: "0.2.0", date: "2026-11-19" },
@@ -31,6 +32,65 @@ const RELEASES = [
 
 // From the merged PRs on main.
 const ENTRIES: Entry[] = [
+  {
+    release: "0.4.0",
+    date: "2026-12-16",
+    title: "A baseline to blame, and an answer for every graft",
+    tag: "Feature",
+    lede: "Serve any revision read-only, run a command in both it and your graft to say whose failure it is, and ask the fleet which graft holds a port, which lines a sibling touched, or what a landing will actually write.",
+    items: [
+      { title: "graft ref", body: "graft ref <rev> serves a branch, tag or sha as a read-only graft keyed by its commit and prints the path on one line, so B=\"$(graft ref origin/main)\" composes. Every write is refused by the kernel and claim, run, bud, ring, materialize, import, rebase, integrate and land refuse it by name.", pr: 152 },
+      { title: "graft compare", body: "graft compare <name> -- <cmd> runs a command in a graft and in a disposable writable copy of the ref graft, and reports one of five verdicts: pre-existing, yours, fixed, both pass, or different. Timings, paths, addresses, dates and test line numbers are normalised first.", pr: 152 },
+      { title: "graft ports", body: "graft ports names the graft behind every listening TCP port, with the pid and command, and --json reports it per graft. graft ports --free prints the lowest port nothing holds, for PORT=\"$(graft ports --free)\" — a reading of this moment, not a reservation.", pr: 148 },
+      { title: "Radar hunk detail", body: "Every path and symbol overlap now carries each graft's line ranges and a verdict — disjoint, overlaps, identical or binary — so two edits at line 247 and lines 14 and 200–215 read as no collision. --diff prints the hunks, --json adds them to each row.", pr: 149 },
+      { title: "Landings that say what they wrote", body: "graft land, integrate and materialize report 12 paths (8 added, 3 modified, 1 deleted) from the diff the landing made in Root, and materialize --dry-run predicts that same set writing nothing at all.", pr: 150 },
+      { title: "Names and Roots from anywhere", body: "path, status, diff, run, prune, materialize and import find a graft by name from any directory, refusing an ambiguous one until --root picks it; graft run --cwd starts a command in a monorepo subdirectory; and graft root and graft doctor report each Root's schema and the graft that wrote it.", pr: 151 },
+      { title: "Prune refuses a graft in use", body: "graft prune names the pid, command and path of every process working inside a graft instead of deleting the files under a dev server, and --discard overrides it.", pr: 145 },
+    ],
+    art: "branch",
+  },
+  {
+    release: "0.4.0",
+    date: "2026-12-16",
+    title: "Virtual graft writes 3× faster, and a second landing 30% faster",
+    tag: "Performance",
+    lede: "Writing 10 000 small files through a virtual graft was 40× the native cost and is now about 20×, and the landing every agent repeats no longer resets a checkout it already has.",
+    items: [
+      { title: "10 000 small writes: 16.75 s → 5.46 s", body: "Every written file opened a SQLite store and ran two queries to admit it. One connection now stays open and the claim view is re-read at most once per 512 writes, answered in memory. Median of five alternating rounds, no overlap; the op log and every durability guarantee are untouched, and two tests fail if anyone batches them.", pr: 139 },
+      { title: "A second landing reuses the bay", body: "A landing records the commit its checkout holds, so the next one at the same head skips git reset --hard: 602–810 ms against 1053–1343 ms over seven alternating rounds. The first landing into a Root is unchanged.", pr: 137 },
+      { title: "A comparison that flatters nothing", body: "The gate marks a create that installs a layer against one that does not as not like-for-like, instead of counting the largest loss in every report as a 4.84× cost nobody pays.", pr: 138 },
+      { title: "Rounds that pay their own way", body: "The landing benchmark ran every repeat of one method before the next began, so the second method paid for the first one's footprint — 70–120 ms of a landing, enough to decide a close comparison the wrong way. Rounds now interleave and reverse each round.", pr: 136 },
+    ],
+    art: "leaf2",
+  },
+  {
+    release: "0.4.0",
+    date: "2026-12-16",
+    title: "Fixes for reads that came back wrong",
+    tag: "Feature",
+    lede: "A build in a virtual graft could read a file that holds bytes as zero bytes long. That is fixed, along with pnpm purging a cloned tree and a sandbox denial going unreported.",
+    items: [
+      { title: "Listings answer from the delta", body: "A virtual graft's listing reported a file's attributes from the snapshot it was cut from rather than from its delta, so a Rust workspace built in four graft-fuse workspaces died in the link, in Exec format error on a binary it had just written, and in a zero-length memory map. Reproduced in 2 of every 3–4 rounds before the fix.", pr: 147 },
+      { title: "pnpm trusts a cloned tree again", body: "A graft often lives on another volume from $HOME, where pnpm's recorded store and the store it resolves disagree and it purges the clone, aborting with ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY. Runs name the store the marker names, without rewriting it, and graft doctor gained a deps line for each dependency tree.", pr: 153 },
+      { title: "A refusal is named only once the log has caught up", body: "logd stores a kernel report seconds late, so a run whose write was refused was reported refusal-free 1 time in 12. The check now waits for the log to hold a denial made after the run, and says when the log could not see instead of reporting an empty list.", pr: 135 },
+    ],
+    art: "leaf1",
+  },
+  {
+    release: "0.4.0",
+    date: "2026-12-16",
+    title: "One repository, one root, and a release that names what it ships",
+    tag: "Platform",
+    lede: "A repository registered from a moved checkout used to become a second Root with deltas that could never be integrated. It is now named, with a way out. Delivery gets the same treatment.",
+    items: [
+      { title: "graft forget, and second roots named", body: "graft root prints the repository's common directory and lists the Roots that share it; root, ls, status --json and a fresh init warn with the command that removes one; and graft forget deletes a Root's directory under $GRAFT_HOME, refusing while it holds an unpruned graft.", pr: 143 },
+      { title: "A base that is not the default branch says so", body: "graft new names the ref, the commit and the distance when Root's HEAD is not the default branch's tip, and offers --from or new.from. The base ref is recorded and reported in graft new --json and graft ls --json.", pr: 144 },
+      { title: "One run per push", body: "Bench, profile and release trigger on their label alone instead of running to be skipped on every push, and every workflow declares a concurrency group, so a superseded 340-minute benchmark run is replaced rather than stacked on. The NFS job moved to macos-15-intel, which started in 96 s where macos-latest was still queued 20 minutes later.", pr: 155 },
+      { title: "Nothing waits forever on a macOS runner", body: "A rescue sweep every 15 minutes cancels a run whose macOS jobs have sat queued 30 minutes per attempt with every other job finished, and requeues only the never-started jobs, redoing no green Linux job.", pr: 154 },
+      { title: "The release job cannot pass on a placeholder", body: "v0.3.0's draft landed under untagged-c06f7709a3f2568ff049 because the runner's shallow checkout had no tag ref. The job now checks out the full history, names the tag's commit with --target, and asserts a draft exists under the tag's own name.", pr: 133 },
+    ],
+    art: "graft",
+  },
   {
     release: "0.3.0",
     date: "2026-12-16",

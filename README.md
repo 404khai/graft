@@ -11,14 +11,17 @@ detects overlapping edits between agents while they work, and lands finished
 work into Root through a tested merge queue. The output is always ordinary git
 history.
 
-> **Status:** 0.3.0. Every phase of the plan is built and tested. This release
-> lands a graft in one command (`graft land`), brings an existing checkout into
-> the queue (`graft adopt`) or a landed graft back for a review round
-> (`graft reopen`), forecasts conflicts before landing (`graft radar
-> --forecast`), and makes creating a graft and landing it cheaper than a
-> worktree on the benchmarks below. The performance work (beating worktrees on
-> every workload) is still in progress, and the measured results below show
-> where grafts still lose. See
+> **Status:** 0.4.0. Every phase of the plan is built and tested. This release
+> makes a failure answerable: `graft ref` serves any revision read-only as a
+> graft of its own, `graft compare` runs a command in both it and your graft to
+> say whose failure it is, and `graft diff --against` reviews a delta against
+> it. The fleet answers for itself too — `graft ports` names the graft behind
+> every listening port, `graft radar` names the hunks each graft changes, a
+> landing says what it wrote, and `graft prune` refuses a graft a process is
+> working in. Virtual graft writes got about 3× faster and a repeated landing
+> about 30 %. The performance work (beating worktrees on every workload) is
+> still in progress, and the measured results below show where grafts still
+> lose. See
 > [docs/STATUS.md](docs/STATUS.md) for what is done and
 > [docs/architecture.md](docs/architecture.md) for the design.
 
@@ -33,11 +36,11 @@ history.
   It installs the latest release's `graft` and `graftd` into `~/.local/bin`
   after checking the archive's SHA-256 ([script](scripts/install.sh); set
   `GRAFT_INSTALL_DIR` for another directory, or pass a version: `sh -s --
-  0.3.0`). To install by hand instead, note that each archive holds a
+  0.4.0`). To install by hand instead, note that each archive holds a
   `graft-<version>-<target>/` directory:
 
   ```sh
-  v=0.3.0 t=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+  v=0.4.0 t=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
   curl -fsSLO "https://github.com/404khai/graft/releases/download/v$v/graft-$v-$t.tar.gz"
   gh attestation verify "graft-$v-$t.tar.gz" --repo 404khai/graft   # optional: build provenance
   mkdir -p ~/.local/bin
@@ -47,7 +50,7 @@ history.
   With the GitHub CLI, match the target triple at the end of the asset
   name (`graft-<version>-<target>.tar.gz`); a pattern like
   `'*linux*x86_64*'` matches nothing. This fetches the latest release's
-  archive and its `.sha256` (add a tag such as `v0.3.0` for another):
+  archive and its `.sha256` (add a tag such as `v0.4.0` for another):
 
   ```sh
   gh release download --repo 404khai/graft --pattern '*x86_64-unknown-linux-gnu.tar.gz*'   # Linux x86_64
@@ -495,8 +498,11 @@ What this shows, and what it does not:
   longer true from the second agent on, or at 10,000 files and up (below).
 - Inside a workspace, reflink grafts match worktrees on builds and tests but
   are 1–8% slower on some git and search commands; FUSE and NFS grafts are
-  up to about 40× slower writing 10,000 small files and 1.5–6× slower on
-  searches, walks and cold builds. The deferred performance phase targets
+  1.5–6× slower on searches, walks and cold builds, and up to about 40×
+  slower writing 10,000 small files (11.08 s against 252 ms here), which
+  0.4.0's write path cut from 16.75 s to 5.46 s in its own alternating A/B
+  (#139; [the workload table and the A/B](bench/results/linux-x86_64-xfs-2026-12-16/workloads.md)).
+  The deferred performance phase targets
   these.
 - macOS (APFS, on a runner VM that does not reproduce timings): on the large
   fixture an NFS graft creates in 49 ms against 24 s for a worktree and adds
