@@ -275,7 +275,7 @@ fn probe_after_the_settle() {
         })
         .collect();
     let pid = std::process::id();
-    let mut unnamed = 0;
+    let (mut unnamed, mut silent) = (0usize, 0usize);
     for i in 0..repeat {
         let escape = home.join(format!("graft-run-settled-{pid}-{i}"));
         let _cleanup = Cleanup(escape.clone());
@@ -289,9 +289,13 @@ fn probe_after_the_settle() {
         let took = started.elapsed();
         let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
         let named = stderr.contains("the sandbox refused");
-        println!("denied-probe {i}: named={named} run={took:?}\n{stderr}");
+        let unknown = stderr.contains("did not show whether a write was refused");
+        println!("denied-probe {i}: named={named} unknown={unknown} run={took:?}\n{stderr}");
         if !named {
             unnamed += 1;
+            if !unknown {
+                silent += 1;
+            }
         }
     }
     for c in &mut spinners {
