@@ -1,24 +1,34 @@
-//! Processes working inside a graft's directory.
+//! Processes working inside a graft's directory, and the TCP ports they
+//! listen on: one reading of the process table for both questions.
 //!
 //! `graft prune` deletes that directory, so a process living in it — a `vite`
 //! dev server, a `cargo watch`, a shell someone left there — loses its files
 //! under it and fails on its next read or write. Prune asks this module first
 //! and refuses, naming what it found, unless `--discard` says to go ahead
-//! (ADR 0077). Nothing here signals or stops a process.
+//! (ADR 0077). `graft ports` asks it which port belongs to which graft
+//! (ADR 0083): a dev server is a process in a graft holding a port, and two
+//! grafts quietly landing on neighbouring ports is a collision no file-level
+//! view can see. Nothing here signals or stops a process.
 //!
 //! Linux reads `/proc`: a process's `cwd`, `exe` and `fd/*` links are
 //! resolved by the kernel, so a path found there is the file itself, not a
-//! name that may point somewhere else. macOS has no `/proc`; there `lsof -F
-//! pcfn` reports the same kinds of path, needs no root, and keeps this crate
-//! free of `unsafe` FFI to libproc.
+//! name that may point somewhere else, and a socket's inode in `/proc/net/tcp`
+//! names the process holding it. macOS has no `/proc`; there `lsof -F pcfn`
+//! reports the same kinds of path and `lsof -iTCP -sTCP:LISTEN` the ports,
+//! both need no root, and both keep this crate free of `unsafe` FFI to
+//! libproc.
 //!
 //! Neither reading is complete. On Linux another user's process is not
 //! readable; on macOS `lsof` does not list other users' processes without
 //! root; and on both, a file mapped into a process with no descriptor open is
-//! seen on macOS (`mem`) but not on Linux. A scan that cannot look at all
+//! seen on macOS (`mem`) but not on Linux. The Linux reading still sees every
+//! listening socket, so it can say how many belong to processes it could not
+//! name; the macOS one cannot, and says so. A scan that cannot look at all
 //! reports [`Scan::Unsupported`] rather than claiming the directory is free.
-//! `GRAFT_INUSE_SCANNER` = `proc`, `lsof` or `off` overrides the choice.
+//! `GRAFT_INUSE_SCANNER` = `proc`, `lsof` or `off` overrides the choice for
+//! both questions.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 /// How a process is inside the directory.
@@ -57,11 +67,43 @@ pub(crate) struct Holder {
 }
 
 /// What a scan found.
-pub(crate) enum Scan {
-    /// The scan could look, and found these (empty when nothing holds it).
-    Looked(Vec<Holder>),
+pub(crate) enum Scan<T> {
+    /// The scan could look, and found this (empty when nothing holds it).
+    Looked(T),
     /// The scan could not look at all, for this reason.
     Unsupported(String),
+}
+
+/// One process listening on a TCP port.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Listener {
+    /// The port it listens on.
+    pub port: u16,
+    /// Its process ID.
+    pub pid: u32,
+    /// Its command, as [`Holder`]'s: a command line on Linux, the command
+    /// name from `lsof` on macOS.
+    pub command: String,
+    /// Its working directory, when the reading can find it. This is what
+    /// ties a listening process to a graft.
+    pub dir: Option<PathBuf>,
+}
+
+/// What [`listening`] found.
+#[derive(Clone, Debug)]
+pub(crate) struct Listening {
+    /// One entry per process and port, in port order.
+    pub listeners: Vec<Listener>,
+    /// Every listening port the reading saw, including ports held by a
+    /// process it could not attribute. Sorted and deduplicated.
+    pub ports: Vec<u16>,
+    /// Listening sockets the reading saw but could not attribute to a
+    /// process, i.e. one it cannot read. `None` when the reading cannot
+    /// tell (macOS `lsof` without root silently lists only the caller's
+    /// processes), which is not the same as zero.
+    pub unattributed: Option<usize>,
+    /// The reading that answered: `proc` or `lsof`.
+    pub reading: &'static str,
 }
 
 /// Which reading of the system to use.
@@ -87,7 +129,7 @@ fn scanner() -> Scanner {
 
 /// Processes whose working directory, executable or an open file is inside
 /// `dir`, ignoring this process and the `skip` pids.
-pub(crate) fn inside(dir: &Path, skip: &[u32]) -> Scan {
+pub(crate) fn inside(dir: &Path, skip: &[u32]) -> Scan<Vec<Holder>> {
     let dir = match dir.canonicalize() {
         Ok(dir) => dir,
         Err(e) => return Scan::Unsupported(format!("could not resolve {}: {e}", dir.display())),
@@ -111,6 +153,256 @@ pub(crate) fn inside(dir: &Path, skip: &[u32]) -> Scan {
             }
         },
     }
+}
+
+/// Every process listening on a TCP port, with its working directory, and
+/// how many listening sockets the reading could not attribute to a process.
+pub(crate) fn listening() -> Scan<Listening> {
+    match scanner() {
+        Scanner::Off => Scan::Unsupported("the check is off (GRAFT_INUSE_SCANNER=off)".to_owned()),
+        Scanner::Lsof => match lsof_listeners() {
+            Some(found) => Scan::Looked(found),
+            None => Scan::Unsupported("lsof is not available".to_owned()),
+        },
+        Scanner::Proc => match proc_listeners() {
+            Some(found) => Scan::Looked(found),
+            None => Scan::Unsupported("/proc/net/tcp is not readable".to_owned()),
+        },
+        // No /proc on macOS: fall back to lsof rather than claim no port is
+        // held.
+        Scanner::Auto => match proc_listeners().or_else(lsof_listeners) {
+            Some(found) => Scan::Looked(found),
+            None => Scan::Unsupported(
+                "no /proc/net/tcp and no lsof, so listening ports could not be read".to_owned(),
+            ),
+        },
+    }
+}
+
+/// Reads `/proc`; `None` when the socket tables are not there to read.
+fn proc_listeners() -> Option<Listening> {
+    let sockets = proc_sockets()?;
+    let me = std::process::id();
+    let mut listeners: Vec<Listener> = Vec::new();
+    let mut attributed: HashSet<u64> = HashSet::new();
+    for entry in std::fs::read_dir("/proc").ok()?.flatten() {
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid == me {
+            continue;
+        }
+        let Some(fds) = pid_sockets(pid) else {
+            continue;
+        };
+        let mut held: Vec<u16> = fds
+            .iter()
+            .filter_map(|inode| sockets.get(inode).copied())
+            .collect();
+        held.sort_unstable();
+        held.dedup();
+        if held.is_empty() {
+            continue;
+        }
+        attributed.extend(fds.iter().filter(|inode| sockets.contains_key(inode)));
+        let command = command(pid);
+        let dir = cwd(pid);
+        for port in held {
+            listeners.push(Listener {
+                port,
+                pid,
+                command: command.clone(),
+                dir: dir.clone(),
+            });
+        }
+    }
+    listeners.sort_by_key(|l| (l.port, l.pid));
+    let mut ports: Vec<u16> = sockets.values().copied().collect();
+    ports.sort_unstable();
+    ports.dedup();
+    Some(Listening {
+        listeners,
+        ports,
+        unattributed: Some(sockets.len() - attributed.len()),
+        reading: "proc",
+    })
+}
+
+/// The sockets `pid` holds, as kernel inode numbers: `/proc/<pid>/fd/*` is a
+/// link to `socket:[<inode>]` for each one.
+fn pid_sockets(pid: u32) -> Option<Vec<u64>> {
+    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).ok()?;
+    let mut inodes = Vec::new();
+    for fd in fds.flatten() {
+        let Ok(target) = std::fs::read_link(fd.path()) else {
+            continue;
+        };
+        let Some(number) = target
+            .to_str()
+            .and_then(|t| t.strip_prefix("socket:["))
+            .and_then(|t| t.strip_suffix(']'))
+        else {
+            continue;
+        };
+        if let Ok(inode) = number.parse::<u64>() {
+            inodes.push(inode);
+        }
+    }
+    Some(inodes)
+}
+
+/// Every listening TCP socket in `/proc/net/tcp` and `/proc/net/tcp6`, as
+/// inode to port; `None` when neither table can be read.
+fn proc_sockets() -> Option<HashMap<u64, u16>> {
+    let mut sockets = HashMap::new();
+    let mut read = false;
+    for table in ["/proc/net/tcp", "/proc/net/tcp6"] {
+        // An IPv4-only or IPv6-less kernel still has the other table.
+        let Ok(text) = std::fs::read_to_string(table) else {
+            continue;
+        };
+        read = true;
+        for (inode, port) in parse_proc_net(&text) {
+            sockets.insert(inode, port);
+        }
+    }
+    read.then_some(sockets)
+}
+
+/// Reads a `/proc/net/tcp` table: the local address as hex `ADDR:PORT`, the
+/// state (hex `0A` is LISTEN) and the socket's inode.
+fn parse_proc_net(text: &str) -> Vec<(u64, u16)> {
+    let mut out = Vec::new();
+    for line in text.lines().skip(1) {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        let (Some(local), Some(state), Some(inode)) = (fields.get(1), fields.get(3), fields.get(9))
+        else {
+            continue;
+        };
+        if *state != "0A" {
+            continue;
+        }
+        let Some((_, port)) = local.rsplit_once(':') else {
+            continue;
+        };
+        let (Ok(port), Ok(inode)) = (u16::from_str_radix(port, 16), inode.parse::<u64>()) else {
+            continue;
+        };
+        out.push((inode, port));
+    }
+    out
+}
+
+/// The process's working directory, as the kernel resolved it.
+fn cwd(pid: u32) -> Option<PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()
+        .map(unsuffix)
+}
+
+/// Reads `lsof` for listening TCP sockets; `None` when it could not run.
+fn lsof_listeners() -> Option<Listening> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("lsof")
+        // No name lookups, no port names, no warnings, one field per line:
+        // pid, command, name (the socket's address and port).
+        .args(["-n", "-P", "-w", "-iTCP", "-sTCP:LISTEN", "-F", "pcn"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    // As with a directory listing, lsof exits 1 when it could only finish in
+    // part; what it did see is on stdout.
+    if out.status.code().unwrap_or(-1) > 1 {
+        return None;
+    }
+    let mut listeners = parse_lsof_listeners(&String::from_utf8_lossy(&out.stdout));
+    for listener in &mut listeners {
+        listener.dir = lsof_cwd(listener.pid);
+    }
+    let mut ports: Vec<u16> = listeners.iter().map(|l| l.port).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    Some(Listening {
+        listeners,
+        ports,
+        // lsof lists only the processes it may read, without saying how many
+        // it skipped.
+        unattributed: None,
+        reading: "lsof",
+    })
+}
+
+/// Reads `lsof -F pcn` over listening sockets: `p<pid>`, `c<command>` and one
+/// `n<addr>:<port>` per socket.
+fn parse_lsof_listeners(text: &str) -> Vec<Listener> {
+    let mut listeners: Vec<Listener> = Vec::new();
+    let mut pid: Option<u32> = None;
+    let mut command = String::new();
+    for line in text.lines() {
+        let Some((tag, value)) = line.split_at_checked(1) else {
+            continue;
+        };
+        match tag {
+            "p" => {
+                pid = value.trim().parse::<u32>().ok();
+                command.clear();
+            }
+            "c" => command = shorten(value),
+            "n" => {
+                if let (Some(pid), Some(port)) = (pid, port_of(value))
+                    && !listeners.iter().any(|l| l.pid == pid && l.port == port)
+                {
+                    listeners.push(Listener {
+                        port,
+                        pid,
+                        command: command.clone(),
+                        dir: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    listeners.sort_by_key(|l| (l.port, l.pid));
+    listeners
+}
+
+/// The port at the end of an address `lsof -P` printed: `127.0.0.1:5173`,
+/// `*:5173`, `[::1]:5173`.
+fn port_of(name: &str) -> Option<u16> {
+    let (_, port) = name.rsplit_once(':')?;
+    port.trim().parse().ok()
+}
+
+/// The working directory `lsof` reports for `pid`, one call per process: a
+/// `-d cwd` listing cannot be combined with `-iTCP` in the same run.
+fn lsof_cwd(pid: u32) -> Option<PathBuf> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("lsof")
+        .args([
+            "-n",
+            "-P",
+            "-w",
+            "-a",
+            "-p",
+            &pid.to_string(),
+            "-d",
+            "cwd",
+            "-F",
+            "n",
+        ])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix('n').map(PathBuf::from))
 }
 
 /// One line per holder, for a refusal that names what it found.
@@ -145,10 +437,17 @@ fn unsuffix(path: PathBuf) -> PathBuf {
 /// Keeps a command readable on one line.
 fn shorten(command: &str) -> String {
     const MAX: usize = 72;
-    if command.chars().count() <= MAX {
-        return command.to_owned();
+    // One argument can hold a newline (`python3 -c "…"`, a heredoc), which
+    // would break a table row into several.
+    let one_line: String = command
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let text = one_line.trim();
+    if text.chars().count() <= MAX {
+        return text.to_owned();
     }
-    let mut out: String = command.chars().take(MAX).collect();
+    let mut out: String = text.chars().take(MAX).collect();
     out.push('…');
     out
 }
@@ -384,5 +683,69 @@ n/tmp/graft-a/target/debug/app
     fn a_directory_name_that_merely_starts_the_same_is_not_inside() {
         let text = "p10\ncsh\nfcwd\nn/tmp/graft-ab\n";
         assert!(parse_lsof(text, Path::new("/tmp/graft-a"), &[]).is_empty());
+    }
+
+    #[test]
+    fn proc_net_names_listening_ports_and_skips_the_rest() {
+        // Two LISTEN rows (IPv4 and IPv6), one ESTABLISHED, one header, and a
+        // row too short to read.
+        let text = "\
+  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 111 1
+   1: 00000000:0BB8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 222 1
+   2: 0100007F:1F90 0100007F:C001 01 00000000:00000000 00:00000000 00000000  1000        0 333 1
+   3: short
+";
+        let mut found = parse_proc_net(text);
+        found.sort_unstable();
+        assert_eq!(found, vec![(111, 8080), (222, 3000)], "{found:?}");
+    }
+
+    #[test]
+    fn lsof_listeners_read_ports_and_the_command_behind_them() {
+        let text = "\
+p100
+cnode
+n*:5173
+n[::1]:5173
+p200
+cpython3
+n127.0.0.1:3000
+p300
+";
+        let found = parse_lsof_listeners(text);
+        assert_eq!(
+            found,
+            vec![
+                Listener {
+                    port: 3000,
+                    pid: 200,
+                    command: "python3".to_owned(),
+                    dir: None,
+                },
+                // The same process listening on IPv4 and IPv6 is one port.
+                Listener {
+                    port: 5173,
+                    pid: 100,
+                    command: "node".to_owned(),
+                    dir: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_port_is_read_from_any_address_lsof_prints() {
+        assert_eq!(port_of("*:5173"), Some(5173));
+        assert_eq!(port_of("127.0.0.1:8080"), Some(8080));
+        assert_eq!(port_of("[::1]:3000"), Some(3000));
+        assert_eq!(port_of("*:http"), None);
+        assert_eq!(port_of("no-port"), None);
+    }
+
+    #[test]
+    fn a_command_holding_a_newline_stays_on_one_line() {
+        let command = shorten("python3 -c\nimport socket\ns.listen(1)");
+        assert_eq!(command, "python3 -c import socket s.listen(1)");
     }
 }

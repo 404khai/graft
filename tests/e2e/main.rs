@@ -22,6 +22,7 @@ mod layers;
 mod materialize;
 mod mcp;
 mod plan;
+mod ports;
 mod radar;
 mod repo_policy;
 mod root;
