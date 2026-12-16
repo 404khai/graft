@@ -1,15 +1,32 @@
 name: Release
 
-# Builds and signs release archives. On a v* tag it also creates a draft
-# GitHub release with the archives, their checksums and the Homebrew
-# formula; a maintainer reviews and publishes it. Label a pull request
-# `release` to build and sign without releasing.
+# Builds and signs release archives. On a v* tag it puts the three archives,
+# their checksums and the Homebrew formula on the tag's draft GitHub release;
+# a maintainer reviews the draft and publishes it.
+#
+# Publishing belongs to Actions: a draft release is invisible through
+# /releases/tags/{tag}, so a token outside a run cannot see or publish one,
+# while GITHUB_TOKEN here can. Dispatch this workflow on the tag with
+# `publish` true and it reconciles the tag's release with this run's assets,
+# verifies them, and publishes it with --draft=false only if every check
+# passes. A run that is not dispatched with `publish` leaves a draft.
+#
+# Label a pull request `release` to build and sign without releasing.
 on:
   push:
     tags: ["v*"]
   pull_request:
     types: [labeled]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the tag's release once its assets verify
+        type: boolean
+        default: false
+      tag:
+        description: Tag to release; empty means the ref this run is dispatched on
+        type: string
+        default: ""
 
 concurrency:
   group: release-${{ github.ref }}
@@ -43,6 +60,24 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # The archives below are built from the ref this run was dispatched on,
+      # so a publish run for any other tag would put a different commit's
+      # build behind it. Refuse before spending three runners on it.
+      - name: Check a publish run is dispatched on the tag it publishes
+        if: ${{ inputs.publish }}
+        shell: bash
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+        run: |
+          tag="${TAG_INPUT:-$GITHUB_REF_NAME}"
+          case "$tag" in
+            v*) ;;
+            *) echo "publish=true needs a v* tag, got $tag" >&2; exit 1 ;;
+          esac
+          if [ "$GITHUB_REF" != "refs/tags/$tag" ]; then
+            echo "publish=true must be dispatched on $tag: this run is $GITHUB_REF" >&2
+            exit 1
+          fi
       - uses: actions/checkout@v7
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -104,8 +139,12 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       # fetch-depth 0 so the pushed tag is a real ref here: a shallow checkout
       # leaves gh unable to resolve it, and it then creates the draft under a
@@ -113,34 +152,152 @@ jobs:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+      - name: Name the release tag
+        run: |
+          case "$TAG" in
+            v*) ;;
+            *) echo "not a v* tag: $TAG" >&2; exit 1 ;;
+          esac
+          echo "tag=$TAG"
       - name: Check the tag is the checked-out commit
-        run: test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse HEAD)"
+        run: test "$(git rev-parse "refs/tags/$TAG^{commit}")" = "$(git rev-parse HEAD)"
       - uses: actions/download-artifact@v7
         with:
           path: dist
           merge-multiple: true
       - name: Homebrew formula
-        run: packaging/homebrew/formula.sh "${GITHUB_REF_NAME#v}" dist > dist/graft.rb
+        run: packaging/homebrew/formula.sh "${TAG#v}" dist > dist/graft.rb
       - name: Release notes
-        run: packaging/release-notes.sh "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
-      - name: Draft release
-        env:
-          GH_TOKEN: ${{ github.token }}
+        run: packaging/release-notes.sh "$TAG" > "$RUNNER_TEMP/notes.md"
+      # Idempotent on purpose: a publish run has to be able to fix the draft a
+      # previous run left, and a second run must not fail on the assets or the
+      # release the first one made.
+      - name: Put this run's assets on the tag's release
         run: |
-          # --target names the tag's commit explicitly: a draft created without
-          # one can land under a placeholder name (untagged-…) instead of the
-          # tag, which is what happened on v0.3.0.
-          target=$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")
-          gh release create "$GITHUB_REF_NAME" dist/* --draft --target "$target" \
-            --title "Graft $GITHUB_REF_NAME" \
-            --notes-file "$RUNNER_TEMP/notes.md"
-      - name: Check the draft is the tag's own
-        env:
-          GH_TOKEN: ${{ github.token }}
+          set -euo pipefail
+          if ! gh release view "$TAG" --json tagName,isDraft,assets > "$RUNNER_TEMP/release.json" 2>/dev/null; then
+            # --target names the tag's commit explicitly: a draft created
+            # without one can land under a placeholder name (untagged-…)
+            # instead of the tag, which is what happened on v0.3.0.
+            gh release create "$TAG" dist/* --draft \
+              --target "$(git rev-parse "refs/tags/$TAG^{commit}")" \
+              --title "Graft $TAG" --notes-file "$RUNNER_TEMP/notes.md"
+          elif [ "$(jq -r .isDraft "$RUNNER_TEMP/release.json")" = "true" ]; then
+            # A draft is this job's to correct: replace whatever assets it
+            # holds with this run's, so a draft that died halfway becomes
+            # whole instead of clashing on an asset name.
+            gh release upload "$TAG" dist/* --clobber
+          else
+            echo "release $TAG is already published; keeping its assets"
+          fi
+          gh release view "$TAG" --json tagName,isDraft,assets > "$RUNNER_TEMP/release.json"
+          jq -r '"tag=\(.tagName) draft=\(.isDraft) assets=\(.assets | length)"' "$RUNNER_TEMP/release.json"
+          # A release filed under any other name cannot be published as this
+          # tag, so the job must not report success for one (#133).
+          [ "$(jq -r .tagName "$RUNNER_TEMP/release.json")" = "$TAG" ]
+      - name: Verify the release's assets
         run: |
-          # A draft created under any other name cannot be published as this
-          # tag, so the job must not report success for one.
-          gh release view "$GITHUB_REF_NAME" --json tagName,isDraft \
-            --jq '"tag=\(.tagName) draft=\(.isDraft)"' > "$RUNNER_TEMP/draft"
-          cat "$RUNNER_TEMP/draft"
-          grep -Fx "tag=$GITHUB_REF_NAME draft=true" "$RUNNER_TEMP/draft"
+          set -euo pipefail
+          version="${TAG#v}"
+          dir="$RUNNER_TEMP/verify"
+          rm -rf "$dir"
+          mkdir -p "$dir"
+          # Exactly what this run built, and nothing else: the six assets a
+          # downloader uses (three archives plus three checksums) and the
+          # formula homebrew.yml fetches from the release.
+          find dist -mindepth 1 -maxdepth 1 -printf '%f\n' | sort > "$RUNNER_TEMP/built"
+          gh release view "$TAG" --json assets --jq '.assets[].name' | sort > "$RUNNER_TEMP/on-release"
+          echo "assets on the release:"
+          cat "$RUNNER_TEMP/on-release"
+          missing=$(comm -23 "$RUNNER_TEMP/built" "$RUNNER_TEMP/on-release")
+          extra=$(comm -13 "$RUNNER_TEMP/built" "$RUNNER_TEMP/on-release")
+          if [ -n "$missing" ] || [ -n "$extra" ]; then
+            [ -z "$missing" ] || echo "missing from the release: $missing" >&2
+            if [ -n "$extra" ]; then
+              echo "on the release but not built by this run: $extra" >&2
+              echo "nothing is deleted for you; remove each with: gh release delete-asset $TAG <name> --yes" >&2
+            fi
+            exit 1
+          fi
+          for suffix in tar.gz tar.gz.sha256; do
+            count=$(grep -c "\.$suffix\$" "$RUNNER_TEMP/built" || true)
+            if [ "$count" != 3 ]; then
+              echo "expected 3 .$suffix assets, this run built $count" >&2
+              exit 1
+            fi
+          done
+          # Check the bytes a downloader gets, not the bytes this runner built.
+          gh release download "$TAG" --dir "$dir" --pattern '*.tar.gz' --pattern '*.sha256' --clobber
+          (cd "$dir" && sha256sum -c --strict ./*.sha256)
+          mkdir -p "$dir/unpack"
+          tar -xzf "$dir/graft-$version-aarch64-apple-darwin.tar.gz" -C "$dir/unpack"
+          # -b keeps the path out of the answer: this archive's own name holds
+          # "aarch64", so matching the whole line would pass for any binary.
+          arch=$(file -b "$dir/unpack/graft-$version-aarch64-apple-darwin/graft")
+          echo "darwin graft: $arch"
+          case "$arch" in
+            *arm64* | *aarch64*) ;;
+            *)
+              echo "the darwin archive's graft is not arm64" >&2
+              exit 1
+              ;;
+          esac
+          echo "verified: six payload assets, every checksum matches, darwin graft is arm64"
+      # Only past the step above, which fails the job on any mismatch: a failed
+      # verification leaves the draft in place rather than publishing it.
+      - name: Publish the release
+        if: ${{ inputs.publish }}
+        run: |
+          set -euo pipefail
+          if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" = "true" ]; then
+            # gh resolves a draft through the release listing; if one ever
+            # resolves only tags, publish by the draft's id instead.
+            if ! gh release edit "$TAG" --draft=false; then
+              id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+                --jq ".[] | select(.tag_name == \"$TAG\") | .id" | head -n1)
+              if [ -z "$id" ]; then
+                echo "no release found for $TAG" >&2
+                exit 1
+              fi
+              gh api -X PATCH "repos/$GITHUB_REPOSITORY/releases/$id" -F draft=false
+            fi
+          else
+            echo "release $TAG is already published"
+          fi
+          gh release view "$TAG" --json tagName,isDraft \
+            --jq '"tag=\(.tagName) draft=\(.isDraft)"' > "$RUNNER_TEMP/published"
+          cat "$RUNNER_TEMP/published"
+          grep -Fx "tag=$TAG draft=false" "$RUNNER_TEMP/published"
+          echo "assets:"
+          gh release view "$TAG" --json assets --jq '.assets[].name' | sort
+      - name: Report what a publish run would have done
+        if: ${{ !inputs.publish }}
+        run: |
+          echo "would publish: gh release edit $TAG --draft=false (dispatch this workflow on $TAG with publish=true)"
+      # A draft whose tag is not on the remote is a placeholder (untagged-…)
+      # that cannot be published as a tag; one appears when an out-of-band
+      # attempt creates a release the run could not name. Print them so a
+      # duplicate is visible, and delete nothing: they are a person's to clear.
+      - name: List drafts whose tag is not on the remote
+        if: always()
+        run: |
+          set -uo pipefail
+          if ! gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
+              --jq '.[] | select(.draft) | [.tag_name, ([.assets[].name] | join(" "))] | @tsv' \
+              > "$RUNNER_TEMP/drafts"; then
+            echo "could not list this repository's releases"
+            exit 0
+          fi
+          orphans=0
+          while IFS=$'\t' read -r tag assets; do
+            [ -n "$tag" ] || continue
+            git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1
+            case $? in
+              0) continue ;;
+              2) ;;
+              *) echo "could not check $tag on the remote; skipping it"; continue ;;
+            esac
+            orphans=$((orphans + 1))
+            echo "orphan draft, its tag is not on the remote: tag=$tag assets=${assets:-none}"
+          done < "$RUNNER_TEMP/drafts"
+          echo "orphan drafts: $orphans"
