@@ -212,6 +212,123 @@ pub fn locate(home: &GraftHome, start: &Path) -> Result<Located> {
     })
 }
 
+/// Where a Root's recorded path stands now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathState {
+    /// The repository the Root was registered from, still holding its first
+    /// commit.
+    Present,
+    /// A repository, but not that one: the Root's repository moved away and
+    /// another took its place at the path.
+    Replaced,
+    /// No repository: the checkout was removed, or is no longer a checkout.
+    Missing,
+}
+
+impl PathState {
+    /// The word for people and JSON.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Present => "present",
+            Self::Replaced => "replaced",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+/// What the directory `record` names holds now.
+#[must_use]
+pub fn path_state(record: &RootRecord) -> PathState {
+    match Repo::discover(&record.path) {
+        Ok(repo) if repo.has_commit(&record.first_commit) => PathState::Present,
+        Ok(_) => PathState::Replaced,
+        Err(_) => PathState::Missing,
+    }
+}
+
+/// Why a Root is taken to be the same repository as another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sameness {
+    /// A checkout of the same repository: both have the same git common
+    /// directory.
+    SameGitDir,
+    /// Its recorded path no longer holds it and it shares the first commit:
+    /// the checkout it was registered from was removed, or the repository
+    /// moved, and the repository was registered again elsewhere (ADR 0074).
+    LeftBehind,
+}
+
+impl Sameness {
+    /// The reason, for people.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SameGitDir => "a checkout of this repository",
+            Self::LeftBehind => "the checkout it was registered from is gone",
+        }
+    }
+}
+
+/// Another registered Root for the same repository as the one being used.
+///
+/// Two Roots for one repository cannot integrate each other's deltas and
+/// keep the repository's files twice over, so commands that find one say so
+/// and `graft forget` removes the record a second one left (ADR 0074).
+#[derive(Debug)]
+pub struct SecondRoot {
+    /// Its record.
+    pub record: RootRecord,
+    /// Where its recorded path stands now.
+    pub path: PathState,
+    /// Why it is the same repository.
+    pub why: Sameness,
+}
+
+/// The Roots other than `this` that are the same repository as `repo`.
+///
+/// A Root is the same repository when its path is a checkout with the same
+/// git common directory (a worktree of it, or the Root itself when `repo` is
+/// the worktree), or when its path no longer holds the repository and it
+/// shares `repo`'s first commit — which is what a Root registered from a
+/// checkout that was removed leaves behind. A clone shares objects but has
+/// its own common directory, so it is not another Root for this repository.
+///
+/// # Errors
+///
+/// As for [`list_roots`].
+pub fn second_roots(home: &GraftHome, repo: &Repo, this: RootId) -> Result<Vec<SecondRoot>> {
+    let common = repo.common_dir().canonicalize().ok();
+    let mut found = Vec::new();
+    for (record, _store) in list_roots(home)? {
+        if record.id == this {
+            continue;
+        }
+        match Repo::discover(&record.path) {
+            Ok(candidate) => {
+                if common.is_some()
+                    && candidate.common_dir().canonicalize().ok() == common
+                    && repo.has_commit(&record.first_commit)
+                {
+                    found.push(SecondRoot {
+                        record,
+                        path: PathState::Present,
+                        why: Sameness::SameGitDir,
+                    });
+                }
+            }
+            Err(_) if repo.has_commit(&record.first_commit) => found.push(SecondRoot {
+                record,
+                path: PathState::Missing,
+                why: Sameness::LeftBehind,
+            }),
+            Err(_) => {}
+        }
+    }
+    found.sort_by(|a, b| (&a.record.path, a.record.id).cmp(&(&b.record.path, b.record.id)));
+    Ok(found)
+}
+
 /// The Root whose repository shares `repo`'s git directory: the one `repo`
 /// is a linked worktree of (ADR 0051).
 fn find_by_common_dir(home: &GraftHome, repo: &Repo) -> Result<Option<(RootRecord, Store)>> {

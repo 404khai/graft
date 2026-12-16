@@ -256,7 +256,8 @@ fn an_agent_runs_the_whole_cycle_over_mcp() {
             "graft_reopen",
             "graft_integrate",
             "graft_plan",
-            "graft_prune"
+            "graft_prune",
+            "graft_forget"
         ]
     );
 

@@ -68,6 +68,10 @@ enum Command {
     Init(root::InitArgs),
     /// Show the Root for the current git repository.
     Root(root::RootArgs),
+    /// Remove a Root's records under `$GRAFT_HOME` without touching any file:
+    /// e.g. a second Root left for one repository. Refuses while the Root
+    /// holds grafts; `graft prune` them first.
+    Forget(root::ForgetArgs),
     /// Create a graft: a workspace of its own, checked out from Root.
     New(grafts::NewArgs),
     /// Register an existing directory (a worktree, a checkout made by hand,
@@ -350,6 +354,7 @@ fn telemetry_name() -> Option<&'static str> {
 const KNOWN_COMMANDS: &[&str] = &[
     "init",
     "root",
+    "forget",
     "new",
     "adopt",
     "ls",
@@ -433,7 +438,8 @@ fn execute(command: Command, env: &Environment) -> anyhow::Result<ExitCode> {
     let ok = |r: anyhow::Result<Output>| r.map(|o| (o, ExitCode::SUCCESS));
     let (output, code) = match command {
         Command::Init(args) => ok(root::init(&args, env))?,
-        Command::Root(args) => ok(root::show(&args, env).map(Output::stdout))?,
+        Command::Root(args) => ok(root::show(&args, env))?,
+        Command::Forget(args) => ok(root::forget(&args, env))?,
         Command::New(args) => {
             let created = grafts::new(&args, env)?;
             match args.command() {

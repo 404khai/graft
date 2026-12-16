@@ -120,7 +120,7 @@ Tests: `prune_refuses_uncommitted_edits_in_a_landed_graft`,
 `prune_refuses_to_forget_a_landed_adopted_tree_with_later_work`,
 `prune_refuses_writes_made_to_a_landed_graft` (virtual).
 
-Prune in use (GRAF-40, ADR 0074): prune also refuses while a process is
+Prune in use (GRAF-40, ADR 0075): prune also refuses while a process is
 working in the tree it would delete — its working directory, executable or an
 open file is inside — with code `graft_in_use`, naming each pid, command and
 path, and taking `--discard` as the override. Linux reads
@@ -451,3 +451,7 @@ Materialize for pull requests (ADR 0042, `feat/materialize-pr-workflow`): `graft
   - CI generates a fixture formula and runs `brew audit --strict` for macOS arm64 and both Linux architectures. Homebrew infers the version from the release URLs.
   - Since 0.2.1, both Linux release targets build on Ubuntu 22.04 to support glibc 2.35 and newer (#70).
   - Install in one step with `scripts/install.sh` (checks the archive's SHA-256, installs `graft` and `graftd` into `~/.local/bin`); the README and each release's notes (`packaging/release-notes.sh`) also give a hand snippet that extracts both binaries from the archive's `graft-<version>-<target>/` directory and a `gh release download --pattern` per platform (ADR 0043). CI job `install script` tests both on Linux and macOS.
+
+## Root identity — one repository, one Root
+
+Follow-up from the Astrix field report on 0.2.1 (ADR 0074): the reported case — `graft init` in a `git worktree` of a registered repository accepted as a second Root — did not reproduce on current `main`; ADR 0051 already resolves any checkout sharing a repository's git directory to its existing Root, and the test `a_worktree_of_a_registered_repository_is_that_root` pins it. What did reproduce is the way a second Root is still created: a Root registered from a checkout that is later removed (or moved), which the next registration cannot see, leaving two Roots for one repository. Now: `graft root` prints the repository's git directory as `repository` and lists `second_roots` (other Roots whose path is a checkout of the same repository, or whose path is gone and shares the first commit), `graft root --json`, `graft ls --json` and `graft status --json` carry `root_id` and `second_roots`, `graft root` and `graft ls` warn on stderr, and `graft init` warns when the registration it made has one. `graft forget [<id>|--path P]` (and `graft_forget` over MCP) removes a Root's records under `$GRAFT_HOME` and touches no file, refusing with `root_holds_grafts` while the Root holds a graft that `graft prune` has not cleared. A `git clone --shared` of a repository stays a Root of its own, since its branches can diverge. `graft forget` edits no ref, and needs to edit none: it refuses until `graft prune` has cleared every graft, and prune unpins. Leftovers from a killed prune or integrate are KHA-10. Tests: `a_worktree_of_a_registered_repository_is_that_root`, `a_clone_that_shares_objects_is_a_root_of_its_own`, `an_adopted_worktree_is_a_graft_of_its_root`, `a_root_left_behind_by_a_removed_checkout_is_named_and_warned_about`, `forget_removes_an_empty_roots_records_and_leaves_every_file`, `forget_takes_a_path_or_the_current_directory_and_names_an_unknown_root`, `forget_refuses_a_root_that_holds_grafts`.

@@ -4,7 +4,7 @@
 //! dev server, a `cargo watch`, a shell someone left there — loses its files
 //! under it and fails on its next read or write. Prune asks this module first
 //! and refuses, naming what it found, unless `--discard` says to go ahead
-//! (ADR 0074). Nothing here signals or stops a process.
+//! (ADR 0075). Nothing here signals or stops a process.
 //!
 //! Linux reads `/proc`: a process's `cwd`, `exe` and `fd/*` links are
 //! resolved by the kernel, so a path found there is the file itself, not a
