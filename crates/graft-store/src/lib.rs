@@ -42,7 +42,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use graft_core::{
-    BackendKind, CommandHash, CommitId, GraftId, GraftName, GraftState, LayerKey, RootId, Timestamp,
+    BackendKind, CommandHash, CommitId, GraftId, GraftKind, GraftName, GraftState, LayerKey,
+    RootId, Timestamp,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
@@ -115,6 +116,24 @@ pub struct GraftRecord {
     /// (ADR 0073). `None` for grafts recorded before schema v12 and for a
     /// graft whose base a rebase or reopen moved.
     pub base_ref: Option<String>,
+    /// Whether this is an agent's workspace or a read-only view of one
+    /// revision (ADR 0081).
+    pub kind: GraftKind,
+    /// A ref graft's revision as it was typed (`origin/main`); `None` for a
+    /// graft, which is created from a resolved base instead.
+    pub reference: Option<String>,
+    /// Git-ignored directories of Root's working tree a ref graft serves
+    /// read-only, relative to the repository top.
+    pub overlays: Vec<PathBuf>,
+}
+
+impl GraftRecord {
+    /// Whether this workspace is a read-only view of one revision, which no
+    /// command may write to, claim in, or land (ADR 0081).
+    #[must_use]
+    pub fn is_ref(&self) -> bool {
+        self.kind.is_ref()
+    }
 }
 
 /// A layer recorded in the layer cache.
@@ -463,6 +482,9 @@ impl Store {
             blueprint: None,
             workdir: None,
             base_ref: None,
+            kind: GraftKind::Graft,
+            reference: None,
+            overlays: Vec::new(),
         };
         let result = self.conn.execute(
             "INSERT INTO grafts (graft_id, name, base_commit, state, created_at, updated_at, backend)
@@ -475,6 +497,82 @@ impl Store {
                 now.as_millis(),
                 now.as_millis(),
                 record.backend.as_str(),
+            ),
+        );
+        match result {
+            Ok(_) => Ok(record),
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+                    && self.graft(name)?.is_some() =>
+            {
+                Err(StoreError::NameTaken { name: name.clone() })
+            }
+            Err(e) => Err(self.sql(e)),
+        }
+    }
+
+    /// Records a ref graft: a read-only view of `base_commit`, the revision
+    /// `reference` resolved to, with `overlays` (repository-relative
+    /// directories of Root's working tree) served read-only too (ADR 0081).
+    ///
+    /// A ref graft is `Live`: its tree only has to be mounted to exist. It
+    /// is not a live *workspace*, and no command that changes a graft
+    /// accepts one.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NameTaken`] if a graft that is not pruned has `name`,
+    /// plus SQLite errors.
+    pub fn create_ref_graft(
+        &mut self,
+        name: &GraftName,
+        base_commit: &CommitId,
+        backend: BackendKind,
+        reference: &str,
+        overlays: &[PathBuf],
+    ) -> Result<GraftRecord> {
+        let now = Timestamp::now();
+        let record = GraftRecord {
+            id: GraftId::random()?,
+            name: name.clone(),
+            base_commit: base_commit.clone(),
+            state: GraftState::Live,
+            backend,
+            created_at: now,
+            updated_at: now,
+            budded_from: None,
+            blueprint: None,
+            workdir: None,
+            base_ref: Some(reference.to_owned()),
+            kind: GraftKind::Ref,
+            reference: Some(reference.to_owned()),
+            overlays: overlays.to_vec(),
+        };
+        let joined: Option<Vec<u8>> = (!overlays.is_empty()).then(|| {
+            overlays
+                .iter()
+                .flat_map(|p| {
+                    graft_core::path_to_bytes(p)
+                        .into_iter()
+                        .chain(std::iter::once(0))
+                })
+                .collect()
+        });
+        let result = self.conn.execute(
+            "INSERT INTO grafts (graft_id, name, base_commit, state, created_at, updated_at, backend, kind, ref, overlays, base_ref)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            (
+                record.id.to_string(),
+                record.name.as_str(),
+                record.base_commit.as_str(),
+                record.state.as_str(),
+                now.as_millis(),
+                now.as_millis(),
+                record.backend.as_str(),
+                record.kind.as_str(),
+                reference,
+                joined,
+                record.base_ref.as_deref(),
             ),
         );
         match result {
@@ -517,6 +615,9 @@ impl Store {
             blueprint: None,
             workdir: Some(workdir.to_owned()),
             base_ref: None,
+            kind: GraftKind::Graft,
+            reference: None,
+            overlays: Vec::new(),
         };
         let result = self.conn.execute(
             "INSERT INTO grafts (graft_id, name, base_commit, state, created_at, updated_at, backend, workdir)
@@ -554,7 +655,7 @@ impl Store {
         self.query_grafts("WHERE state <> 'pruned' AND workdir IS NOT NULL", [])
     }
 
-    const GRAFT_COLUMNS: &'static str = "graft_id, name, base_commit, state, created_at, updated_at, backend, budded_from, blueprint, workdir, base_ref";
+    const GRAFT_COLUMNS: &'static str = "graft_id, name, base_commit, state, created_at, updated_at, backend, budded_from, blueprint, workdir, base_ref, kind, ref, overlays";
 
     fn decode_graft(&self, row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<GraftRecord>> {
         let id: String = row.get(0)?;
@@ -568,6 +669,9 @@ impl Store {
         let blueprint: Option<String> = row.get(8)?;
         let workdir: Option<Vec<u8>> = row.get(9)?;
         let base_ref: Option<String> = row.get(10)?;
+        let kind: String = row.get(11)?;
+        let reference: Option<String> = row.get(12)?;
+        let overlays: Option<Vec<u8>> = row.get(13)?;
         Ok((|| {
             Ok(GraftRecord {
                 id: id
@@ -594,6 +698,19 @@ impl Store {
                 blueprint,
                 workdir: workdir.map(graft_core::path_from_bytes),
                 base_ref,
+                kind: kind
+                    .parse()
+                    .map_err(|e| self.corrupt(format!("grafts.kind: {e}")))?,
+                reference,
+                overlays: overlays
+                    .map(|bytes| {
+                        bytes
+                            .split(|b| *b == 0)
+                            .filter(|p| !p.is_empty())
+                            .map(|p| graft_core::path_from_bytes(p.to_vec()))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
             })
         })())
     }
@@ -975,6 +1092,34 @@ mod tests {
         let (dir, _store) = fresh();
         let err = Store::create(dir.path(), &root_record(2)).unwrap_err();
         assert!(matches!(err, StoreError::RootMismatch { .. }), "{err:?}");
+    }
+
+    #[test]
+    fn a_ref_graft_round_trips_its_kind_reference_and_overlays() {
+        let (_dir, mut store) = fresh();
+        let overlays = vec![PathBuf::from("web/node_modules"), PathBuf::from("we ird/ü")];
+        let g = store
+            .create_ref_graft(
+                &name("ref-1a2b3c4d5e6f"),
+                &commit(),
+                BackendKind::Fuse,
+                "origin/main",
+                &overlays,
+            )
+            .unwrap();
+        assert_eq!(g.kind, GraftKind::Ref);
+        assert!(g.is_ref());
+        assert_eq!(g.reference.as_deref(), Some("origin/main"));
+        assert_eq!(store.graft(&name("ref-1a2b3c4d5e6f")).unwrap(), Some(g));
+
+        // An ordinary graft keeps the defaults.
+        let plain = store
+            .create_graft(&name("auth"), &commit(), BackendKind::Reflink)
+            .unwrap();
+        assert_eq!(plain.kind, GraftKind::Graft);
+        assert!(!plain.is_ref());
+        assert!(plain.reference.is_none());
+        assert_eq!(plain.overlays, Vec::<PathBuf>::new());
     }
 
     #[test]

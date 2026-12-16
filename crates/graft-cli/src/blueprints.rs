@@ -263,7 +263,18 @@ pub(crate) fn provision(
             "-c".into(),
             cmd.as_str().into(),
         ];
-        let ended = crate::run::run_in(ctx, record, &[], None, &command, out, Some(&home))?;
+        let ended = crate::run::run_in(
+            ctx,
+            record,
+            None,
+            &command,
+            out,
+            crate::run::Confinement {
+                extra_write: &[],
+                scratch: Some(&home),
+                capture: None,
+            },
+        )?;
         if !ended.status.success() {
             let shell = shell.program().display();
             bail!(

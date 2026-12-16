@@ -34,6 +34,31 @@ pub(crate) fn sync(
     }
 }
 
+/// As [`diffs`], with the graft's delta laid over `since` instead of its base
+/// commit: what `graft diff --against <ref>` shows (ADR 0081).
+pub(crate) fn diffs_since_commit(
+    home: &graft_core::GraftHome,
+    located: &Located,
+    root_dir: &Path,
+    mount: &Path,
+    record: &GraftRecord,
+    since: &graft_core::CommitId,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<Vec<FileDiff>> {
+    diffs_since(
+        home,
+        located,
+        root_dir,
+        mount,
+        record,
+        Read {
+            since,
+            settle: false,
+        },
+        warnings,
+    )
+}
+
 pub(crate) fn diffs(
     home: &graft_core::GraftHome,
     located: &Located,

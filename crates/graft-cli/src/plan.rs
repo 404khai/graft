@@ -256,6 +256,7 @@ pub(crate) fn claim(
             record.state
         );
     }
+    crate::grafts::ensure_writable(&record, "claim files")?;
     let all = claims_for_admission(&ctx.located.store, None)?;
     let mine = plan_of(&all, name.as_str());
     let mut out = Output::default();

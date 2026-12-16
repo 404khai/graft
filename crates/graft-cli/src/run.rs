@@ -112,6 +112,7 @@ pub(crate) fn run(args: &RunArgs, env: &Environment) -> anyhow::Result<(Output, 
     if record.state != GraftState::Live {
         return Err(crate::grafts::needs_live(&ctx, &record, "run commands"));
     }
+    crate::grafts::ensure_writable(&record, "run commands")?;
     let mut out = Output::default();
     let mut write = args.write.clone();
     if args.dev_caches {
@@ -122,11 +123,14 @@ pub(crate) fn run(args: &RunArgs, env: &Environment) -> anyhow::Result<(Output, 
     let ended = run_in(
         &ctx,
         &record,
-        &write,
         args.cwd.as_deref(),
         &command,
         &mut out,
-        None,
+        Confinement {
+            extra_write: &write,
+            scratch: None,
+            capture: None,
+        },
     )?;
     let took = started.elapsed();
     let sandbox = report_sandbox(&ended, &command, started);
@@ -527,20 +531,37 @@ pub(crate) fn sandbox_writes(
     Ok(extra)
 }
 
+/// What one confined run gets beyond its graft: extra writable paths, a
+/// scratch home, and whether its output is captured instead of passed
+/// through (`graft compare` reads both sides' output, ADR 0081).
+#[derive(Clone, Copy)]
+pub(crate) struct Confinement<'a> {
+    /// Paths the command may write in addition to its graft.
+    pub(crate) extra_write: &'a [PathBuf],
+    /// The home and temp directory it gets instead of the operator's.
+    pub(crate) scratch: Option<&'a ScratchHome>,
+    /// Where to put stdout and stderr; `None` inherits the caller's.
+    pub(crate) capture: Option<&'a Path>,
+}
+
 /// Runs `command` confined to graft `record`, with its blueprint's
-/// environment, and waits for it. `extra_write` paths are writable too.
-/// `scratch`, when given, is the home and temp directory the command gets
-/// instead of the operator's home, and is added to what it may write
-/// (blueprint setup commands, ADR 0055).
+/// environment, and waits for it. Its `extra_write` paths are writable too;
+/// `scratch`, when given, is the home and temp directory it gets instead of
+/// the operator's home, and is added to what it may write (blueprint setup
+/// commands, ADR 0055).
 pub(crate) fn run_in(
     ctx: &Ctx,
     record: &GraftRecord,
-    extra_write: &[PathBuf],
     cwd: Option<&Path>,
     command: &[OsString],
     out: &mut Output,
-    scratch: Option<&ScratchHome>,
+    confinement: Confinement<'_>,
 ) -> anyhow::Result<Ended> {
+    let Confinement {
+        extra_write,
+        scratch,
+        capture,
+    } = confinement;
     let name = &record.name;
     let mut extra = sandbox_writes(ctx, record, out)?;
     extra.extend(extra_write.iter().cloned());
@@ -596,6 +617,13 @@ pub(crate) fn run_in(
     if let Some(c) = &mut client {
         c.set_actor(&ctx.located.record.id, name, Some(&actor))
             .context("tagging the op log with the run session")?;
+    }
+    if let Some(path) = capture {
+        let file = std::fs::File::create(path)
+            .with_context(|| format!("creating the run's output at {}", path.display()))?;
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(file.try_clone()?)
+            .stderr(file);
     }
     tracing::debug!(graft = %name, session, "starting confined command");
     let mut child = cmd

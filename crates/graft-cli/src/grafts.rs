@@ -135,6 +135,11 @@ pub(crate) struct DiffArgs {
     /// file, as `git diff --stat` does.
     #[arg(long)]
     stat: bool,
+    /// Show the graft's delta against this revision instead of its recorded
+    /// base: what it adds on top of a pristine tree (`graft ref`'s view of
+    /// `origin/HEAD`, or any branch, tag or commit).
+    #[arg(long, value_name = "REF")]
+    against: Option<String>,
 }
 
 /// Arguments for `graft path`.
@@ -439,6 +444,32 @@ pub(crate) fn needs_live(ctx: &Ctx, record: &GraftRecord, what: &str) -> anyhow:
     crate::agent::coded("graft_not_live", message, hint)
 }
 
+/// The refusal of a command that would change a graft, when the graft is a
+/// read-only ref graft: a view of one revision is never a workspace
+/// (ADR 0081).
+///
+/// # Errors
+///
+/// When `record` is a ref graft.
+pub(crate) fn ensure_writable(record: &GraftRecord, what: &str) -> anyhow::Result<()> {
+    if !record.is_ref() {
+        return Ok(());
+    }
+    let rev = record.reference.as_deref().unwrap_or("a revision");
+    Err(crate::agent::coded(
+        "graft_read_only",
+        format!(
+            "graft {} is a read-only view of {rev} at {}, so it cannot {what}",
+            record.name,
+            record.base_commit.short(12)
+        ),
+        Some(
+            "write in a workspace (`graft new <name>`), or run the same command in both trees with `graft compare <name> -- <command>`"
+                .to_owned(),
+        ),
+    ))
+}
+
 fn display_base(
     ctx: &Ctx,
     record: &GraftRecord,
@@ -711,6 +742,7 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
         id: record.id,
         name,
         base: &base,
+        read_only: false,
     };
     let mut registered = false;
     let created = timing::time("check out tree", || backend.create(&located.repo, &spec))
@@ -877,7 +909,10 @@ fn cloned_json(cloned: &[Cloned]) -> serde_json::Value {
 /// relative with plain components, a real directory in Root's working
 /// tree (not reached through a symlink), ignored by git there, and not
 /// inside another one.
-fn check_clone_ignored(root: &Path, raw: &[String]) -> anyhow::Result<Vec<std::path::PathBuf>> {
+pub(crate) fn check_clone_ignored(
+    root: &Path,
+    raw: &[String],
+) -> anyhow::Result<Vec<std::path::PathBuf>> {
     let mut paths = Vec::new();
     for r in raw {
         let p = graft_blueprint::safe_relative(r.trim_end_matches('/'))
@@ -1079,7 +1114,7 @@ fn new_virtual(
 /// Builds the layers a virtual graft needs in a throwaway reflink checkout
 /// of the same base (ADR 0006), then removes the checkout.
 #[allow(clippy::too_many_arguments)] // the graft, its base and how to build
-fn build_in_scratch_tree(
+pub(crate) fn build_in_scratch_tree(
     located: &mut Located,
     cache: &graft_root::layer::LayerCache,
     builder: &ReflinkBackend,
@@ -1090,7 +1125,12 @@ fn build_in_scratch_tree(
     base: &graft_core::CommitId,
     output: layers::BuildOutput,
 ) -> anyhow::Result<Vec<layers::Applied>> {
-    let spec = GraftSpec { id, name, base };
+    let spec = GraftSpec {
+        id,
+        name,
+        base,
+        read_only: false,
+    };
     let scratch = timing::time("check out scratch tree", || {
         builder.create(&located.repo, &spec)
     })?;
@@ -1380,7 +1420,9 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
     } else {
         Vec::new()
     };
-    if grafts.is_empty() && !args.json {
+    let (workspaces, refs): (Vec<_>, Vec<_>) = grafts.into_iter().partition(|g| !g.is_ref());
+    let grafts = workspaces;
+    if grafts.is_empty() && refs.is_empty() && !args.json {
         let _ = writeln!(
             out.stdout,
             "No grafts. Create one with {}.",
@@ -1390,13 +1432,19 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
     }
     let default = base::Default::load(&ctx.located.repo);
     let mut listed = Vec::new();
-    let mut rows = vec![[
-        "NAME".to_owned(),
-        "BASE".to_owned(),
-        "STATE".to_owned(),
-        "CHANGED".to_owned(),
-        "DISK".to_owned(),
-    ]];
+    // A header only when there is something under it: a Root may hold only
+    // ref grafts.
+    let mut rows = if grafts.is_empty() {
+        Vec::new()
+    } else {
+        vec![[
+            "NAME".to_owned(),
+            "BASE".to_owned(),
+            "STATE".to_owned(),
+            "CHANGED".to_owned(),
+            "DISK".to_owned(),
+        ]]
+    };
     for g in &grafts {
         let (row, json) = ls_row(
             &ctx,
@@ -1410,7 +1458,9 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
         listed.push(json);
     }
     if args.json {
-        out.json = Some(listing_json(&ctx, listed, &second));
+        let mut json = listing_json(&ctx, listed, &second);
+        json["refs"] = serde_json::Value::Array(refs.iter().map(|g| refs_json(&ctx, g)).collect());
+        out.json = Some(json);
         return Ok(out);
     }
     let widths: Vec<usize> = (0..5)
@@ -1433,7 +1483,41 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
         out.stdout.push_str(line.trim_end());
         out.stdout.push('\n');
     }
+    print_refs(&ctx, &refs, &mut out.stdout);
     Ok(out)
+}
+
+/// One ref graft in `graft ls --json` (ADR 0081).
+fn refs_json(ctx: &Ctx, g: &GraftRecord) -> serde_json::Value {
+    serde_json::json!({
+        "name": g.name.as_str(),
+        "ref": g.reference,
+        "base": g.base_commit.as_str(),
+        "path": ctx.dir(g),
+        "read_only": true,
+        "overlays": g.overlays,
+    })
+}
+
+/// The ref grafts, under the graft table: they are views of one revision,
+/// not workspaces, so they get their own list (ADR 0081).
+fn print_refs(ctx: &Ctx, refs: &[GraftRecord], stdout: &mut String) {
+    if refs.is_empty() {
+        return;
+    }
+    stdout.push_str(
+        "\nRef grafts are read-only views of one revision, not workspaces; nothing is integrated from them.\n",
+    );
+    for g in refs {
+        let _ = writeln!(
+            stdout,
+            "  {}  {}@{}  {}",
+            g.name,
+            g.reference.as_deref().unwrap_or("-"),
+            g.base_commit.short(7),
+            ctx.dir(g).display()
+        );
+    }
 }
 
 /// Prints a graft's working-tree path. Only a live graft has a working tree
@@ -1763,11 +1847,19 @@ pub(crate) fn status(args: &StatusArgs, env: &Environment) -> anyhow::Result<Out
     let mut out = Output::default();
     let second =
         graft_store::registry::second_roots(&ctx.home, &ctx.located.repo, ctx.located.record.id)?;
+    // A ref graft holds no changes, so it is not in the summary; `graft ls`
+    // lists it (ADR 0081).
     let grafts = match named {
         Some(record) => vec![record],
         None => match &ctx.located.inside_graft {
             Some(name) => vec![find(&ctx.located.store, name)?],
-            None => ctx.located.store.grafts()?,
+            None => ctx
+                .located
+                .store
+                .grafts()?
+                .into_iter()
+                .filter(|g| !g.is_ref())
+                .collect(),
         },
     };
     if grafts.is_empty() {
@@ -1794,18 +1886,29 @@ fn file_diffs(
     record: &GraftRecord,
     out: &mut Output,
 ) -> anyhow::Result<Vec<graft_root::graft::FileDiff>> {
+    file_diffs_since(ctx, record, &record.base_commit, out)
+}
+
+/// `record`'s changes, laid over `since` rather than its recorded base.
+fn file_diffs_since(
+    ctx: &Ctx,
+    record: &GraftRecord,
+    since: &CommitId,
+    out: &mut Output,
+) -> anyhow::Result<Vec<graft_root::graft::FileDiff>> {
     let path = ctx.dir(record);
     if record.backend.is_virtual() {
-        return crate::virtual_grafts::diffs(
+        return crate::virtual_grafts::diffs_since_commit(
             &ctx.home,
             &ctx.located,
             &ctx.root_dir(),
             &path,
             record,
+            since,
             &mut out.warnings,
         );
     }
-    Ok(GraftRepo::open(&path)?.diff_since(&record.base_commit)?)
+    Ok(GraftRepo::open(&path)?.diff_since(since)?)
 }
 
 /// `diffs` as `git diff --stat` shows them: one line per file, then a
@@ -1879,7 +1982,11 @@ pub(crate) fn diff(args: &DiffArgs, env: &Environment) -> anyhow::Result<Output>
         Some((ctx, record)) => (ctx, Some(record)),
         None => (open(env)?, None),
     };
+    if args.against.is_some() && args.name.is_none() {
+        bail!("--against compares one graft; name the graft whose delta you want to review");
+    }
     let mut out = Output::default();
+    // A ref graft holds no changes, so it is not in the summary (ADR 0081).
     let records = match &named {
         Some(record) => vec![record.clone()],
         None => match &ctx.located.inside_graft {
@@ -1889,7 +1996,7 @@ pub(crate) fn diff(args: &DiffArgs, env: &Environment) -> anyhow::Result<Output>
                 .store
                 .grafts()?
                 .into_iter()
-                .filter(|g| g.state == GraftState::Live)
+                .filter(|g| g.state == GraftState::Live && !g.is_ref())
                 .collect(),
         },
     };
@@ -1898,7 +2005,27 @@ pub(crate) fn diff(args: &DiffArgs, env: &Environment) -> anyhow::Result<Output>
     }
     let single = named.is_some() || ctx.located.inside_graft.is_some();
     if single {
-        let diffs = file_diffs(&ctx, &records[0], &mut out)?;
+        let record = &records[0];
+        let diffs = if let Some(rev) = &args.against {
+            let since = crate::refs::resolve(&ctx, rev)?;
+            let base = record.base_commit.short(7);
+            out.notes.push(if since == record.base_commit {
+                format!(
+                    "diff of {} against {rev} at {base}, its recorded base",
+                    record.name
+                )
+            } else {
+                format!(
+                    "diff of {} against {rev} at {}, not its recorded base {base}",
+                    record.name,
+                    since.short(7)
+                )
+            });
+            file_diffs_since(&ctx, record, &since, &mut out)?
+        } else {
+            note_diff_base(&ctx, record, &mut out);
+            file_diffs(&ctx, record, &mut out)?
+        };
         out.stdout = if args.stat {
             if diffs.is_empty() {
                 String::new()
@@ -1908,7 +2035,6 @@ pub(crate) fn diff(args: &DiffArgs, env: &Environment) -> anyhow::Result<Output>
         } else {
             diffs.iter().map(unified_diff).collect()
         };
-        note_diff_base(&ctx, &records[0], &mut out);
         return Ok(out);
     }
     if records.is_empty() {
@@ -2420,7 +2546,7 @@ fn prune_virtual(
     let mut out = Output::default();
     let mut client = daemon(&ctx.home, &mut out)?;
     let mut saved = None;
-    if record.state != GraftState::Pruned && !force {
+    if !record.is_ref() && record.state != GraftState::Pruned && !force {
         let mount = ctx.backend.path(name);
         // graftd serves the mount and holds it open; it is not a process
         // working in the graft (ADR 0077).
@@ -2462,8 +2588,10 @@ fn prune_virtual(
     }
     ReflinkBackend::new(ctx.backend.mounts().join(".layer-build")).prune(name, record.id)?;
     // A registered virtual graft is locked, so its registration is always
-    // there for the lost-work check above.
-    unregister(ctx, name, true, &mut out)?;
+    // there for the lost-work check above. Ref grafts are never registered.
+    if !record.is_ref() {
+        unregister(ctx, name, true, &mut out)?;
+    }
     remove_tmp(ctx, record.id)?;
     ctx.located.repo.unpin(record.id)?;
     ctx.located.store.delete_graft(record.id)?;

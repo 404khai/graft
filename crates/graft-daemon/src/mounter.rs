@@ -135,6 +135,7 @@ mod virtual_mounter {
                         id: graft.id,
                         name: &graft.name,
                         base: &graft.base_commit,
+                        read_only: graft.is_ref(),
                     },
                     layers,
                 )

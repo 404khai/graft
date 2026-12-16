@@ -24,6 +24,7 @@ mod mcp;
 mod plan;
 mod ports;
 mod radar;
+mod refs;
 mod repo_policy;
 mod root;
 mod run;

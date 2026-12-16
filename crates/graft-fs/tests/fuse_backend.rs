@@ -328,6 +328,7 @@ fn layer_writes_stay_private() {
                 id,
                 name: &name,
                 base: &fixture.base,
+                read_only: false,
             },
             vec![LayerMount {
                 path: "node_modules".into(),
@@ -392,6 +393,7 @@ fn kept_page_cache_never_hides_a_write() {
             id,
             name: &name,
             base: &fixture.base,
+            read_only: false,
         };
         (
             backend.mount(&fixture.root(), &spec, Vec::new()).unwrap(),

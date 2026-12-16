@@ -612,6 +612,37 @@ impl GraftView {
         Self::build(objects, base, layers, uid, gid)
     }
 
+    /// A read-only view of `base` with `layers` overlaid and a `.git` of its
+    /// own, built under `git_dir` the first time something asks for it
+    /// (ADR 0081).
+    ///
+    /// The kernel enforces the read-only part: every write, rename, create
+    /// and delete the mount receives is refused with `EROFS`, because the
+    /// view has no writer to journal it. A `.git` made this way is written
+    /// once, by graftd, and then served read-only too, so `git log`,
+    /// `git show` and `git rev-parse` work and `git status` fails on a
+    /// read-only checkout, as it would anywhere else.
+    ///
+    /// # Errors
+    ///
+    /// As for [`GraftView::new`].
+    pub fn read_only(
+        objects: ObjectStore,
+        base: &CommitId,
+        layers: Vec<LayerMount>,
+        uid: u32,
+        gid: u32,
+        git: Option<(PathBuf, GitInit)>,
+        git_in_background: bool,
+    ) -> Result<Self, graft_root::RootError> {
+        let mut view = Self::build(objects, base, layers, uid, gid)?;
+        view.git = git.map(|(dir, init)| GitDir::new(dir, init, git_in_background, false));
+        if let Some(git) = view.git.as_ref() {
+            git.start();
+        }
+        Ok(view)
+    }
+
     /// A writable view: the graft's delta from `journal.store` over the
     /// lower tree. Files left staged by a crash are journaled first.
     ///

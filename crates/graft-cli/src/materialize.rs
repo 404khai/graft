@@ -139,6 +139,7 @@ impl Scratch {
                 id,
                 name: &name,
                 base: commit,
+                read_only: false,
             },
         )?;
         Ok(Self {
@@ -183,6 +184,7 @@ fn apply_changes(
 pub(crate) fn materialize(args: &MaterializeArgs, env: &Environment) -> anyhow::Result<Output> {
     let name = parse_name(&args.name)?;
     let (ctx, record) = open_named(env, &name)?;
+    crate::grafts::ensure_writable(&record, "be written out")?;
     if let Some(dir) = &args.dir
         && dir.exists()
         && std::fs::read_dir(dir).map_or(true, |mut d| d.next().is_some())
@@ -923,6 +925,7 @@ pub(crate) fn import(args: &ImportArgs, env: &Environment) -> anyhow::Result<Out
             record.state
         );
     }
+    crate::grafts::ensure_writable(&record, "be imported into")?;
     let mut out = Output::default();
     let scratch;
     let source = match (&args.dir, &args.branch) {

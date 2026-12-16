@@ -200,6 +200,7 @@ pub(crate) fn bud(args: &BudArgs, env: &Environment) -> anyhow::Result<Output> {
     timing::time("graft bud", || {
         let mut ctx = open(env)?;
         let source = find(&ctx.located.store, &src)?;
+        crate::grafts::ensure_writable(&source, "be budded")?;
         require_virtual(&source, "be budded")?;
         let mut out = Output::default();
         let mut client = timing::time("reach graftd", || daemon(&ctx.home, &mut out))?;
@@ -273,6 +274,9 @@ pub(crate) fn ring(args: &RingArgs, env: &Environment) -> anyhow::Result<Output>
     if !record.backend.is_virtual() {
         return reflink_ring(&ctx, &record, args);
     }
+    if !args.list {
+        crate::grafts::ensure_writable(&record, "hold rings")?;
+    }
     if args.list {
         let rings = ctx.located.store.rings(record.id)?;
         if args.json {
@@ -340,6 +344,7 @@ pub(crate) fn rewind(args: &RewindArgs, env: &Environment) -> anyhow::Result<Out
     let label: RingLabel = args.ring.parse()?;
     let mut ctx = open(env)?;
     let record = find(&ctx.located.store, &name)?;
+    crate::grafts::ensure_writable(&record, "be rewound")?;
     if !record.backend.is_virtual() {
         return reflink_rewind(&ctx, &record, &label, args.json);
     }
