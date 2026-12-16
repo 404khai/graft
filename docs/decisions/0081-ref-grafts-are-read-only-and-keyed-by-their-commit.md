@@ -63,7 +63,11 @@ compared two runs: exit statuses and failing test names were read by eye.
   prints the same path at once, and a ref that has moved makes a new graft.
   A stale one is reclaimed with `graft prune`.
 - **Read-only is the kernel's job.** The graft mounts as a virtual view with
-  no writer, so every mutating operation gets `EROFS`. Its `.git` is built
+  no writer, so every mutating operation is refused: `EROFS` through FUSE,
+  and `EACCES` through the macOS NFS client, which reports the server's
+  `NFS3ERR_ROFS`-class refusal for some operations that way. Either is a
+  refusal and nothing lands; the tests accept both on macOS and only
+  `EROFS` on Linux, and check the contents are unchanged as well. Its `.git` is built
   once by graftd under the graft's own directory and then served read-only,
   so reading history works and `git status` fails as it would in any
   read-only checkout.

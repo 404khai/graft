@@ -246,7 +246,8 @@ graft diff auth --against origin/main # your delta against a pristine base
 ```
 
 It is read-only in the kernel, not by convention: every write, rename and
-delete is refused with `EROFS`, and the commands that change a graft refuse
+delete is refused (`EROFS` on Linux, `EACCES` from the macOS NFS client),
+and the commands that change a graft refuse
 it by name. It holds no delta, so Radar does not see it and `graft ls` lists
 it separately. Layers are shared from the layer cache rather than built
 again, and `--clone-ignored web/node_modules` serves Root's installed

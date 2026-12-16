@@ -13,6 +13,22 @@ use crate::{git, graft};
 
 /// Read-only filesystem: `EROFS`, which is 30 on Linux and macOS alike.
 const EROFS: i32 = 30;
+/// Permission denied, 13 on Linux and macOS alike.
+const EACCES: i32 = 13;
+
+/// Whether `err` is the read-only view refusing a change. On Linux FUSE
+/// answers `EROFS` for every one of them; the macOS NFS client reports the
+/// server's refusal as `EACCES` for some operations instead (`graft ref`
+/// never writes either way, which the tests check separately). ADR 0081.
+fn refused(err: &std::io::Error, what: &str) -> bool {
+    let refused = match err.raw_os_error() {
+        Some(EROFS) => true,
+        Some(EACCES) => cfg!(target_os = "macos"),
+        _ => false,
+    };
+    assert!(refused, "{what} was not refused: {err:?}");
+    true
+}
 
 /// A repository whose `check.sh` fails only while `app.txt` says `broken`,
 /// with a tag `good` on the commit where it passes.
@@ -199,14 +215,29 @@ mod mounting {
         let (home, repo) = setup();
         let daemon = Daemon(home.path());
         let path = PathBuf::from(ref_path(home.path(), repo.path(), "good"));
-        for err in [
-            std::fs::write(path.join("new.txt"), "x").unwrap_err(),
-            std::fs::write(path.join("app.txt"), "changed\n").unwrap_err(),
-            std::fs::remove_file(path.join("app.txt")).unwrap_err(),
-            std::fs::create_dir(path.join("dir")).unwrap_err(),
-            std::fs::rename(path.join("app.txt"), path.join("moved.txt")).unwrap_err(),
+        for (what, err) in [
+            (
+                "creating a file",
+                std::fs::write(path.join("new.txt"), "x").unwrap_err(),
+            ),
+            (
+                "writing a file",
+                std::fs::write(path.join("app.txt"), "changed\n").unwrap_err(),
+            ),
+            (
+                "removing a file",
+                std::fs::remove_file(path.join("app.txt")).unwrap_err(),
+            ),
+            (
+                "creating a directory",
+                std::fs::create_dir(path.join("dir")).unwrap_err(),
+            ),
+            (
+                "renaming a file",
+                std::fs::rename(path.join("app.txt"), path.join("moved.txt")).unwrap_err(),
+            ),
         ] {
-            assert_eq!(err.raw_os_error(), Some(EROFS), "{err:?}");
+            refused(&err, what);
         }
         assert_eq!(
             std::fs::read_to_string(path.join("app.txt")).unwrap(),
@@ -481,7 +512,12 @@ mod mounting {
             "dep\n"
         );
         let err = std::fs::write(path.join("deps/lib.txt"), "mine\n").unwrap_err();
-        assert_eq!(err.raw_os_error(), Some(EROFS), "{err:?}");
+        refused(&err, "writing an overlaid directory");
+        assert_eq!(
+            std::fs::read_to_string(repo.path().join("deps/lib.txt")).unwrap(),
+            "dep\n",
+            "the directory Root serves read-only must be untouched"
+        );
         // Asking for the same commit with other overlays is refused rather
         // than silently serving something else.
         graft_d(home.path())

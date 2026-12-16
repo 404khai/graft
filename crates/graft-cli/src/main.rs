@@ -115,7 +115,8 @@ prints the same path at once, and a ref that has moved makes a new graft,
 leaving the old one as it was. Prune a stale one with `graft prune`.
 
 It is read-only in the kernel, not by convention: every write, rename,
-create and delete is refused with EROFS, and `claim`, `run`, `bud`, `ring`,
+create and delete is refused (EROFS, or EACCES through macOS's NFS client),
+and `claim`, `run`, `bud`, `ring`,
 `materialize`, `import`, `rebase`, `integrate` and `land` refuse it by name.
 It holds no delta, so it is not a live graft: Radar does not see it and
 `graft ls` lists ref grafts separately. `--clone-ignored` serves git-ignored
