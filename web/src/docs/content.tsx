@@ -160,9 +160,11 @@ graft rewind auth before-refactor     # go back; prints how to undo it`}</Code>
               {[
                 ["graft init", "Register the current repository as a Root. Idempotent. Suggests a [radar] test for the project type; --radar writes it to graft.toml."],
                 ["graft new <name> [--from <ref>]", "Create a graft. --backend, --blueprint."],
+                ["graft adopt <path>", "Register an existing checkout, worktree or copy as a live graft."],
                 ["graft ls", "Grafts with base, state, changed files and unshared disk."],
                 ["graft path <name>", "Print a graft's directory."],
-                ["graft status / diff <name>", "What changed since the base."],
+                ["graft status / diff <name>", "What changed since the base; diff --stat summarises."],
+                ["graft exec <name> -- <cmd>", "Run one command in a graft without changing directories."],
                 ["graft log <name>", "The graft's op log."],
                 ["graft prune <name> [--force]", "Remove a graft; refuses to lose work."],
               ].map(([c, d]) => (
@@ -196,9 +198,11 @@ graft rewind auth before-refactor     # go back; prints how to undo it`}</Code>
           <table className="doc-table">
             <tbody>
               {[
-                ["graft integrate <name...> [--dry-run]", "Land grafts into Root through the queue."],
-                ["graft queue", "What landed, and why anything stopped."],
+                ["graft land <name>", "Integrate onto the branch Root has checked out, commit it and push it; --no-push, --dry-run."],
+                ["graft integrate <name...> [--dry-run]", "Land grafts into Root through the queue; --allow-dirty, --commit, --push."],
+                ["graft queue [--prune]", "What landed, and why anything stopped; --prune clears requests that cannot run again."],
                 ["graft rebase <name>", "Bring a live graft up to Root's head."],
+                ["graft reopen <name>", "Return a landed graft to live on the branch it landed on."],
                 ["graft gc", "Remove layers no graft uses."],
                 ["graft doctor", "What this machine supports."],
               ].map(([c, d]) => (

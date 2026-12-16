@@ -104,9 +104,11 @@ export function Compare() {
 
       <div className="compare-notes">
         <p>
-          <b>Where grafts lose:</b> reflink grafts create slower than worktrees on small and medium repos,
-          and the first graft is slower because it builds the shared <code>node_modules</code> layer.
-          Inside a workspace, FUSE grafts are up to about 40× slower on file-heavy work like <code>rg</code>.
+          <b>Where grafts lose:</b> the first graft in a Root creates slower than a worktree on small repos,
+          because it builds the shared <code>node_modules</code> layer. Inside a workspace, FUSE grafts are
+          up to about 40× slower writing many small files, and 1.5–6× slower on searches, walks and cold builds.
+          The rows above are the 0.2.1 baseline; 0.3.0 creates a 10 000-file tree in 297 ms against 781 ms for
+          <code>git worktree add</code> and halves a landing.
         </p>
         <a href="https://github.com/404khai/graft/tree/main/bench/results">
           Bench run 42113580319 · GitHub Actions ubuntu-latest, AMD EPYC 9V74 · full tables <Icon name="arrow-right" size={14} />

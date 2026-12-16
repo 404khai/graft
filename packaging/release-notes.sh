@@ -1,15 +1,25 @@
 #!/bin/sh
-# Writes the draft release notes for a release to stdout: where to read
-# about it and how to install it.
+# Writes the draft release notes for a release to stdout: what changed, where
+# to read about it and how to install it.
 #
 #   packaging/release-notes.sh VERSION
+#
+# The highlights for a version live in packaging/release-notes/<version>.md
+# and are printed first; a version without one gets the one-line pointer.
 set -eu
 v=${1:?usage: release-notes.sh VERSION}
 v=${v#v}
 repo=${GRAFT_REPO:-404khai/graft}
+dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+notes="$dir/release-notes/$v.md"
+if [ -f "$notes" ]; then
+	cat "$notes"
+	echo
+else
+	echo "See README.md for measured results and docs/STATUS.md for what this release covers."
+	echo
+fi
 cat <<MD
-See README.md for measured results and docs/STATUS.md for what this release covers.
-
 ### Install
 
 \`\`\`sh

@@ -22,6 +22,7 @@ type Entry = {
 
 /** Newest first. Dates are when each release was tagged. */
 const RELEASES = [
+  { version: "0.3.0", date: "2026-12-16" },
   { version: "0.2.1", date: "2026-11-29" },
   { version: "0.2.0", date: "2026-11-19" },
   { version: "0.1.1", date: "2026-11-15" },
@@ -30,6 +31,52 @@ const RELEASES = [
 
 // From the merged PRs on main.
 const ENTRIES: Entry[] = [
+  {
+    release: "0.3.0",
+    date: "2026-12-16",
+    title: "Land, adopt and reopen a graft",
+    tag: "Feature",
+    lede: "One command takes a graft onto the branch you have checked out and pushes it. Checkouts agents made by hand join the queue, and a landed graft can be opened again for a review round.",
+    items: [
+      { title: "graft land", body: "graft land integrates onto the branch Root has checked out, makes sure that branch holds the landing as a commit, and pushes it, reporting each step. --no-push stops before the network, --dry-run changes nothing.", pr: 112 },
+      { title: "Adopt an existing checkout", body: "graft adopt registers a worktree, a copy or a clone an agent already made as a live graft, without moving or rewriting its files.", pr: 104 },
+      { title: "Reopen a landed graft", body: "graft reopen returns a landed graft to live on the branch it landed on, so a review round lands on top of what already landed. Until then path, run and exec refuse it and status reports it as landed.", pr: 104 },
+      { title: "Forecast a landing", body: "graft radar --forecast a b c replays the set onto the target's head in memory, in the order they would land, and names every file two of them would have to resolve by hand.", pr: 99 },
+      { title: "A queue you can clear", body: "graft queue --prune removes the requests that can never run again, and integrate --allow-dirty lands while another thread's work sits in Root, as long as none of it is in the files being landed.", pr: 100 },
+      { title: "Landings that say less that is wrong", body: "A conflict is reported only when the change really conflicts, a deletion loses to a change instead of stopping the queue and takes its sidecar files with it, and a landing that drops newer work names it.", pr: 102 },
+      { title: "Gates and setup in a shell of their own", body: "The test gate, the resolver, Radar's checks, layer builds and blueprint setup run under bash when it is available, with a writable home and temp directory that never reach the commit.", pr: 103 },
+    ],
+    art: "branch",
+  },
+  {
+    release: "0.3.0",
+    date: "2026-12-16",
+    title: "Faster to create and to land than a worktree",
+    tag: "Performance",
+    lede: "A 10 000-file tree creates in 297 ms where git worktree add takes 781 ms, and the landing every agent runs costs about half what it did.",
+    items: [
+      { title: "Create beats a worktree at 10 000 files and up", body: "On a 4-vCPU XFS volume: 10 000 files in 297 ms against 781 ms, and 5.5 MiB against 84.4 MiB of disk; 100 000 files in 4.20 s against 7.24 s. Without reflinks, copying at 100 000 files went 4.3 s → 2.4 s and is quicker than a worktree too.", pr: 118 },
+      { title: "graft integrate ≈2× faster", body: "One landing checkout per Root, and everything else proportional to the change: 2.78 s → 1.52 s on the 10 000-file tree, a first landing in a fresh Root 4.31 s → 2.21 s, and a later landing 0.57 s.", pr: 115 },
+      { title: "materialize writes objects, not a checkout", body: "graft materialize --branch --push writes only the changed blobs and their trees: 2.7 s → 0.37 s on the 10 000-file tree, quicker than git worktree add plus git add, commit and push.", pr: 116 },
+      { title: "Virtual grafts read through Root", body: "Unchanged files are served from Root's working tree once they are proven to hold the base commit's bytes. rg 1 140 ms → 309 ms, ls -R 1 330 ms → 322 ms, a cold cargo build 3.86 s → 1.91 s on a 20 000-file tree.", pr: 110 },
+    ],
+    art: "leaf2",
+  },
+  {
+    release: "0.3.0",
+    date: "2026-12-16",
+    title: "Fixes for work that was going missing",
+    tag: "Feature",
+    lede: "Three ways a write could disappear, a gate edit that did not land, and a prune that could have thrown work away.",
+    items: [
+      { title: "Lost writes", body: "A close that reached graftd while its write was still landing, a journal sync taking the handle a write was landing through, and a landing that read a graft before the NFS client wrote it back are all fixed.", pr: 114 },
+      { title: "Gate edits always land", body: "A test gate's rewrite lands even when it restores the file's mtime, including on APFS, where git's own stat check skipped it.", pr: 129 },
+      { title: "Prune refuses work it would discard", body: "graft prune names the files a landed graft's stale tree still holds and offers graft reopen, or --discard before anything is deleted.", pr: 113 },
+      { title: "Files under changed attributes", body: "A graft and an integrate checkout no longer clone a file Root converted under different .gitattributes.", pr: 92 },
+      { title: "Quiet on a closed pipe", body: "graft <cmd> | head exits with status 141 instead of reporting a broken pipe.", pr: 95 },
+    ],
+    art: "leaf1",
+  },
   {
     release: "0.2.1",
     date: "2026-11-29",

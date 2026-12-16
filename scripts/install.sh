@@ -2,7 +2,7 @@
 # Installs graft and graftd from a GitHub release.
 #
 #   curl -fsSL https://raw.githubusercontent.com/404khai/graft/main/scripts/install.sh | sh
-#   curl -fsSL .../install.sh | sh -s -- 0.2.1          # a specific version
+#   curl -fsSL .../install.sh | sh -s -- 0.3.0          # a specific version
 #
 # GRAFT_VERSION     version to install (default: the latest release)
 # GRAFT_INSTALL_DIR where to put the binaries (default: ~/.local/bin)
@@ -38,7 +38,7 @@ if [ -z "$version" ]; then
 fi
 version=${version#v}
 case "$version" in
-  '' | */* | *' '*) die "could not tell the version from '$version'; pass one, e.g. 0.2.1" ;;
+  '' | */* | *' '*) die "could not tell the version from '$version'; pass one, e.g. 0.3.0" ;;
 esac
 
 name="graft-$version-$target"
