@@ -25,10 +25,7 @@ pub(crate) fn exec(args: &ExecArgs, env: &Environment) -> anyhow::Result<ExitCod
     let ctx = open(env)?;
     let record = find(&ctx.located.store, &name)?;
     if record.state != GraftState::Live {
-        bail!(
-            "graft {name} is {}; only live grafts can run commands",
-            record.state
-        );
+        return Err(crate::grafts::needs_live(&ctx, &record, "run commands"));
     }
 
     let mut out = Output::default();
