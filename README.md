@@ -288,7 +288,10 @@ blobs and layers — and touches no file outside it: the repository stays
 where it is, and `graft init` registers it again if you need it back. It
 refuses while the Root holds a graft, since a graft's work has to be landed
 or discarded by `graft prune` first, which is the command that knows how to
-tell. See [ADR 0073](docs/decisions/0073-one-repository-one-root.md).
+tell. Prune also removes the graft's refs in the repository, so forgetting
+normally leaves nothing behind; a prune or land that was killed can leave one
+`refs/graft/*` entry that `graft forget` does not look for (KHA-10). See
+[ADR 0073](docs/decisions/0073-one-repository-one-root.md).
 
 Split a task before agents start: `graft plan task.md` reads the files and
 symbols the task names, partitions them along the code's dependency graph

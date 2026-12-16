@@ -101,7 +101,13 @@ rather than confirmed.
 
 ## Not in this PR
 
-`graft init` in a repository whose Root was forgotten and whose `refs/graft/*`
-pins remain: the pins stay in the repository and nothing reads them. A
-`graft gc` that prunes refs of Roots that no longer exist can come with the
-next on-disk change.
+`graft forget` edits no ref in the repository, and normally there is nothing to
+edit: it refuses until every graft is pruned, and `graft prune` deletes the
+graft's `refs/graft/<graft-id>` pin and, through `unregister`, its
+`refs/heads/graft-live/<name>/live` branch (measured: after `graft prune a`,
+`git for-each-ref` lists only the repository's own branches). Two interrupted
+paths can leave one behind, and forget does not look for them: a prune killed
+after it marks the row pruned but before it unpins, and an integrate killed
+while holding a transient `refs/graft/integrating/<graft-id>`. Tracked as
+KHA-10, together with the question of whether forget should refuse, warn, or
+clean when it finds one.
