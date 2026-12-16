@@ -140,6 +140,45 @@ fn integrate_replays_merge_trees_and_keeps_side_commits_reachable() {
     }
 }
 
+/// Staging what the gate wrote does not rely on modification times: a gate
+/// that rewrites a tracked file to the same length and puts its mtime back
+/// leaves only the content (and the ctime, which no process can set) saying
+/// it changed, and the landing must still carry it. `git add -A` finds that
+/// through its racy-git pass; the stat comparison Graft uses finds it
+/// because ctime differs.
+#[test]
+fn a_gate_edit_with_a_restored_mtime_still_lands() {
+    // Same length as "one\n", so size cannot give it away either.
+    let gate = "cp -p tracked reference && printf 'two\\n' > tracked && touch -r reference tracked && rm reference";
+    let f = Fixture::new("", &[("tracked", "one\n"), ("change", "old\n")]);
+    let dir = f.new_graft("history");
+    std::fs::write(dir.join("change"), "new\n").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-qm", "feat: the change to land"]);
+    let result: serde_json::Value = serde_json::from_str(&f.ok(&[
+        "integrate",
+        "history",
+        "--onto",
+        "land",
+        "--test",
+        gate,
+        "--json",
+    ]))
+    .unwrap();
+    assert_eq!(
+        result["results"][0]["commit_count"], 2,
+        "the gate's edit is one more commit: {result}"
+    );
+    assert_eq!(out(f.repo.path(), &["show", "land:tracked"]), "two\n");
+    assert_eq!(out(f.repo.path(), &["show", "land:change"]), "new\n");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("change")).unwrap(),
+        "new\n",
+        "the graft's own file is untouched"
+    );
+    f.assert_root_clean();
+}
+
 #[test]
 fn integrate_preserves_successful_gate_edits_in_a_final_commit() {
     for moved in [false, true] {
