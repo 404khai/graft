@@ -372,6 +372,27 @@ fn regex_escape(s: &str) -> String {
     out
 }
 
+/// A command that has Seatbelt log one denial under `tag`, writing
+/// `target` (which must not exist), for asking the unified log whether it is
+/// recording this run's denials at all. Every write is refused, so nothing
+/// is created.
+#[cfg(target_os = "macos")]
+#[must_use]
+pub fn seatbelt_denial_probe(tag: &str, target: &std::path::Path) -> std::process::Command {
+    let profile = format!(
+        "(version 1)(allow default)(deny file-write* (with message \"{tag}\"))(allow file-write* (literal \"/dev/null\"))"
+    );
+    let mut cmd = std::process::Command::new(SANDBOX_EXEC);
+    cmd.arg("-p")
+        .arg(profile)
+        .arg("/usr/bin/touch")
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    cmd
+}
+
 /// A command that runs `program` with `args` under `policy` through
 /// `sandbox-exec`.
 #[cfg(target_os = "macos")]

@@ -1,5 +1,5 @@
 # 0029: Reporting sandbox denials, and opt-in toolchain caches
-Status: accepted
+Status: accepted (how denials are read amended by 0070)
 
 ## Context
 

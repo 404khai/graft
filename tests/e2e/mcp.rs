@@ -489,10 +489,19 @@ fn graft_run_reports_sandbox_denials_on_exit_zero() {
     assert_eq!(done["sandbox"]["confined"], true, "{done}");
     assert!(!escape.exists());
     if done["sandbox"]["denied"] == json!([]) {
-        assert!(!crate::run::denials_are_logged(), "{done}");
+        let (held, asked) = crate::run::logged_denial(&escape);
+        let unknown = done["sandbox"]["hint"]
+            .as_str()
+            .is_some_and(|hint| hint.contains(crate::run::LOG_UNKNOWN));
+        assert!(
+            !held || unknown,
+            "the log holds this run's denial, but graft_run named none: {done}\n{asked}"
+        );
         #[allow(clippy::print_stderr)]
         {
-            eprintln!("skipped: the unified log is dropping sandbox reports, so no denial list");
+            eprintln!(
+                "skipped: graft_run named no denial, and the log holds none for this run:\n{asked}"
+            );
         }
         return;
     }
