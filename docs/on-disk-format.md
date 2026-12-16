@@ -95,6 +95,11 @@ $GRAFT_HOME/
 Entries in `roots/` whose name is not a valid Root ID, or that contain no
 `graft.db`, are ignored.
 
+`graft forget` removes one `<root-id>/` directory entirely — its database,
+blobs, layers and mounts — and nothing outside it: the repository it was
+registered from keeps every file, and so do its `refs/graft/*` pins
+(ADR 0074). It refuses while the Root holds a graft that is not pruned.
+
 ## Format history
 
 | Version | Change | Migration |

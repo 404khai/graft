@@ -82,7 +82,7 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_list",
             "List grafts",
-            "List grafts as JSON {root, version, grafts: [...]}, one object per graft, all cheap except disk_bytes. Each has name, path, backend (reflink | fuse | nfs), state (created | live | integrated | pruned); base (what changed counts from: the newest published commit in HEAD's ancestry) and recorded_base (where the graft started), with base_ref naming the ref the graft was based on (null for a graft recorded before base_ref existed, or one whose base a rebase moved) and published_on naming the reference that published base when it is not recorded_base; default_branch ({name, behind, ahead}: the branch pull requests target and how far base is from it, null when the repository has no default branch to compare with); branch (HEAD's branch, e.g. graft/auth, null when detached) and head (its commit, null when unborn); ahead and ahead_of_recorded (commits in HEAD since each base); changed (file count vs base); stale (true when the record says live or integrated but the graft's files are unreachable now - its working tree is gone, or graftd is not serving its mount - with the reason in note, and branch, head and ahead null); and git_worktree (whether it is registered as a git worktree of Root). disk_bytes (blocks not shared with Root or the layer cache, so build outputs count) is measured only with disk: true, which walks every file and can take seconds for a large build tree; otherwise, or when unknown, it is null with the reason in note.",
+            "List grafts as JSON {root, root_id, second_roots, version, grafts: [...]}, one object per graft, all cheap except disk_bytes. Each has name, path, backend (reflink | fuse | nfs), state (created | live | integrated | pruned); base (what changed counts from: the newest published commit in HEAD's ancestry) and recorded_base (where the graft started), with base_ref naming the ref the graft was based on (null for a graft recorded before base_ref existed, or one whose base a rebase moved) and published_on naming the reference that published base when it is not recorded_base; default_branch ({name, behind, ahead}: the branch pull requests target and how far base is from it, null when the repository has no default branch to compare with); branch (HEAD's branch, e.g. graft/auth, null when detached) and head (its commit, null when unborn); ahead and ahead_of_recorded (commits in HEAD since each base); changed (file count vs base); stale (true when the record says live or integrated but the graft's files are unreachable now - its working tree is gone, or graftd is not serving its mount - with the reason in note, and branch, head and ahead null); and git_worktree (whether it is registered as a git worktree of Root). second_roots names any other Root registered for the same repository, whose grafts can never be integrated with these. disk_bytes (blocks not shared with Root or the layer cache, so build outputs count) is measured only with disk: true, which walks every file and can take seconds for a large build tree; otherwise, or when unknown, it is null with the reason in note.",
             json!({
                 "type": "object",
                 "properties": {"disk": {"type": "boolean", "description": "Measure disk_bytes (slow for large build trees such as target/)."}},
@@ -341,6 +341,20 @@ pub fn tools() -> Vec<Tool> {
                     "confirm": {"type": "boolean", "description": "Required (true) with force."}
                 },
                 "required": ["name"],
+                "additionalProperties": false
+            }),
+            ToolAnnotations::new().read_only(false).destructive(true),
+        ),
+        tool(
+            "graft_forget",
+            "Unregister a Root",
+            "Remove a Root's records under Graft's home without touching any file: a second Root left for one repository (graft_list names it in second_roots), or a Root whose checkout is gone. Refuses with code root_holds_grafts while the Root holds a graft, because graft_prune is what proves a graft's work is landed or that it was discarded: run graft_prune for each first. Returns JSON {root, path, path_state, forgotten, freed_bytes, left}.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "root": {"type": "string", "description": "The Root's id, or the first characters of it. Defaults to the Root this server runs in."},
+                    "path": {"type": "string", "description": "Instead of an id: a path inside the repository whose Root to forget."}
+                },
                 "additionalProperties": false
             }),
             ToolAnnotations::new().read_only(false).destructive(true),
@@ -646,6 +660,18 @@ pub fn invocation(name: &str, args: &JsonObject) -> Result<Invocation, String> {
                 a.push("--force".to_owned());
             }
         }
+        "graft_forget" => {
+            a.push("forget".to_owned());
+            if args.get("root").is_some_and(|v| !v.is_null())
+                && args.get("path").is_some_and(|v| !v.is_null())
+            {
+                return Err("graft_forget takes root or path, not both".to_owned());
+            }
+            if let Some(root) = word(args, "root")? {
+                a.push(root);
+            }
+            optional(args, "path", a)?;
+        }
         _ => return Err(format!("no tool {name}")),
     }
     // Every command whose result is more than text answers in JSON.
@@ -657,6 +683,7 @@ pub fn invocation(name: &str, args: &JsonObject) -> Result<Invocation, String> {
             | "graft_rewind"
             | "graft_integrate"
             | "graft_prune"
+            | "graft_forget"
             | "graft_adopt"
             | "graft_reopen"
     ) {

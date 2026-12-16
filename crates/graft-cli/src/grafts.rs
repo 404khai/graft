@@ -1060,9 +1060,15 @@ fn measure(
 
 /// `graft ls --json` and `graft status --json`: the Root they describe,
 /// this binary's version, and one object per graft.
-fn listing_json(ctx: &Ctx, grafts: Vec<serde_json::Value>) -> serde_json::Value {
+fn listing_json(
+    ctx: &Ctx,
+    grafts: Vec<serde_json::Value>,
+    second: &[graft_store::registry::SecondRoot],
+) -> serde_json::Value {
     serde_json::json!({
         "root": ctx.located.record.path,
+        "root_id": ctx.located.record.id.to_string(),
+        "second_roots": crate::root::second_roots_json(second),
         "version": env!("CARGO_PKG_VERSION"),
         "grafts": serde_json::Value::Array(grafts),
     })
@@ -1214,6 +1220,14 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
     let ctx = open(env)?;
     let grafts = ctx.located.store.grafts()?;
     let mut out = Output::default();
+    // Grafts of two Roots for one repository can never be integrated with
+    // each other, and the second Root is easy to create by accident
+    // (ADR 0074): say so here, where a person looks first.
+    let second =
+        graft_store::registry::second_roots(&ctx.home, &ctx.located.repo, ctx.located.record.id)?;
+    if let Some(warning) = crate::root::second_roots_warning(&ctx.located.record, &second) {
+        out.warnings.push(warning);
+    }
     let mounted = if grafts
         .iter()
         .any(|g| g.backend.is_virtual() && g.state != GraftState::Created)
@@ -1252,7 +1266,7 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
         listed.push(json);
     }
     if args.json {
-        out.json = Some(listing_json(&ctx, listed));
+        out.json = Some(listing_json(&ctx, listed, &second));
         return Ok(out);
     }
     let widths: Vec<usize> = (0..5)
@@ -1601,13 +1615,15 @@ pub(crate) fn status(args: &StatusArgs, env: &Environment) -> anyhow::Result<Out
         None => ctx.located.inside_graft.clone(),
     };
     let mut out = Output::default();
+    let second =
+        graft_store::registry::second_roots(&ctx.home, &ctx.located.repo, ctx.located.record.id)?;
     let grafts = match name {
         Some(name) => vec![find(&ctx.located.store, &name)?],
         None => ctx.located.store.grafts()?,
     };
     if grafts.is_empty() {
         return Ok(Output::stdout("No grafts.\n".to_owned())
-            .json_if(args.json, || listing_json(&ctx, Vec::new())));
+            .json_if(args.json, || listing_json(&ctx, Vec::new(), &second)));
     }
     // Reaching graftd remounts virtual grafts after a crash.
     if grafts.iter().any(|g| g.backend.is_virtual()) {
@@ -1619,7 +1635,7 @@ pub(crate) fn status(args: &StatusArgs, env: &Environment) -> anyhow::Result<Out
     }
     out.stdout = views.iter().map(StatusView::text).collect();
     Ok(out.json_if(args.json, || {
-        listing_json(&ctx, views.iter().map(StatusView::json).collect())
+        listing_json(&ctx, views.iter().map(StatusView::json).collect(), &second)
     }))
 }
 
