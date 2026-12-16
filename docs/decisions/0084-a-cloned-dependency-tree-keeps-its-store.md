@@ -1,4 +1,4 @@
-# 0076: A cloned dependency tree keeps the store its own marker names
+# 0084: A cloned dependency tree keeps the store its own marker names
 Status: accepted
 
 ## Context
