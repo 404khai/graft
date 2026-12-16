@@ -10,8 +10,8 @@
 | git | git version 2.56.1 |
 | node / npm | v24.22.3 / 11.19.1 |
 | runs | 3 per method, on a fresh Root clone and a fresh bare `origin` each time |
-| load average at start | 3.08, 2.58, 2.43 |
-| command | `/workspace/graft/target/release/graft-bench landing --graft /workspace/graft/target/release/graft --work /mnt/graft-bench/mnt/xfs/bench/bench --out /workspace/graft/bench/results/linux-x86_64-xfs-2026-12-16 --machine cloud VM 4 vCPU / 16 GiB, XFS loop volume (reflinks supported) --fixtures tree-10k,small,rust` |
+| load average at start | 1.94, 1.86, 1.92 |
+| command | `/workspace/graft/target/release/graft-bench landing --graft /workspace/graft/target/release/graft --work /mnt/graft-bench/mnt/xfs/bench/bench --out /workspace/graft/bench/results/linux-x86_64-xfs-2026-12-16 --machine cloud VM 4 vCPU / 16 GiB, XFS loop volume (reflinks supported)` |
 
 The same change (one edited file and one new file) is made in each method's workspace.
 **land-branch-push** is `graft materialize --branch --push` against `git add`, `git commit` and

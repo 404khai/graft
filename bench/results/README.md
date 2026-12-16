@@ -15,8 +15,8 @@ worth reading before its numbers.
 | `linux-x86_64-ext4-2026-12-15-workloads/` | Workloads inside a workspace, copy fallback | Head-to-head baseline (KHA-2) |
 | `linux-x86_64-xfs-2026-12-15-landing/` | Landing path: materialize --branch --push and integrate | Head-to-head baseline (KHA-2) |
 | `linux-x86_64-ext4-2026-12-15-landing/` | Landing path on ext4 | Head-to-head baseline (KHA-2) |
-| `linux-x86_64-xfs-2026-12-16/` | Landing path on XFS with the landing bay (ADR 0063): before/after in `integrate.md` | integrate optimisation (KHA-5) |
-| `linux-x86_64-ext4-2026-12-16/` | The same on ext4 | integrate optimisation (KHA-5) |
+| `linux-x86_64-xfs-2026-12-16/` | The whole suite on XFS after the landing work: create matrix (small/rust/tree-10k/mixed/deep), in-graft workloads and landing, with the gate; `integrate.md` holds the landing before/after | Landing path re-run on `main` 4ef7025 |
+| `linux-x86_64-ext4-2026-12-16/` | The same on ext4 (no `deep`, as in the 2026-12-15 ext4 run) | Landing path re-run on `main` 4ef7025 |
 | `linux-x86_64-xfs-2026-12-16-before/` | The landing path on `main` e7aadca on the same machine, for the before/after table in the two directories above | integrate optimisation (KHA-5) |
 | `linux-x86_64-xfs-2026-12-16-stat-before/` | The landing path on `main` 06addb6 (bay, still `git add -A`) on XFS | staging without the racy rehash (ADR 0064) |
 | `linux-x86_64-xfs-2026-12-16-stat-after/` | The same with the stat pass; the interleaved before/after is in its `stat-pass.md` | staging without the racy rehash (ADR 0064) |
