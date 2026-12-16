@@ -832,7 +832,7 @@ pub(crate) fn run_confined(
     let mut cmd = confined(&policy, &shell.as_os_str().to_owned(), &command)?;
     // The gate, a resolver run or a Radar check has a home of its own, so
     // pnpm would look for its store under that home and find a different
-    // one than the tree's markers name (ADR 0076). Nobody can answer its
+    // one than the tree's markers name (ADR 0084). Nobody can answer its
     // purge prompt here either.
     cmd.current_dir(dir)
         .envs(crate::deps::run_env(dir, false).vars)

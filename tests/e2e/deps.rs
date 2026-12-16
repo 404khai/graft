@@ -1,5 +1,5 @@
 //! Package managers inside a graft: the store a cloned dependency tree
-//! names, and whether a run keeps it trusted (ADR 0076).
+//! names, and whether a run keeps it trusted (ADR 0084).
 //!
 //! The pnpm cases that need a real pnpm are skipped when it is not
 //! installed, as the npm layer tests are; set `GRAFT_E2E_REQUIRE_PNPM=1` to
