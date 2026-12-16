@@ -190,10 +190,11 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --locked
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --no-fail-fast
         env:
           # The Node layer test must run in CI, never silently skip.
           GRAFT_E2E_REQUIRE_NPM: "1"
+          GRAFT_GATE_REPEAT: "40"
       - name: graft doctor
         run: cargo run --locked -q -p graft-cli -- doctor
 

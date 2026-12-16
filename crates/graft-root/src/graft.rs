@@ -1519,6 +1519,13 @@ impl GraftRepo {
                 };
                 if before.0.get(&rela) != Some(&changed_at(&meta)) {
                     paths.insert(rela);
+                } else if std::env::var_os("GRAFT_STAGE_DEBUG").is_some() {
+                    eprintln!(
+                        "stamp-debug tracked {:?} in index: before={:?} now={:?}",
+                        rela,
+                        before.0.get(&rela),
+                        changed_at(&meta)
+                    );
                 }
             }
         }
@@ -1544,7 +1551,18 @@ impl GraftRepo {
         for (path, ()) in index.entries_with_paths_by_filter_map(|_, _| Some(())) {
             let rela = rel_to_path(path)?;
             if let Ok(meta) = std::fs::symlink_metadata(self.workdir.join(&rela)) {
+                if std::env::var_os("GRAFT_STAGE_DEBUG").is_some() {
+                    eprintln!(
+                        "stamp-debug snapshot {:?} = {:?} (size {}, mtime {:?})",
+                        rela,
+                        changed_at(&meta),
+                        meta.len(),
+                        (meta.mtime(), meta.mtime_nsec())
+                    );
+                }
                 times.insert(rela, changed_at(&meta));
+            } else if std::env::var_os("GRAFT_STAGE_DEBUG").is_some() {
+                eprintln!("stamp-debug snapshot {:?}: no stat", rela);
             }
         }
         Ok(ChangeTimes(times))

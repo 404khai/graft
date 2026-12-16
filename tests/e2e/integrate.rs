@@ -179,6 +179,53 @@ fn a_gate_edit_with_a_restored_mtime_still_lands() {
     f.assert_root_clean();
 }
 
+#[allow(clippy::print_stdout)] // a rate probe: its output is the evidence
+#[test]
+fn probe_gate_edit_rate() {
+    let repeat: usize = std::env::var("GRAFT_GATE_REPEAT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(12);
+    let gate = "cp -p tracked reference && printf 'two\\n' > tracked && touch -r reference tracked && rm reference";
+    let mut dropped = 0;
+    for i in 0..repeat {
+        let f = Fixture::new("", &[("tracked", "one\n"), ("change", "old\n")]);
+        let dir = f.new_graft("history");
+        std::fs::write(dir.join("change"), "new\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "feat: the change to land"]);
+        let o = f
+            .cmd()
+            .args([
+                "integrate",
+                "history",
+                "--onto",
+                "land",
+                "--test",
+                gate,
+                "--json",
+            ])
+            .env("GRAFT_STAGE_DEBUG", "1")
+            .output()
+            .unwrap();
+        let result: serde_json::Value =
+            serde_json::from_str(&String::from_utf8_lossy(&o.stdout)).unwrap_or_default();
+        let count = result["results"][0]["commit_count"].as_u64().unwrap_or(0);
+        let landed = out(f.repo.path(), &["show", "land:tracked"]);
+        println!(
+            "stamp-probe iteration {i}: commit_count={count} landed={landed:?}\n{}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        if count != 2 || landed != "two\n" {
+            dropped += 1;
+        }
+    }
+    assert_eq!(
+        dropped, 0,
+        "{dropped} of {repeat} landings dropped the gate's edit"
+    );
+}
+
 #[test]
 fn integrate_preserves_successful_gate_edits_in_a_final_commit() {
     for moved in [false, true] {

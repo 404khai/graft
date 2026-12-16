@@ -790,6 +790,9 @@ fn commit_pending(
 /// hashing per landing; here it is the handful of files that differ.
 fn stage_changes(dir: &Path, before_gate: &ChangeTimes) -> anyhow::Result<bool> {
     let changed = GraftRepo::open(dir)?.changed_paths_after(Some(before_gate))?;
+    if std::env::var_os("GRAFT_STAGE_DEBUG").is_some() {
+        eprintln!("stamp-debug stage: {} changed: {changed:?}", changed.len());
+    }
     if !changed.is_empty() {
         let mut input = Vec::with_capacity(changed.len() * 32);
         for path in &changed {
