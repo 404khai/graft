@@ -947,14 +947,26 @@ fn run_landing(args: &LandArgs) -> anyhow::Result<()> {
     let mut rows = Vec::new();
     for spec in &specs {
         let dir = fixture::ensure(&work.join("fixtures"), spec)?;
-        for method in &args.methods {
-            eprintln!("graft-bench: landing {} {method} x{}", spec.name, args.runs);
-            landing::run_method(method, &graft, &dir, &work, spec, args.runs, |row| {
-                writeln!(csv, "{}", row.to_csv())?;
-                csv.flush()?;
-                rows.push(row);
-                anyhow::Ok(())
-            })?;
+        for run_no in 1..=args.runs {
+            // Alternate which method runs first: the second run in a round
+            // inherits the first one's footprint, and on a loop-mounted
+            // volume that is 70-120 ms of a landing.
+            let mut order: Vec<&String> = args.methods.iter().collect();
+            if run_no % 2 == 0 {
+                order.reverse();
+            }
+            for method in order {
+                eprintln!(
+                    "graft-bench: landing {} {method} run {run_no}/{}",
+                    spec.name, args.runs
+                );
+                landing::run_round(method, run_no, &graft, &dir, &work, spec, |row| {
+                    writeln!(csv, "{}", row.to_csv())?;
+                    csv.flush()?;
+                    rows.push(row);
+                    anyhow::Ok(())
+                })?;
+            }
         }
     }
     std::fs::write(args.out.join("landing.md"), landing::summary(&rows, &head))?;

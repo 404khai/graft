@@ -21,6 +21,7 @@ worth reading before its numbers.
 | `linux-x86_64-xfs-2026-12-16-stat-before/` | The landing path on `main` 06addb6 (bay, still `git add -A`) on XFS | staging without the racy rehash (ADR 0064) |
 | `linux-x86_64-xfs-2026-12-16-stat-after/` | The same with the stat pass; the interleaved before/after is in its `stat-pass.md` | staging without the racy rehash (ADR 0064) |
 | `linux-x86_64-ext4-2026-12-16-before/` | The same on ext4 | integrate optimisation (KHA-5) |
+| `linux-x86_64-xfs-2026-12-16-landing-interleaved/` | The landing path on `main` 8a850a9, methods interleaved per round with the order reversed on even rounds, graft against worktree | Landing numbers with the ordering bias removed (GRAF-27) |
 | `linux-x86_64-xfs/` | Create matrix, reflink and FUSE | Phase 8 baseline, run 42113580319 |
 | `macos-arm64-apfs-small-medium/` | Create matrix, small and medium, reflink and NFS | Phase 8 baseline, run 42113580319 |
 | `macos-arm64-apfs-large/` | Create matrix, large (1 and 4 agents), reflink and NFS | Phase 8 baseline, run 42113580319 |
