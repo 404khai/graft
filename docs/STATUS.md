@@ -52,6 +52,22 @@ changes would conflict, plus any that conflict with Root, without a
 scratch checkout, a `[radar] test` or `graft trust` (Andre/CAPY-1 report).
 `graft_radar` takes `forecast`/`names` for the same answer over MCP.
 
+`graft ports` names the graft behind every listening TCP port — port, pid,
+command and the working directory that ties them together — and `--free`
+prints a port nothing is listening on and no live graft's blueprint has
+reserved, for `PORT="$(graft ports --free)"`. The reading is honest about
+itself: another user's process is invisible, the Linux reading counts the
+listening sockets it saw but could not attribute while `lsof` cannot tell,
+`--json` carries the same, and a reading that cannot look says nothing was
+checked instead of reporting no port held (ADR 0083, Astrix field report).
+Tests: `a_listening_process_in_a_graft_is_named_with_its_graft`,
+`a_process_outside_every_graft_is_listed_as_outside`,
+`free_names_a_port_nothing_holds_and_skips_one_that_is_bound`,
+`free_prints_the_port_and_the_caveat_apart`,
+`ports_says_nothing_was_checked_when_it_cannot_read_the_process_table`,
+plus `ports_env_files_and_env_are_per_graft` and
+`two_grafts_run_servers_and_tests_side_by_side` for blueprint ports.
+
 Integrate's test gate and resolver get a writable `HOME`, XDG directories
 and `TMPDIR` of their own under the Root's `tmp/`, outside the checkout
 and removed afterwards, so a suite that writes a `user://` cache or logs

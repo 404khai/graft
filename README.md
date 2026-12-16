@@ -83,6 +83,7 @@ graft ls                  # name, base, state, changed files, unshared disk
 graft status auth         # what changed since the base
 graft diff auth           # as a unified diff; --stat for a summary
 graft diff                # in a graft, its diff; in Root, a summary of every live graft
+graft ports               # which graft each listening TCP port belongs to
 graft prune auth          # refuses if work would be lost or a process is in it; --discard overrides
 graft forget              # remove this Root's records; no file is touched
 ```
@@ -156,6 +157,17 @@ A Blueprint in `graft.toml` gives every graft its own ports, Postgres
 database, Docker volumes and `.env` files, so two agents can run the same
 app and its tests side by side: `graft new a --blueprint web`, then
 `graft env a` ([reference](docs/blueprint.md#blueprintname)).
+
+A dev server an agent starts by hand picks its own port, and two agents
+ending up on 5173 and 5174 with nothing saying which is which is the usual
+first collision of a parallel session. `graft ports` reads the process table
+and names the graft behind every listening port — pid, command and working
+directory — and `PORT="$(graft ports --free)"` gives the next port nothing
+graft can see is holding. That is a reading, not a reservation: it proves no
+known graft process holds the port, not that nothing on the machine will
+take it first, and two agents asking at the same moment get the same answer,
+so pass each its own `--from`. Where the process table cannot be read, graft
+says nothing was checked instead of reporting the ports free.
 
 See overlapping work while agents work, not at merge time: `graft radar`
 lists grafts that changed the same file or the same function, type or

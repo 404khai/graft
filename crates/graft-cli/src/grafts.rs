@@ -1956,12 +1956,12 @@ fn refuse_if_in_use(
     skip: &[u32],
     out: &mut Output,
 ) -> anyhow::Result<()> {
-    match crate::inuse::inside(dir, skip) {
-        crate::inuse::Scan::Looked(found) if found.is_empty() => Ok(()),
-        crate::inuse::Scan::Looked(found) => Err(in_use(name, &found)),
+    match crate::processes::inside(dir, skip) {
+        crate::processes::Scan::Looked(found) if found.is_empty() => Ok(()),
+        crate::processes::Scan::Looked(found) => Err(in_use(name, &found)),
         // Not being able to look is not a reason to refuse, but it is a
         // reason not to claim the directory is free.
-        crate::inuse::Scan::Unsupported(why) => {
+        crate::processes::Scan::Unsupported(why) => {
             out.warnings.push(format!(
                 "could not check whether a process is working in graft {name} ({why}); nothing was checked"
             ));
@@ -1972,9 +1972,9 @@ fn refuse_if_in_use(
 
 /// The refusal to prune graft `name` while `found` work inside it. Pruning
 /// does not stop them: that is the caller's, or `--discard`'s, decision.
-fn in_use(name: &GraftName, found: &[crate::inuse::Holder]) -> anyhow::Error {
+fn in_use(name: &GraftName, found: &[crate::processes::Holder]) -> anyhow::Error {
     const NAMED: usize = 10;
-    let mut named = crate::inuse::lines(found);
+    let mut named = crate::processes::lines(found);
     if found.len() > NAMED {
         named.truncate(NAMED);
         named.push(format!("  and {} more process(es)", found.len() - NAMED));
