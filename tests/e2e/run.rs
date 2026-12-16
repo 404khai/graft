@@ -501,3 +501,108 @@ fn run_without_a_command_starts_a_shell_in_the_graft() {
         .success();
     assert_eq!(std::fs::read_to_string(a.join("who")).unwrap(), "a\n");
 }
+
+/// A repository with `web/` committed, so a graft of it has a subdirectory
+/// to run in.
+fn with_web(f: &Fixture) {
+    std::fs::create_dir_all(f.repo.path().join("web/app")).unwrap();
+    std::fs::write(
+        f.repo.path().join("web/package.json"),
+        "{\"name\":\"web\"}\n",
+    )
+    .unwrap();
+    std::fs::write(f.repo.path().join("web/app/index.html"), "<html></html>\n").unwrap();
+    git(f.repo.path(), &["add", "web"]);
+    git(f.repo.path(), &["commit", "-q", "-m", "web"]);
+}
+
+#[test]
+fn run_cwd_starts_the_command_in_a_subdirectory_of_the_graft() {
+    let f = Fixture::new();
+    with_web(&f);
+    let a = f.new_graft("a");
+    if !sandbox_usable() {
+        return;
+    }
+    let sub = a.join("web").canonicalize().unwrap();
+    // A relative path is inside the graft, whichever directory graft itself
+    // was run from: no `sh -c "cd web && ..."` needed.
+    let out = f
+        .graft()
+        .args(["run", "a", "--cwd", "web", "--", "pwd"])
+        .current_dir(&f.repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        sub.display().to_string()
+    );
+    // An absolute path inside the graft works too, and the command sees the
+    // files there.
+    f.graft()
+        .args([
+            "run",
+            "a",
+            "--cwd",
+            &sub.display().to_string(),
+            "--",
+            "cat",
+            "package.json",
+        ])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"name\":\"web\""));
+    // From outside every repository, with --root to name the Root.
+    let far = tempfile::tempdir().unwrap();
+    f.graft()
+        .args([
+            "--root",
+            &f.repo.path().display().to_string(),
+            "run",
+            "a",
+            "--cwd",
+            "web/app",
+            "--",
+            "cat",
+            "index.html",
+        ])
+        .current_dir(far.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("<html>"));
+}
+
+#[test]
+fn run_cwd_refuses_a_path_that_leaves_the_graft() {
+    let f = Fixture::new();
+    with_web(&f);
+    let a = f.new_graft("a");
+    std::os::unix::fs::symlink("/etc", a.join("escape")).unwrap();
+    let cases = [
+        ("..", "outside graft a"),
+        ("../..", "outside graft a"),
+        ("/etc", "outside graft a"),
+        ("escape", "outside graft a"),
+        ("web/../..", "outside graft a"),
+        ("nope", "no such directory in the graft"),
+        ("web/package.json", "not a directory"),
+    ];
+    for (cwd, why) in cases {
+        f.graft()
+            .args(["run", "a", "--cwd", cwd, "--", "true"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(why));
+    }
+    // `.` stays inside, whether or not this machine can confine the run.
+    if sandbox_usable() {
+        f.graft()
+            .args(["run", "a", "--cwd", ".", "--", "pwd"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(
+                a.canonicalize().unwrap().display().to_string(),
+            ));
+    }
+}
