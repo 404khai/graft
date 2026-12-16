@@ -53,9 +53,10 @@ C, with a bound and with honest uncertainty.
 - A `log show` that fails is retried rather than ending the search: a busy log
   store is exactly when a retry is needed.
 - The wait is bounded at 10 s, and at 3 s where the probe itself could not be
-  made. A log that never shows the probe, or never answers, is reported as
-  unknown — a warning on stderr, `sandbox.hint` over MCP — never as an empty
-  list.
+  made. A *failing* run whose log never shows the probe, or never answers, is
+  reported as unknown — a warning on stderr, `sandbox.hint` over MCP — never
+  as an empty list. A successful run stays quiet, as it is today, since a
+  refusal it survived changes nothing for the reader.
 - Denials are matched on the run's tag only: the log holds other processes'
   denials and Graft's own `log show` invocations, which quote the tag in their
   arguments.
