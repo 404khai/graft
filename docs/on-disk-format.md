@@ -55,7 +55,8 @@ $GRAFT_HOME/
         │                       landings merge into, reset between them and
         │                       kept at the target's head (ADR 0063); its
         │                       .git/GRAFT_BAY holds the commit it is at
-        │                       and `clean` or `dirty`
+        │                       and `clean`, `leftover` or `dirty`
+        │                       (ADR 0071)
         │                       Other entries are scratch checkouts of one
         │                       request (`graft materialize`'s export, or a
         │                       bay being replaced), removed when done
