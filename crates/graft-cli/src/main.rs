@@ -17,6 +17,7 @@ mod forecast;
 mod fsck;
 mod grafts;
 mod integrate;
+mod land;
 mod layers;
 mod materialize;
 mod plan;
@@ -135,10 +136,37 @@ and TMPDIR of its own outside the checkout; `shell` pins another.
 `--test CMD` uses a gate for one call instead, needing no trust. With no gate
 set, grafts land untested and graft says so. Everything else the table takes
 (`resolver`, `timeout_secs`, `shell`, `mode`, `branch`) is in
-docs/blueprint.md.",
+docs/blueprint.md.
+
+To land on the branch Root has checked out and push it in one command, use
+`graft land`. `--commit` and `--push` here are the same thing, because that
+is the sequence crews run by hand.",
         after_help = "Examples:\n  graft integrate auth api\n  graft integrate auth --test \"cargo test -q\" --dry-run"
     )]
     Integrate(integrate::IntegrateArgs),
+    /// Land grafts: integrate, commit and push, in one command.
+    #[command(
+        long_about = "Land grafts: integrate, commit and push, in one command
+
+Each graft is integrated onto the branch Root has checked out with the same
+machinery as `graft integrate` (merge, test gate, commit), so its changes
+are a commit on that branch. Then the branch is pushed to the upstream it is
+configured to follow. Each step is reported, and none is invented:
+
+- a commit is made only when the landing's own files are left staged or
+  modified in Root, and it holds exactly those files, never another
+  thread's staged work;
+- `--no-push` stops after the commit step;
+- with no upstream branch nothing is landed, and the message says how to set
+  one;
+- a refused push leaves the local commit in place and says how to reconcile.
+
+A graft that has already landed is reported as landed and still pushed, so
+`graft land` can be re-run after a rejected push. `graft integrate --commit`
+and `--push` are aliases for `graft land --no-push` and `graft land`.",
+        after_help = "Examples:\n  graft land auth\n  graft land auth api --no-push\n  graft land auth -m \"feat: land auth\" --dry-run"
+    )]
+    Land(land::LandArgs),
     /// Show the integrate queue: what landed, what is waiting, what stopped.
     #[command(
         long_about = "Show the integrate queue: what landed, what is waiting, what stopped
@@ -338,6 +366,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "radar",
     "run",
     "integrate",
+    "land",
     "queue",
     "rebase",
     "reopen",
@@ -433,7 +462,11 @@ fn execute(command: Command, env: &Environment) -> anyhow::Result<ExitCode> {
         Command::Radar(args) => ok(radar::radar(&args, env))?,
         Command::Run(args) => run::run(&args, env)?,
         Command::Confine(args) => (Output::default(), run::confine(&args)?),
+        Command::Integrate(args) if args.lands() => {
+            land::land(&land::LandArgs::from_integrate(&args), env)?
+        }
         Command::Integrate(args) => integrate::integrate(&args, env)?,
+        Command::Land(args) => land::land(&args, env)?,
         Command::Queue(args) => ok(integrate::queue(&args, env))?,
         Command::Rebase(args) => ok(integrate::rebase(&args, env))?,
         Command::Reopen(args) => ok(integrate::reopen(&args, env))?,
