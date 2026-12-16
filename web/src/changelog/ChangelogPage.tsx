@@ -55,7 +55,7 @@ const ENTRIES: Entry[] = [
     tag: "Performance",
     lede: "A 10 000-file tree creates in 297 ms where git worktree add takes 781 ms, and the landing every agent runs costs about half what it did.",
     items: [
-      { title: "Create beats a worktree at every size", body: "On a 4-vCPU XFS volume: 10 000 files in 297 ms against 781 ms, and 5.5 MiB against 84.4 MiB of disk; 100 000 files in 4.20 s against 7.24 s. Without reflinks, copying at 100 000 files went 4.3 s → 2.4 s and is quicker than a worktree too.", pr: 118 },
+      { title: "Create beats a worktree at 10 000 files and up", body: "On a 4-vCPU XFS volume: 10 000 files in 297 ms against 781 ms, and 5.5 MiB against 84.4 MiB of disk; 100 000 files in 4.20 s against 7.24 s. Without reflinks, copying at 100 000 files went 4.3 s → 2.4 s and is quicker than a worktree too.", pr: 118 },
       { title: "graft integrate ≈2× faster", body: "One landing checkout per Root, and everything else proportional to the change: 2.78 s → 1.52 s on the 10 000-file tree, a first landing in a fresh Root 4.31 s → 2.21 s, and a later landing 0.57 s.", pr: 115 },
       { title: "materialize writes objects, not a checkout", body: "graft materialize --branch --push writes only the changed blobs and their trees: 2.7 s → 0.37 s on the 10 000-file tree, quicker than git worktree add plus git add, commit and push.", pr: 116 },
       { title: "Virtual grafts read through Root", body: "Unchanged files are served from Root's working tree once they are proven to hold the base commit's bytes. rg 1 140 ms → 309 ms, ls -R 1 330 ms → 322 ms, a cold cargo build 3.86 s → 1.91 s on a 20 000-file tree.", pr: 110 },
