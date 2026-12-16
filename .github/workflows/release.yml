@@ -28,8 +28,16 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-gnu, os: ubuntu-22.04 }
           - { target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm }
-          - { target: aarch64-apple-darwin, os: macos-latest }
+          # Built for arm64 on the Intel image. The arm64 macOS pool never
+          # acquired a runner for this job (run 49838320036: cancelled after
+          # 15 min on `macos-latest`, three times the same way), while the
+          # Intel image picks one up in a minute or two. The build host and the
+          # target are separate things: the host's stock SDK cross-compiles
+          # aarch64-apple-darwin, so the archive is still the arm64 build
+          # Homebrew and install.sh fetch under this name.
+          - { target: aarch64-apple-darwin, os: macos-15-intel, build_target: aarch64-apple-darwin }
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     permissions:
       contents: read
       id-token: write
@@ -39,16 +47,46 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build --release --locked -p graft-cli -p graft-daemon
+        shell: bash
+        run: |
+          if [ -n "${{ matrix.build_target }}" ]; then
+            rustup target add "${{ matrix.build_target }}"
+            cargo build --release --locked --target "${{ matrix.build_target }}" -p graft-cli -p graft-daemon
+          else
+            cargo build --release --locked -p graft-cli -p graft-daemon
+          fi
+      - name: Check the binaries are the target's
+        shell: bash
+        run: |
+          out="target/release"
+          if [ -n "${{ matrix.build_target }}" ]; then out="target/${{ matrix.build_target }}/release"; fi
+          file "$out/graft" "$out/graftd"
+          if [ -n "${{ matrix.build_target }}" ]; then
+            # The host cannot execute the target's binary, so its architecture
+            # — not `graft --version` — is what proves the artifact.
+            for bin in graft graftd; do
+              if ! file "$out/$bin" | grep -Eq 'arm64|aarch64'; then
+                echo "$bin is not ${{ matrix.target }}: $(file "$out/$bin")"
+                exit 1
+              fi
+            done
+            # arm64 macOS refuses to run an unsigned binary. The linker signs
+            # ad hoc by default; this is what proves it did on a host that
+            # cannot run the result itself.
+            codesign --verify --verbose=2 "$out/graft" "$out/graftd"
+          else
+            "$out/graft" --version
+          fi
       - name: Package
         id: package
         shell: bash
         run: |
           version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="graft-cli") | .version')
           name="graft-$version-${{ matrix.target }}"
+          out="target/release"
+          if [ -n "${{ matrix.build_target }}" ]; then out="target/${{ matrix.build_target }}/release"; fi
           mkdir -p "dist/$name"
-          cp target/release/graft target/release/graftd README.md LICENSE "dist/$name/"
-          ./target/release/graft --version
+          cp "$out/graft" "$out/graftd" README.md LICENSE "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           (cd dist && shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256")
           echo "archive=dist/$name.tar.gz" >> "$GITHUB_OUTPUT"
