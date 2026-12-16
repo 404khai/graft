@@ -104,10 +104,7 @@ pub(crate) fn run(args: &RunArgs, env: &Environment) -> anyhow::Result<(Output, 
     let ctx = open(env)?;
     let record = find(&ctx.located.store, &name)?;
     if record.state != GraftState::Live {
-        bail!(
-            "graft {name} is {}; only live grafts can run commands",
-            record.state
-        );
+        return Err(crate::grafts::needs_live(&ctx, &record, "run commands"));
     }
     let mut out = Output::default();
     let mut write = args.write.clone();

@@ -19,8 +19,9 @@ pub(crate) fn is_mcp() -> bool {
 }
 
 /// The way to suggest doing something: the MCP tool under `graft mcp`,
-/// else the CLI command.
-pub(crate) fn suggest(cli: &'static str, tool: &'static str) -> &'static str {
+/// else the CLI command. Callers that build the wording from a graft name
+/// pass `&String`; literals keep working.
+pub(crate) fn suggest<'a>(cli: &'a str, tool: &'a str) -> &'a str {
     if is_mcp() { tool } else { cli }
 }
 

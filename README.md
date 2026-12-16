@@ -81,7 +81,7 @@ graft ls                  # name, base, state, changed files, unshared disk
 graft status auth         # what changed since the base
 graft diff auth           # as a unified diff; --stat for a summary
 graft diff                # in a graft, its diff; in Root, a summary of every live graft
-graft prune auth          # refuses if work would be lost; --force to discard
+graft prune auth          # refuses if work would be lost; --discard throws it away
 ```
 
 From outside the repository, use `graft exec auth --root /path/to/repo --
@@ -116,7 +116,12 @@ branch instead.
 
 To stay in the graft for several commands, use `cd "$(graft path auth)"`.
 Keep the quotes: older macOS installs may still use
-`~/Library/Application Support/graft` instead of `~/.graft`.
+`~/Library/Application Support/graft` instead of `~/.graft`. `graft path`
+hands out a path only while the graft is live: a graft that has landed keeps
+its mount, but nothing done there is integrated again, so `graft path`
+refuses it and says so instead of letting an agent `cd` into a stale
+checkout (and so does `graft run`, `graft exec`). `graft status` reports
+such a graft as landed, with the branch and commit it landed on.
 
 Checkpoint a graft and go back to it; a rewind can itself be undone:
 
@@ -153,7 +158,9 @@ See overlapping work while agents work, not at merge time: `graft radar`
 lists grafts that changed the same file or the same function, type or
 export (tree-sitter: Rust, TypeScript, Python, Go), and with a `[radar]
 test` command it merges overlapping grafts in scratch checkouts and reports
-tests that fail only when combined (`graft init --radar` writes one for
+tests that fail only when combined. It also says what each live graft would
+touch — the paths it changed, with a count, every path with `--paths` — so a
+scan answers "what is each of them doing", not only "do any two collide" (`graft init --radar` writes one for
 Cargo, Go, npm/pnpm/yarn/bun and pytest projects). `graft radar --watch`
 keeps it current. Before integrating a batch, `graft radar --forecast a b c`
 merges the set onto the target's head in memory, in that order, and names
@@ -172,11 +179,58 @@ change rather than stopping the queue, and a deletion takes the files named
 after it (a Godot `.uid`, a Unity `.meta`) so no landed tree points at a file
 that is gone; both are reported in the landing's output. `graft queue` shows
 what landed and why anything stopped; `graft queue --prune` lists the
-requests that can never run again and removes them. `graft rebase b` brings
+requests that can never run again and removes them. A landing says what
+Root's checkout holds afterwards, and `--json` carries it as `checkout`:
+`current` (Root is at the landed commit), `uncommitted` (the landed paths sit
+in Root staged but in no commit) or `not_updated` (the landing moved a ref,
+not the checkout). `graft rebase b` brings
 a live graft up to date. A graft that has landed can be opened again for a
 review round: `graft reopen b` returns it to `live` on the branch it landed
 on, so the fix commits land on top of what already landed instead of needing
 a new graft ([ADR 0052](docs/decisions/0052-reopen-landed-graft.md)).
+Until it is reopened, `graft status b` and `graft ls` say it is landed, and
+the commands that would hand out its working tree refuse it
+([ADR 0057](docs/decisions/0057-a-landed-graft-is-not-a-workspace.md)).
+Its directory is still there, and an agent that keeps writing in it leaves
+work no commit holds: `graft prune b` names those files and refuses, offering
+`graft reopen b` to land them, until `graft prune b --discard` says to throw
+them away ([ADR 0060](docs/decisions/0060-prune-refuses-work-it-would-discard.md)).
+
+### Land a graft in one command
+
+`graft land` is the landing path to reach for:
+
+```sh
+graft land api                # integrate onto the checked-out branch, commit, push
+graft land api --no-push      # the same, stopping before the network
+graft land api --dry-run      # integrate and gate, change nothing
+```
+
+It lands into the branch Root has checked out — the same merge, test gate
+and commit as `graft integrate --update-checkout` — makes sure that branch
+holds the landing as a commit, and pushes it to the upstream the branch is
+configured to follow: no other remote, never with `--force`, never on a
+branch without an upstream. Each step is reported, so nobody has to guess
+whether the change is in a commit or on the remote:
+
+```text
+land api → main
+  1. integrate: api → main 4f2a1c9ab3de (2 commits)
+  2. commit: Root's main is at 4f2a1c9ab3de, nothing uncommitted
+  3. push: origin/main now at 4f2a1c9ab3de
+landed api on main; pushed to origin/main (4f2a1c9ab3de)
+```
+
+The commit step writes one only when the landing's files were left staged or
+modified in Root, and that commit holds exactly those files, so another
+thread's staged work is never swept into it. The failure paths are explicit
+too: a graft with nothing to land stops before anything is committed
+(`nothing_to_land`), a conflict leaves Root and the remote untouched, an
+already-landed graft is reported and pushed so re-running after a rejected
+push is the fix, and a refused push keeps the local commit and says to
+`git pull --rebase` in Root and land again (`push_rejected`).
+`graft integrate --commit` and `graft integrate --push` do the same, because
+that is what crews type ([ADR 0058](docs/decisions/0058-land-commits-and-pushes.md)).
 
 ### Adopt a workspace that already exists
 
@@ -197,7 +251,10 @@ object store), because that is what makes `status`, `diff` and `integrate`
 see its changes. It refuses a directory that is Root, is inside Root or
 `$GRAFT_HOME`, nests with another graft, or is a repository unrelated to
 Root, since its commits could not land. `graft prune` on an adopted graft
-removes the record and leaves the directory alone. Inside a confined
+removes the record and leaves the directory alone; when the directory holds
+unlanded work, prune names it first and asks for `--discard`, since
+forgetting the record would drop that work from the queue, radar and
+landing. Inside a confined
 `graft run`, a worktree of Root cannot commit (its git metadata lives in
 Root's `.git`), so commit with `graft exec` or use a directory graft wrote
 its own repository into. See

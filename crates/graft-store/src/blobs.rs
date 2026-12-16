@@ -102,9 +102,9 @@ impl BlobStore {
         Ok(tmp)
     }
 
-    /// Moves the complete file `tmp` into place as its blob.
-    fn install(&self, tmp: &Path, sync: bool) -> Result<BlobHash> {
-        let hash = hash_file(tmp).map_err(io_err("hashing", tmp))?;
+    /// Moves the complete file `tmp`, whose hash is `hash`, into place as
+    /// its blob.
+    fn install(&self, tmp: &Path, hash: BlobHash, sync: bool) -> Result<BlobHash> {
         let target = self.path(&hash);
         if target.is_file() {
             let _ = std::fs::remove_file(tmp);
@@ -132,14 +132,22 @@ impl BlobStore {
     /// filesystem can) and returns its hash. With `sync`, the blob is on
     /// disk before this returns.
     ///
+    /// The file is hashed first: a build that rewrites a file it already
+    /// stored, or writes the same bytes twice, then costs one read and no
+    /// copy at all.
+    ///
     /// # Errors
     ///
     /// I/O errors.
     pub fn put_file(&self, src: &Path, sync: bool) -> Result<BlobHash> {
+        let hash = hash_file(src).map_err(io_err("hashing", src))?;
+        if self.contains(&hash) {
+            return Ok(hash);
+        }
         let tmp = self.tmp_dir()?.join(tmp_name());
         // std::fs::copy clones on APFS and uses copy_file_range on Linux.
         std::fs::copy(src, &tmp).map_err(io_err("copying", src))?;
-        let stored = self.install(&tmp, sync);
+        let stored = self.install(&tmp, hash, sync);
         if stored.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }
@@ -158,7 +166,7 @@ impl BlobStore {
         }
         let tmp = self.tmp_dir()?.join(tmp_name());
         std::fs::write(&tmp, data).map_err(io_err("writing", &tmp))?;
-        let stored = self.install(&tmp, false);
+        let stored = self.install(&tmp, hash, false);
         if stored.is_err() {
             let _ = std::fs::remove_file(&tmp);
         }

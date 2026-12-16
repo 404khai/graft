@@ -940,6 +940,17 @@ impl Fixture {
         PathBuf::from(self.ok(&["path", name]).trim())
     }
 
+    /// Runs a graft command that must fail, returning its stderr.
+    fn fails(&self, args: &[&str]) -> String {
+        let o = self.cmd().args(args).output().unwrap();
+        assert!(
+            !o.status.success(),
+            "graft {args:?} succeeded: {}",
+            String::from_utf8_lossy(&o.stdout)
+        );
+        String::from_utf8(o.stderr).unwrap()
+    }
+
     fn rev(&self, r: &str) -> String {
         out(self.repo.path(), &["rev-parse", r]).trim().to_owned()
     }
@@ -2405,6 +2416,85 @@ fn reopen_lands_a_fix_round_as_new_commits() {
     f.assert_root_clean();
 }
 
+/// A landed graft keeps its mount and still looks like a checkout, but
+/// nothing done there is integrated again. `graft path` refuses it (so
+/// `cd "$(graft path NAME)"` cannot drop an agent into stale code),
+/// `graft status` reports where it landed instead of describing a live
+/// workspace, and `graft reopen` is named as the way on (GRAF-26, ADR 0057).
+#[test]
+fn a_landed_graft_is_refused_by_path_and_reported_as_landed() {
+    let f = Fixture::new("", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let dir = f.new_graft("sword-grip");
+    std::fs::write(dir.join("a.txt"), "a\nsharp\n").unwrap();
+    f.ok(&["integrate", "sword-grip", "--onto", "land"]);
+    let landed = f.rev("land");
+
+    // Nothing on stdout and a non-zero exit, so the trap cannot be cd'd
+    // into silently; the error says where it landed and how to continue.
+    for args in [
+        vec!["path", "sword-grip"],
+        vec!["path", "sword-grip", "--json"],
+    ] {
+        let refused = f.cmd().args(&args).output().unwrap();
+        assert!(!refused.status.success(), "graft {args:?} succeeded");
+        assert_eq!(String::from_utf8_lossy(&refused.stdout), "");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains("has landed"), "{stderr}");
+        assert!(stderr.contains("only live grafts can"), "{stderr}");
+        assert!(stderr.contains("`graft reopen sword-grip`"), "{stderr}");
+    }
+
+    // status says landed, where it landed and what it landed, and never
+    // presents the stale tree as a live workspace.
+    let status = f.ok(&["status", "sword-grip"]);
+    assert!(
+        status.contains(&format!("landed into land at {}", &landed[..7])),
+        "{status}"
+    );
+    assert!(status.contains("it is not live"), "{status}");
+    assert!(status.contains("`graft reopen sword-grip`"), "{status}");
+    assert!(status.contains("what it landed: 1 file"), "{status}");
+    assert!(status.contains("M a.txt"), "{status}");
+    assert!(!status.contains("working tree clean"), "{status}");
+
+    // The same fact in JSON, with the state word `graft ls --json` uses.
+    let v: serde_json::Value =
+        serde_json::from_str(&f.ok(&["status", "sword-grip", "--json"])).unwrap();
+    let g = &v["grafts"][0];
+    assert_eq!(g["state"], "integrated");
+    assert_eq!(g["landed"]["target"], "land");
+    assert_eq!(g["landed"]["commit"], landed);
+
+    // Running commands there is refused too, and points the same way.
+    let ran = f
+        .cmd()
+        .args(["run", "sword-grip", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!ran.status.success());
+    assert!(
+        String::from_utf8_lossy(&ran.stderr).contains("`graft reopen sword-grip`"),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let executed = f
+        .cmd()
+        .args(["exec", "sword-grip", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!executed.status.success());
+    assert!(
+        String::from_utf8_lossy(&executed.stderr).contains("`graft reopen sword-grip`"),
+        "{}",
+        String::from_utf8_lossy(&executed.stderr)
+    );
+
+    // Reopen is the supported way back: the path is handed out again.
+    f.ok(&["reopen", "sword-grip"]);
+    assert_eq!(f.ok(&["path", "sword-grip"]).trim(), dir.to_str().unwrap());
+    assert!(f.ok(&["status", "sword-grip"]).contains("(live)"));
+}
+
 /// Reopening after another graft landed brings the graft forward, so its
 /// next delta does not revert the other graft's work.
 #[test]
@@ -2485,4 +2575,126 @@ fn reopen_refuses_grafts_that_did_not_land() {
         "{}",
         String::from_utf8_lossy(&err.stderr)
     );
+}
+
+/// A landed graft keeps its stale working tree, so an agent that keeps
+/// writing there leaves work that is in no commit. Prune names it and
+/// refuses, and `--discard` is the explicit way to throw it away (GRAF-29,
+/// ADR 0060).
+#[test]
+fn prune_refuses_uncommitted_edits_in_a_landed_graft() {
+    let f = Fixture::new("", &[("a.txt", "a\n")]);
+    let dir = f.new_graft("w");
+    std::fs::write(dir.join("a.txt"), "a\nlanded\n").unwrap();
+    f.ok(&["integrate", "w", "--onto", "land"]);
+
+    std::fs::write(dir.join("a.txt"), "a\nlanded\npost\n").unwrap();
+    std::fs::write(dir.join("late.txt"), "late\n").unwrap();
+    let err = f.fails(&["prune", "w"]);
+    assert!(err.contains("has landed"), "{err}");
+    assert!(
+        err.contains("uncommitted changes it did not land: a.txt, late.txt"),
+        "{err}"
+    );
+    assert!(err.contains("`graft reopen w`"), "{err}");
+    assert!(err.contains("--discard"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("late.txt")).unwrap(),
+        "late\n",
+        "a refused prune touched the tree"
+    );
+    assert!(
+        f.ok(&["status", "w"]).contains("(integrated)"),
+        "a refused prune dropped the record"
+    );
+
+    let out = f.ok(&["prune", "w", "--discard"]);
+    assert!(out.starts_with("Pruned graft w"), "{out}");
+    assert!(!dir.exists());
+}
+
+/// A landed graft whose tree holds nothing beyond what landed prunes with no
+/// flag, even when its landing merged into a target another graft had moved.
+#[test]
+fn prune_prunes_a_landed_graft_that_holds_only_what_landed() {
+    let f = Fixture::new("", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let a = f.new_graft("a");
+    std::fs::write(a.join("a.txt"), "a\nfrom a\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    let b = f.new_graft("b");
+    std::fs::write(b.join("b.txt"), "b\nfrom b\n").unwrap();
+    f.ok(&["integrate", "b", "--onto", "land"]);
+
+    // b landed as a merge of its own commit, which Root never took; that is
+    // not lost work.
+    let out = f.ok(&["prune", "b"]);
+    assert!(out.starts_with("Pruned graft b"), "{out}");
+    f.ok(&["prune", "a"]);
+}
+
+/// A commit made in a landed graft's stale tree is in no other branch, so
+/// prune refuses it too.
+#[test]
+fn prune_refuses_commits_made_in_a_landed_graft() {
+    let f = Fixture::new("", &[("a.txt", "a\n")]);
+    let dir = f.new_graft("late");
+    std::fs::write(dir.join("a.txt"), "a\nlanded\n").unwrap();
+    git(&dir, &["commit", "-qam", "landed"]);
+    f.ok(&["integrate", "late", "--onto", "land"]);
+
+    std::fs::write(dir.join("a.txt"), "a\nlanded\nmore\n").unwrap();
+    git(&dir, &["commit", "-qam", "after landing"]);
+    let err = f.fails(&["prune", "late"]);
+    assert!(err.contains("1 commit made since it landed"), "{err}");
+    assert!(err.contains("--discard"), "{err}");
+
+    f.ok(&["prune", "late", "--force"]);
+    assert!(!dir.exists());
+}
+
+/// The trap after a review round: reopening a landed graft so it holds
+/// uncommitted work, then pruning, must refuse until that work lands or is
+/// discarded explicitly.
+#[test]
+fn prune_after_reopen_is_refused_until_it_lands_again() {
+    let f = Fixture::new("", &[("a.txt", "a\n")]);
+    let dir = f.new_graft("fix");
+    std::fs::write(dir.join("a.txt"), "a\nfirst\n").unwrap();
+    git(&dir, &["commit", "-qam", "first"]);
+    f.ok(&["integrate", "fix", "--onto", "land"]);
+
+    std::fs::write(dir.join("a.txt"), "a\nfirst\nreview\n").unwrap();
+    f.ok(&["reopen", "fix"]);
+    let err = f.fails(&["prune", "fix"]);
+    assert!(err.contains("would lose") && err.contains("a.txt"), "{err}");
+
+    // Landing it commits the edit that was still in the tree, so pruning it
+    // afterwards is allowed with no flag.
+    f.ok(&["integrate", "fix", "--onto", "land"]);
+    let out = f.ok(&["prune", "fix"]);
+    assert!(out.starts_with("Pruned graft fix"), "{out}");
+}
+
+/// `graft queue --prune` can drop the request that recorded a landing. A
+/// landed graft is still judged against what it landed (its own HEAD, which
+/// no landing moves), so a tree holding only that prunes and later edits are
+/// still refused (GRAF-29, ADR 0060).
+#[test]
+fn prune_of_a_landed_graft_whose_queue_request_is_gone() {
+    let f = Fixture::new("", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let clean = f.new_graft("clean");
+    std::fs::write(clean.join("a.txt"), "a\nlanded\n").unwrap();
+    git(&clean, &["commit", "-qam", "landed"]);
+    f.ok(&["integrate", "clean", "--onto", "land"]);
+    let dirty = f.new_graft("dirty");
+    std::fs::write(dirty.join("b.txt"), "b\nlanded\n").unwrap();
+    git(&dirty, &["commit", "-qam", "landed"]);
+    f.ok(&["integrate", "dirty", "--onto", "land"]);
+    f.ok(&["queue", "--prune", "--all"]);
+
+    f.ok(&["prune", "clean"]);
+
+    std::fs::write(dirty.join("b.txt"), "b\nlanded\nlater\n").unwrap();
+    let err = f.fails(&["prune", "dirty"]);
+    assert!(err.contains("has landed") && err.contains("b.txt"), "{err}");
 }

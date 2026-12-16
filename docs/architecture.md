@@ -44,6 +44,7 @@ or a new merge algorithm.
 | Layer cache | Layers keyed by the hash of their inputs | `LayerCache` |
 | Prune | Remove a graft and release its references | `graft prune` |
 | Integrate | Merge a graft's delta into Root through the queue | `graft integrate` |
+| Land | Integrate onto the checked-out branch, commit and push it | `graft land` |
 | Bud | Fork a graft in constant time | `graft bud` |
 | Ring | Named checkpoint of a graft's delta | `graft ring` |
 | Radar | Overlap and conflict view across live grafts | `graft radar` |

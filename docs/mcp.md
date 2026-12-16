@@ -26,7 +26,7 @@ object ([ADR 0025](decisions/0025-mcp-errors-for-agents.md)):
 | `not_found` | No such graft (or ring). |
 | `layer_build_failed` | A `graft.toml` layer build failed; nothing was created. `message` ends with the build's output. |
 | `backend_unsupported` | The graft's backend cannot do this (bud, ring and rewind need a virtual graft). |
-| `work_would_be_lost` | `graft_prune` without `force` on a graft with work neither Root nor any branch has. |
+| `work_would_be_lost` | `graft_prune` without `force` on a graft with work neither Root nor any branch has: uncommitted changes (including edits made in a landed graft's stale tree), or commits Root does not have. |
 | `checkout_would_fall_behind` | `graft_integrate` onto the branch Root has checked out, without `update_checkout: true` (a dry run reports it too). |
 | `root_not_clean` | `update_checkout` without `allow_dirty`, and Root has changes to tracked files. |
 | `root_dirty_overlap` | `allow_dirty`, but some of Root's uncommitted changes are files this integration lands; the paths are named and nothing is overwritten. |
@@ -106,7 +106,7 @@ List grafts as JSON {root, version, grafts: [...]}, one object per graft, all ch
 
 ### `graft_path`
 
-The absolute path of a graft's working tree, as JSON {name, path}. Run shell commands there (it may contain spaces, so quote it). (read-only)
+The absolute path of a graft's working tree, as JSON {name, path}. Run shell commands there (it may contain spaces, so quote it). Refused with code graft_not_live for a graft that is not live: a landed graft keeps its mount but nothing done there is integrated again, so the error names where it landed and points at graft_reopen, which makes it live again for a fix round. (read-only)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
@@ -145,7 +145,7 @@ Show, turn on or turn off Graft's anonymous usage telemetry. It is off unless th
 
 ### `graft_status`
 
-Show what changed in a graft since its base, as JSON {root, version, grafts: [...]}, each with its changes ({kind: A|M|D|..., path}). Without name, every graft. (read-only)
+Show what changed in a graft since its base, as JSON {root, version, grafts: [...]}, each with its changes ({kind: A|M|D|..., path}) and, for a graft that has landed, landed {target, commit, at} naming where its delta went and what it landed. A landed graft is reported as landed, not as a live workspace. Without name, every graft. (read-only)
 
 List and status report `base` (effective published ancestry) and
 `recorded_base` (the unchanged creation/rebase base). Status also reports
@@ -224,7 +224,7 @@ Restore a graft's changes to a ring made with graft_ring (on a reflink graft: it
 
 ### `graft_radar`
 
-Overlaps between live grafts, as JSON: same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour). With forecast: true, instead merge a set of grafts onto the target's head in memory, in the order given, and report every file whose changes two of them (or Root and one of them) would have to resolve by hand before integrate: JSON {target, order, conflicts, overlaps, notes}. To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all). (read-only)
+Overlaps between live grafts, as JSON {overlaps, work, notes}: overlaps are the same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour); work lists what each live graft would touch ({name, base, changed, paths}, every path), so you can see each graft's work and not only whether two of them collide. With forecast: true, instead merge a set of grafts onto the target's head in memory, in the order given, and report every file whose changes two of them (or Root and one of them) would have to resolve by hand before integrate: JSON {target, order, conflicts, overlaps, notes}. To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all). (read-only)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
@@ -272,10 +272,10 @@ Return a landed graft to live, moved onto the branch it landed on, so a review r
 
 ### `graft_prune`
 
-Remove a graft. Refuses if work would be lost (code work_would_be_lost); work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}. (destructive)
+Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes in its working tree that are in no commit, including a landed graft's stale tree (since it landed, only what it holds beyond the landed commit counts), and commits Root does not have. Work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}. (destructive)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `confirm` | boolean | no | Required (true) with force. |
-| `force` | boolean | no | Discard uncommitted or unintegrated work. |
+| `force` | boolean | no | Discard that work (the CLI also takes `--discard`). |
 | `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |

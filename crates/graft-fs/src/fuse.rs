@@ -14,9 +14,9 @@ use std::time::{Duration, SystemTime};
 
 use fuser::{
     AccessFlags, Config, Errno as FuseErrno, FileAttr, FileHandle, FileType, Filesystem,
-    FopenFlags, Generation, INodeNo, LockOwner, MountOption, OpenFlags, RenameFlags, ReplyAttr,
-    ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs,
-    ReplyWrite, ReplyXattr, Request, TimeOrNow, WriteFlags,
+    FopenFlags, Generation, INodeNo, InitFlags, KernelConfig, LockOwner, MountOption, OpenFlags,
+    RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyDirectoryPlus, ReplyEmpty,
+    ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, ReplyXattr, Request, TimeOrNow, WriteFlags,
 };
 
 use crate::stats::{self, FsOp};
@@ -28,6 +28,49 @@ use crate::write::{OpenMode, SetAttr};
 /// graft arrives through this mount, so the kernel's caches stay coherent
 /// (ADR 0008).
 const TTL: Duration = Duration::from_secs(60);
+
+/// The largest single read or write the kernel may send, when it allows it
+/// (ADR 0059). Bigger requests amortise one round trip over more bytes.
+const MAX_WRITE: u32 = 1 << 20;
+
+/// Requests the kernel may have in flight beyond the callers waiting on
+/// them, so read-ahead and writes from parallel threads keep graftd busy.
+const MAX_BACKGROUND: u16 = 64;
+
+/// Negotiated in `init` before any other call.
+fn negotiate(config: &mut KernelConfig, writable: bool) {
+    for cap in [
+        // One reply per directory entry: name, inode and `stat` together,
+        // which is what `ls -R`, `find` and `rg` otherwise spend two
+        // round trips per file asking for.
+        InitFlags::FUSE_DO_READDIRPLUS,
+        // Let the kernel ask for attributes only when the caller wants them:
+        // a walk that reads names alone (`find`) then costs one request per
+        // directory page instead of an inode per entry.
+        InitFlags::FUSE_READDIRPLUS_AUTO,
+        // Lookups and directory reads from different threads must not
+        // serialise: `cargo` and `rg` walk a tree in parallel.
+        InitFlags::FUSE_PARALLEL_DIROPS,
+        // A symlink's target cannot change while a graft's base is pinned.
+        InitFlags::FUSE_CACHE_SYMLINKS,
+        // Overlapping reads and writes go to the device without waiting.
+        InitFlags::FUSE_ASYNC_DIO,
+        // An `O_TRUNC` open arrives as the open it is, instead of as a
+        // separate `setattr` that journals an empty file before the bytes
+        // that replace it (ADR 0059).
+        InitFlags::FUSE_ATOMIC_O_TRUNC,
+    ] {
+        // `Err` only means this kernel is too old for that one capability.
+        let _ = config.add_capabilities(cap);
+    }
+    if writable {
+        let _ = config.add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE);
+    }
+    // The kernel caps `max_write` by its own `max_pages`, so ask for the
+    // largest it will take and let the negotiation settle the rest.
+    let _ = config.set_max_write(MAX_WRITE);
+    let _ = config.set_max_background(MAX_BACKGROUND);
+}
 
 fn errno(e: Errno) -> FuseErrno {
     FuseErrno::from_i32(e.0)
@@ -87,6 +130,11 @@ struct FuseFs {
 }
 
 impl Filesystem for FuseFs {
+    fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
+        negotiate(config, self.view.is_writable());
+        Ok(())
+    }
+
     fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
         entry(
             reply,
@@ -299,6 +347,9 @@ impl Filesystem for FuseFs {
         _lock_owner: LockOwner,
         reply: ReplyEmpty,
     ) {
+        // The kernel waits for this reply when a file is closed, so the
+        // file is journaled before `close` returns; `release` follows and
+        // retires the staging file without storing anything again.
         empty(reply, stats::timed(FsOp::Flush, || self.view.flush(fh.0)));
     }
 
@@ -367,6 +418,78 @@ impl Filesystem for FuseFs {
             if reply.add(INodeNo(entry_ino), i as u64 + 1, kind, name) {
                 break;
             }
+        }
+        reply.ok();
+    }
+
+    fn readdirplus(
+        &self,
+        _req: &Request,
+        ino: INodeNo,
+        fh: FileHandle,
+        offset: u64,
+        mut reply: ReplyDirectoryPlus,
+    ) {
+        let len = match stats::timed(FsOp::ReaddirPlus, || self.view.dir_len(fh.0)) {
+            Ok(len) => len,
+            Err(e) => {
+                reply.error(errno(e));
+                return;
+            }
+        };
+        let parent = self.view.parent(ino.0).unwrap_or(ino.0);
+        // Offsets count `.` and `..` before the listing's own entries, as
+        // `readdir` does; the offset passed back is always the next index.
+        let mut i = usize::try_from(offset).unwrap_or(usize::MAX);
+        if i < 2 {
+            for (dot_ino, name) in [(ino.0, "."), (parent, "..")] {
+                if i >= 2 {
+                    break;
+                }
+                match self.view.getattr(dot_ino) {
+                    Ok(a) => {
+                        if reply.add(
+                            INodeNo(dot_ino),
+                            i as u64 + 1,
+                            name,
+                            &TTL,
+                            &file_attr(&a),
+                            Generation(0),
+                        ) {
+                            reply.ok();
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        reply.error(errno(e));
+                        return;
+                    }
+                }
+                i += 1;
+            }
+        }
+        let mut e = i - 2;
+        while e < len {
+            let (entry, attr) =
+                match stats::timed(FsOp::ReaddirPlus, || self.view.dir_entry_plus(fh.0, e)) {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        reply.error(errno(e));
+                        return;
+                    }
+                };
+            if reply.add(
+                INodeNo(entry.ino),
+                i as u64 + 1,
+                &entry.name,
+                &TTL,
+                &file_attr(&attr),
+                Generation(0),
+            ) {
+                break;
+            }
+            i += 1;
+            e += 1;
         }
         reply.ok();
     }
@@ -443,15 +566,11 @@ impl Filesystem for FuseFs {
         _size: u32,
         reply: ReplyXattr,
     ) {
-        reply.error(FuseErrno::from_i32(libc::ENODATA));
+        reply.error(FuseErrno::from_i32(libc::ENOTSUP));
     }
 
-    fn listxattr(&self, _req: &Request, _ino: INodeNo, size: u32, reply: ReplyXattr) {
-        if size == 0 {
-            reply.size(0);
-        } else {
-            reply.data(&[]);
-        }
+    fn listxattr(&self, _req: &Request, _ino: INodeNo, _size: u32, reply: ReplyXattr) {
+        reply.error(FuseErrno::from_i32(libc::ENOTSUP));
     }
 
     fn access(&self, _req: &Request, ino: INodeNo, mask: AccessFlags, reply: ReplyEmpty) {
@@ -566,7 +685,10 @@ pub(crate) fn mount(view: Arc<GraftView>, path: &Path) -> io::Result<Mounted> {
         MountOption::FSName("graft".to_owned()),
         MountOption::Subtype("graft".to_owned()),
     ];
-    config.n_threads = Some(4);
+    // One thread per core, each with its own descriptor so a request never
+    // waits behind another thread's.
+    config.n_threads = Some(std::thread::available_parallelism().map_or(4, |n| n.get().max(4)));
+    config.clone_fd = true;
     let fs = FuseFs {
         view: Arc::clone(&view),
     };

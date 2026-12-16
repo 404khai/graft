@@ -93,7 +93,7 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_path",
             "Locate a graft",
-            "The absolute path of a graft's working tree, as JSON {name, path}. Run shell commands there (it may contain spaces, so quote it).",
+            "The absolute path of a graft's working tree, as JSON {name, path}. Run shell commands there (it may contain spaces, so quote it). Refused with code graft_not_live for a graft that is not live: a landed graft keeps its mount but nothing done there is integrated again, so the error names where it landed and points at graft_reopen, which makes it live again for a fix round.",
             json!({
                 "type": "object",
                 "properties": {"name": {"type": "string", "description": NAME}},
@@ -154,7 +154,7 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_status",
             "Show a graft's changes",
-            "Show what changed in a graft since its base, as JSON {root, version, grafts: [...]}, each with its changes ({kind: A|M|D|..., path}). Without name, every graft.",
+            "Show what changed in a graft since its base, as JSON {root, version, grafts: [...]}, each with its changes ({kind: A|M|D|..., path}) and, for a graft that has landed, landed {target, commit, at} naming where its delta went and what it landed. A landed graft is reported as landed, not as a live workspace. Without name, every graft.",
             json!({
                 "type": "object",
                 "properties": {"name": {"type": "string", "description": NAME}},
@@ -244,7 +244,7 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_radar",
             "Find overlapping work",
-            "Overlaps between live grafts, as JSON: same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour). With forecast: true, instead merge a set of grafts onto the target's head in memory, in the order given, and report every file whose changes two of them (or Root and one of them) would have to resolve by hand before integrate: JSON {target, order, conflicts, overlaps, notes}. To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all).",
+            "Overlaps between live grafts, as JSON {overlaps, work, notes}: overlaps are the same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour); work lists what each live graft would touch ({name, base, changed, paths}, every path), so you can see each graft's work and not only whether two of them collide. With forecast: true, instead merge a set of grafts onto the target's head in memory, in the order given, and report every file whose changes two of them (or Root and one of them) would have to resolve by hand before integrate: JSON {target, order, conflicts, overlaps, notes}. To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all).",
             json!({
                 "type": "object",
                 "properties": {
@@ -332,12 +332,12 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_prune",
             "Remove a graft",
-            "Remove a graft. Refuses if work would be lost (code work_would_be_lost); work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}.",
+            "Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes in its working tree that are in no commit, including a landed graft's stale tree (it landed, so only what it holds beyond the landed commit counts), and commits Root does not have. Work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}.",
             json!({
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": NAME},
-                    "force": {"type": "boolean", "description": "Discard uncommitted or unintegrated work."},
+                    "force": {"type": "boolean", "description": "Discard that work (the CLI also takes --discard)."},
                     "confirm": {"type": "boolean", "description": "Required (true) with force."}
                 },
                 "required": ["name"],
