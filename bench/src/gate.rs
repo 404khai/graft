@@ -281,6 +281,7 @@ mod tests {
     fn s(median: f64, spread: f64) -> Stat {
         Stat {
             median,
+            p95: median,
             spread,
             runs: 3,
         }
@@ -348,6 +349,7 @@ mod tests {
             workload: "git-status".into(),
             outcome: Ok(workloads::Samples {
                 median_s: median,
+                p95_s: median,
                 min_s: median,
                 max_s: median,
                 count: 5,
