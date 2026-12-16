@@ -98,6 +98,15 @@ Inside the checkout path:
   lock file through a hasher and committed, instead of being serialised to a
   buffer and decoded back into a `File` that only the virtual backend uses.
 
+### Decision: deferred install rejected, 2026-12-16
+
+Grafter ruled on the open question in favour of the current behaviour: a graft
+is complete when `graft new` returns. The install stays in-band. The fair
+comparison prices deferring it at about 11 MB and 0.30 s on the first agent,
+and that is not worth an agent meeting a half-provisioned tree — one that runs
+`npm test` in its own shell, as an agent given the path by `graft path` or by
+`graft_new` over MCP does. Option 1 stays rejected, not deferred.
+
 ## Consequences
 
 - Creation's peak memory at 100 000 files drops from 102 MB to 66 MB (36%),
