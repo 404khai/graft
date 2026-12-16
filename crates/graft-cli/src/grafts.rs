@@ -1828,7 +1828,7 @@ fn would_lose(name: &GraftName, why: &str, record: &GraftRecord) -> anyhow::Erro
 }
 
 /// Refuses to remove `dir` while a process is working inside it, naming the
-/// processes (ADR 0073). `skip` holds pids that serve the directory rather
+/// processes (ADR 0074). `skip` holds pids that serve the directory rather
 /// than work in it (graftd, for a virtual graft).
 fn refuse_if_in_use(
     name: &GraftName,
@@ -2062,7 +2062,7 @@ pub(crate) fn prune(args: &PruneArgs, env: &Environment) -> anyhow::Result<Outpu
     let mut out = Output::default();
     // A process working in the tree loses the files under it. An adopted
     // graft's directory is not graft's to delete, so nothing is taken from
-    // it (ADR 0073).
+    // it (ADR 0074).
     if !args.discard
         && record.state != GraftState::Pruned
         && record.workdir.is_none()
@@ -2261,7 +2261,7 @@ fn prune_virtual(
     if record.state != GraftState::Pruned && !force {
         let mount = ctx.backend.path(name);
         // graftd serves the mount and holds it open; it is not a process
-        // working in the graft (ADR 0073).
+        // working in the graft (ADR 0074).
         let serving: Vec<u32> = client.ping().map(|p| vec![p.pid]).unwrap_or_default();
         if mount.is_dir() {
             refuse_if_in_use(name, &mount, &serving, &mut out)?;

@@ -120,7 +120,7 @@ Tests: `prune_refuses_uncommitted_edits_in_a_landed_graft`,
 `prune_refuses_to_forget_a_landed_adopted_tree_with_later_work`,
 `prune_refuses_writes_made_to_a_landed_graft` (virtual).
 
-Prune in use (GRAF-40, ADR 0073): prune also refuses while a process is
+Prune in use (GRAF-40, ADR 0074): prune also refuses while a process is
 working in the tree it would delete — its working directory, executable or an
 open file is inside — with code `graft_in_use`, naming each pid, command and
 path, and taking `--discard` as the override. Linux reads
