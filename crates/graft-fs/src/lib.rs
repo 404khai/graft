@@ -93,7 +93,7 @@ pub use reflink::{REFLINK_MECHANISM, probe_reflink};
 ///
 /// Never today; the signature leaves room for a per-backend flush that can
 /// fail (a future `FSKit` or `ProjFS` backend).
-pub const fn settle_client_writes(kind: graft_core::BackendKind) -> io::Result<()> {
+pub fn settle_client_writes(kind: graft_core::BackendKind) -> io::Result<()> {
     #[cfg(target_os = "macos")]
     if matches!(kind, graft_core::BackendKind::Nfs) {
         sys::sync_filesystems();
