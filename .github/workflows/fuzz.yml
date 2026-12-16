@@ -13,6 +13,12 @@ on:
         description: Seconds per target per round
         default: "17640"
 
+concurrency:
+  # A fuzz round carries a corpus forward, so a second trigger waits for the
+  # round in flight instead of cancelling it.
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
