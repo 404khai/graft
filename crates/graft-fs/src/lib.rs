@@ -24,6 +24,24 @@
 
 #![deny(unsafe_code)]
 
+use std::sync::OnceLock;
+
+/// Whether a virtual graft may serve an unchanged file from Root's working
+/// tree instead of from Root's object store (ADR 0057). On unless
+/// `GRAFT_FS_BACKING=off`, which serves every file from the object store.
+#[must_use]
+pub fn backing_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        !std::env::var_os("GRAFT_FS_BACKING").is_some_and(|v| {
+            matches!(
+                v.to_string_lossy().to_lowercase().as_str(),
+                "off" | "0" | "false" | "no"
+            )
+        })
+    })
+}
+
 mod backend;
 mod capabilities;
 mod changes;

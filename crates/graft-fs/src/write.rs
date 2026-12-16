@@ -23,7 +23,8 @@ use graft_store::{Journaled, Staged, StagedChange};
 
 use crate::lower::{Contents, child, eio, lock};
 use crate::view::{
-    Attr, DirEntry, Errno, GraftView, Handle, Ino, Src, StagedFile, ViewError, Writer, read_from,
+    Attr, DirEntry, DirListing, Errno, GraftView, Handle, Ino, Src, StagedFile, ViewError, Writer,
+    read_from,
 };
 
 /// An inode about to lose its path: its last attributes if it is open, and
@@ -454,8 +455,15 @@ impl GraftView {
     ///
     /// As for [`GraftView::readdir`].
     pub fn opendir(&self, ino: Ino) -> Result<u64, Errno> {
-        let entries = self.readdir(ino)?;
-        Ok(self.add_handle(ino, Src::Dir(entries), false))
+        let listing = self.list_dir(ino)?;
+        Ok(self.add_handle(ino, Src::Dir(listing), false))
+    }
+
+    fn listing(&self, fh: u64) -> Result<Arc<DirListing>, Errno> {
+        match &self.handle(fh)?.src {
+            Src::Dir(listing) => Ok(Arc::clone(listing)),
+            _ => Err(Errno::ENOTDIR),
+        }
     }
 
     /// The entries snapshotted by [`GraftView::opendir`].
@@ -464,10 +472,30 @@ impl GraftView {
     ///
     /// `EBADF` for an unknown handle, `ENOTDIR` for a file handle.
     pub fn dir_entries(&self, fh: u64) -> Result<Vec<DirEntry>, Errno> {
-        match &self.handle(fh)?.src {
-            Src::Dir(e) => Ok(e.clone()),
-            _ => Err(Errno::ENOTDIR),
-        }
+        let listing = self.listing(fh)?;
+        Ok(listing.entries().cloned().collect())
+    }
+
+    /// How many entries the directory handle `fh` has.
+    ///
+    /// # Errors
+    ///
+    /// `EBADF` for an unknown handle, `ENOTDIR` for a file handle.
+    pub fn dir_len(&self, fh: u64) -> Result<usize, Errno> {
+        Ok(self.listing(fh)?.len())
+    }
+
+    /// Entry `i` of directory handle `fh` with its attributes, computed on
+    /// first use (a `readdirplus` reply needs `stat` data; a plain
+    /// `readdir` does not).
+    ///
+    /// # Errors
+    ///
+    /// `EBADF`, `ENOTDIR`, `ENOENT` past the last entry, plus attribute
+    /// errors.
+    pub fn dir_entry_plus(&self, fh: u64, i: usize) -> Result<(DirEntry, Attr), Errno> {
+        let listing = self.listing(fh)?;
+        Ok((Self::entry_at(&listing, i)?, self.attr_of(&listing, i)?))
     }
 
     /// Reads through handle `fh`. A file another handle has open for
@@ -933,20 +961,33 @@ impl GraftView {
             )?;
         }
         if let Some(t) = set.mtime {
-            // Journal pending writes first, so they do not override the
-            // time being set.
-            if let Some(s) = lock(&self.staged).get(&ino).cloned() {
-                self.finalize(&mut w, ino, &s, false, false)?;
+            let pending = lock(&self.staged)
+                .get(&ino)
+                .cloned()
+                .filter(|s| s.dirty.load(Ordering::Acquire));
+            if let Some(s) = pending {
+                // The kernel stamps the time of a file it has just written.
+                // The write that is about to be journaled records the file's
+                // time when it lands, so journaling the time as well would
+                // read and store the same file twice. The staging file takes
+                // the time instead, for a reader that looks before the close.
+                if let Err(e) = s.file.set_modified(t) {
+                    tracing::debug!(error = %e, "could not set a staging file's time");
+                }
+            } else {
+                if let Some(s) = lock(&self.staged).get(&ino).cloned() {
+                    self.finalize(&mut w, ino, &s, false, false)?;
+                }
+                self.commit(
+                    &mut w,
+                    &Op::Touch {
+                        path: path.clone(),
+                        mtime: millis(t),
+                    },
+                    &[],
+                    false,
+                )?;
             }
-            self.commit(
-                &mut w,
-                &Op::Touch {
-                    path: path.clone(),
-                    mtime: millis(t),
-                },
-                &[],
-                false,
-            )?;
         }
         drop(w);
         self.attr_at(ino, &path)

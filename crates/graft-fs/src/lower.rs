@@ -19,6 +19,10 @@ use crate::view::{Errno, LayerMount};
 /// Default budget for cached file contents.
 pub const DEFAULT_CACHE_BYTES: usize = 64 << 20;
 
+/// How many working-tree files may be remembered as matching their blob
+/// before the table is dropped (ADR 0057).
+const MAX_VERIFIED: usize = 1 << 17;
+
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -126,6 +130,39 @@ pub(crate) enum Contents {
     File(PathBuf),
 }
 
+/// A working-tree file's identity, as `stat` reports it. A file whose
+/// identity is unchanged still holds what it held when it was hashed, so a
+/// verified backing file need not be hashed again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Signature {
+    dev: u64,
+    ino: u64,
+    size: u64,
+    mtime: (i64, i64),
+    ctime: (i64, i64),
+}
+
+impl Signature {
+    #[cfg(unix)]
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            size: meta.size(),
+            mtime: (meta.mtime(), meta.mtime_nsec()),
+            ctime: (meta.ctime(), meta.ctime_nsec()),
+        }
+    }
+}
+
+/// What hashing a working-tree file against a lower blob concluded.
+#[derive(Debug, Clone, Copy)]
+struct Verified {
+    sig: Signature,
+    same: bool,
+}
+
 /// The lower tree.
 #[derive(Debug)]
 pub(crate) struct LowerTree {
@@ -139,6 +176,13 @@ pub(crate) struct LowerTree {
     filter: OnceLock<Result<Filter, String>>,
     /// Mask applied to modes of git entries, as `git checkout` does.
     umask: u32,
+    /// Whether a lower file may be served from Root's working tree when that
+    /// file has been proven to hold the blob's contents (ADR 0057).
+    backing: bool,
+    /// Root's working tree, the source of backing files.
+    workdir: Option<PathBuf>,
+    /// Files hashed against a lower blob, and what the result was.
+    verified: Mutex<HashMap<RelPath, Verified>>,
 }
 
 /// The mode `git checkout` gives an entry: git stores only the executable
@@ -156,6 +200,7 @@ fn bytes_of(name: &std::ffi::OsStr) -> Vec<u8> {
 impl LowerTree {
     pub(crate) fn new(objects: ObjectStore, tree: ObjectHash, layers: Vec<LayerMount>) -> Self {
         let root_scope = objects.attributes_configured();
+        let objects_workdir = objects.workdir().to_owned();
         Self {
             objects,
             tree,
@@ -166,6 +211,9 @@ impl LowerTree {
             sizes: Mutex::new(HashMap::new()),
             filter: OnceLock::new(),
             umask: crate::sys::process_umask(),
+            backing: crate::backing_enabled(),
+            workdir: Some(objects_workdir),
+            verified: Mutex::new(HashMap::new()),
         }
     }
 
@@ -370,10 +418,71 @@ impl LowerTree {
         Ok(data)
     }
 
+    /// The file in Root's working tree that holds `path`'s blob contents, if
+    /// there is one and it has been proven to hold exactly them.
+    ///
+    /// A checkout of the base tree and Root's working tree hold the same
+    /// bytes for a file that Root has not touched, so serving that file
+    /// costs no decompression and shares the page cache Root already filled.
+    /// The proof is the blob's own id: the file is hashed once (git's blob
+    /// hash, over the bytes on disk) and the answer is kept with the file's
+    /// `stat`, so it is only ever trusted while that identity holds. A file
+    /// whose bytes are converted by git attributes is never used, because
+    /// what it holds is not what the blob holds.
+    #[cfg(unix)]
+    fn backing_file(&self, path: &[u8], id: ObjectHash, filtered: bool) -> Option<PathBuf> {
+        if !self.backing || filtered {
+            return None;
+        }
+        let real = self
+            .workdir
+            .as_ref()?
+            .join(graft_core::path_from_bytes(path.to_vec()));
+        let meta = std::fs::symlink_metadata(&real).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        let sig = Signature::of(&meta);
+        if let Some(known) = lock(&self.verified).get(path)
+            && known.sig == sig
+        {
+            return known.same.then_some(real);
+        }
+        let same = match self.objects.hash_file(&real) {
+            Ok(hash) => hash == id,
+            Err(e) => {
+                tracing::debug!(path = %String::from_utf8_lossy(path), error = %e, "cannot hash a working-tree file");
+                false
+            }
+        };
+        let mut verified = lock(&self.verified);
+        if verified.len() >= MAX_VERIFIED {
+            // A proof is worth one hash to remake, so the table is dropped
+            // whole rather than tracked: a Root with more files than this
+            // pays a re-hash, never unbounded memory.
+            verified.clear();
+        }
+        verified.insert(path.to_vec(), Verified { sig, same });
+        drop(verified);
+        crate::stats::backing(same);
+        if same {
+            tracing::debug!(path = %String::from_utf8_lossy(path), "serving a lower file from Root's working tree");
+        }
+        same.then_some(real)
+    }
+
+    #[cfg(not(unix))]
+    fn backing_file(&self, _path: &[u8], _id: ObjectHash, _filtered: bool) -> Option<PathBuf> {
+        None
+    }
+
     /// The contents of the lower file at `path`.
     pub(crate) fn contents(&self, path: &[u8]) -> Result<Contents, Errno> {
         match self.entry(path)?.ok_or(Errno::ENOENT)?.source {
             Source::Git { kind, id, filtered } => {
+                if let Some(real) = self.backing_file(path, id, filtered) {
+                    return Ok(Contents::File(real));
+                }
                 Ok(Contents::Bytes(self.git_bytes(path, kind, id, filtered)?))
             }
             Source::Real(p) => Ok(Contents::File(p)),
@@ -388,6 +497,9 @@ impl LowerTree {
         }
         let size = match self.entry(path)?.ok_or(Errno::ENOENT)?.source {
             Source::Git { kind, id, filtered } => {
+                // Sizes come from the object store even for a backed file:
+                // its bytes are the blob's, and hashing it here would cost
+                // every directory listing the proof it only needs on open.
                 if filtered && kind != EntryKind::Symlink {
                     self.git_bytes(path, kind, id, filtered)?.len() as u64
                 } else {
