@@ -1432,7 +1432,7 @@ struct BayState {
 /// it (proportional to what moved) or, when the target has not moved and no
 /// gate ran, not touch it at all. Anything else about its state is
 /// untrusted: a bay that ran a gate, a resolver or a failed attempt is
-/// cleaned first (ADR 0058).
+/// cleaned first (ADR 0063).
 struct Scratch {
     backend: ReflinkBackend,
     name: GraftName,

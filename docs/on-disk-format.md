@@ -53,7 +53,7 @@ $GRAFT_HOME/
         ├── integrate/          mode 0700, Integrate's checkouts (ADR 0017)
         │   └── landing-bay/    (v22) the landing bay: the one checkout
         │                       landings merge into, reset between them and
-        │                       kept at the target's head (ADR 0058); its
+        │                       kept at the target's head (ADR 0063); its
         │                       .git/GRAFT_BAY holds the commit it is at
         │                       and `clean` or `dirty`
         │                       Other entries are scratch checkouts of one
@@ -119,7 +119,7 @@ Entries in `roots/` whose name is not a valid Root ID, or that contain no
 | 19 | Adds `fs.copy_warning` to `config.toml` and `copy-fallback` (UTF-8 text, the copy reason last warned about) to each Root's directory (ADR 0044) | None: additive; a Root without the file warns once more, and older binaries ignore it |
 | 20 | Adds `tmp/scratch-<pid>-<nanos>/`, the writable home of one gate, resolver, Radar, layer build or blueprint setup run (ADR 0053, ADR 0055) | None: additive and transient; one left by a killed process is small and never read back |
 | 21 | Schema v11: `grafts.workdir`, the directory an adopted graft lives in (ADR 0051); a graft with no `workdir` keeps its working tree under `mounts/` | Schema v10 → v11 runs automatically on open; one nullable column added |
-| 22 | `integrate/landing-bay/` and its `GRAFT_BAY` state file: the checkout landings reuse instead of making one per request (ADR 0058); landings no longer create `refs/graft/integrating/<graft-id>` in Root | None: additive and transient; an older binary sees an extra directory under `integrate/` and ignores it, and a bay it finds is reset by the newer one |
+| 22 | `integrate/landing-bay/` and its `GRAFT_BAY` state file: the checkout landings reuse instead of making one per request (ADR 0063); landings no longer create `refs/graft/integrating/<graft-id>` in Root | None: additive and transient; an older binary sees an extra directory under `integrate/` and ignores it, and a bay it finds is reset by the newer one |
 
 ## `config.toml`
 
@@ -532,7 +532,7 @@ and refuses it if it is a symlink, is owned by anyone other than
 `graft integrate` copies a landing's new objects (the commit, the trees on
 changed paths, the blobs) into Root's object store directly, since the
 checkout it built them in shares Root's objects through an alternate
-(ADR 0058; before v22 this was a push to
+(ADR 0063; before v22 this was a push to
 `refs/graft/integrating/<graft-id>`), then moves the target branch with
 compare-and-swap (`git update-ref <ref> <new> <old>`). In `branch` mode it
 creates or moves `refs/heads/graft/<name>` instead.

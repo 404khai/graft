@@ -8,7 +8,7 @@ once rather than per landing.
 
 ## Same machine, same cells
 
-`main` before ADR 0058 (corrected environment: `bench/results/linux-x86_64-<fs>-2026-12-16-before/`)
+`main` before ADR 0063 (corrected environment: `bench/results/linux-x86_64-<fs>-2026-12-16-before/`)
 against the branch after it, one `bench/run.sh` each, alternating methods.
 Both sides run the same test gate (`--test true` for the plain trees, so
 the gate is not what differs).

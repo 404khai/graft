@@ -1842,7 +1842,7 @@ fn ungated_queue_runs_share_one_scratch_and_skip_layers() {
         ""
     );
     // One checkout for the whole queue run, kept at the end for the next
-    // landing (ADR 0058): each request starts where the last one landed, so
+    // landing (ADR 0063): each request starts where the last one landed, so
     // the checkout is never rebuilt or reset.
     assert_eq!(steps(&stderr, "integrate: check out scratch tree"), 1);
     assert_eq!(steps(&stderr, "integrate: reset scratch tree"), 0);
@@ -1859,7 +1859,7 @@ fn ungated_queue_runs_share_one_scratch_and_skip_layers() {
 
 /// A test gate still gets the layers, and nothing one gate run leaves
 /// behind is seen by the next: the landing bay is cleaned between requests
-/// (ADR 0058) instead of being thrown away and checked out again.
+/// (ADR 0063) instead of being thrown away and checked out again.
 #[test]
 fn gated_requests_get_layers_and_a_clean_scratch_each() {
     // Fails if the layer is missing or a previous gate run's file is there.
@@ -1907,7 +1907,7 @@ fn a_dry_run_without_a_gate_points_at_the_setting() {
         "{report}"
     );
     assert_eq!(f.rev("land"), before);
-    // The landing bay it used stays for the next landing (ADR 0058).
+    // The landing bay it used stays for the next landing (ADR 0063).
     assert_eq!(f.scratch_dirs(), 1);
 }
 
