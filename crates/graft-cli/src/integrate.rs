@@ -796,6 +796,7 @@ fn stage_changes(dir: &Path, before_gate: &ChangeTimes) -> anyhow::Result<bool> 
             input.extend_from_slice(path.as_os_str().as_bytes());
             input.push(0);
         }
+        time("integrate: forget", || forget_cached_stats(dir, &changed))?;
         // `--literal-pathspecs`: a file named `*.txt` is one file.
         time("integrate: add", || {
             git_with_input(
@@ -835,6 +836,48 @@ fn stage_changes(dir: &Path, before_gate: &ChangeTimes) -> anyhow::Result<bool> 
             String::from_utf8_lossy(&out.stderr).trim()
         ),
     }
+}
+
+/// Drops the index's cached stat data for the changed paths that still exist,
+/// so that `git add` has nothing to compare and hashes them.
+///
+/// `git add` leaves a file alone when the stat data it recorded for the index
+/// entry matches the file, and that record keeps the inode change time in
+/// whole seconds: a write that lands in the same second the entry was recorded
+/// in, with its size and modification time unchanged, reads as clean to it
+/// (the racy-git window). Relying on `add` alone therefore loses exactly the
+/// write [`changed_paths_after`] was added to find — measured at 8 of 40
+/// landings on APFS before this, each one a gate edit the sweep had reported
+/// and `add` silently dropped (ADR 0069). With no entry to compare against,
+/// `add` hashes the file and stages whatever byte the file holds.
+///
+/// A deleted path keeps its entry: `add -A` needs it to record the deletion,
+/// and a path that no longer exists cannot be hidden by a stat match.
+///
+/// [`changed_paths_after`]: GraftRepo::changed_paths_after
+fn forget_cached_stats(dir: &Path, changed: &[PathBuf]) -> anyhow::Result<()> {
+    let mut present = Vec::with_capacity(changed.len() * 32);
+    for path in changed {
+        if std::fs::symlink_metadata(dir.join(path)).is_ok() {
+            present.extend_from_slice(path.as_os_str().as_bytes());
+            present.push(0);
+        }
+    }
+    if present.is_empty() {
+        return Ok(());
+    }
+    git_with_input(
+        dir,
+        &[
+            "update-index".as_ref(),
+            "--force-remove".as_ref(),
+            "-z".as_ref(),
+            "--stdin".as_ref(),
+        ],
+        &present,
+    )
+    .map(|_| ())
+    .context("forgetting the index's stat data for the changed paths")
 }
 
 /// One path of `git diff-tree --raw` output: modes, blob ids and status.
