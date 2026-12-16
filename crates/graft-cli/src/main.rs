@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+mod adopt;
 mod agent;
 mod blueprints;
 mod copy_warning;
@@ -16,6 +17,7 @@ mod forecast;
 mod fsck;
 mod grafts;
 mod integrate;
+mod land;
 mod layers;
 mod materialize;
 mod plan;
@@ -24,6 +26,7 @@ mod reflink_rings;
 mod rings;
 mod root;
 mod run;
+mod shell;
 mod sidecars;
 mod stats;
 mod telemetry;
@@ -65,6 +68,10 @@ enum Command {
     Root(root::RootArgs),
     /// Create a graft: a workspace of its own, checked out from Root.
     New(grafts::NewArgs),
+    /// Register an existing directory (a worktree, a checkout made by hand,
+    /// an agent's copy) as a graft, so status, diff, radar and integrate
+    /// work on it where it is.
+    Adopt(adopt::AdoptArgs),
     /// List grafts with their state, changes and disk use.
     Ls(grafts::LsArgs),
     /// Print a graft's working-tree path, e.g. `cd "$(graft path auth)"`.
@@ -81,7 +88,9 @@ enum Command {
     Diff(grafts::DiffArgs),
     /// Show a graft's op log: every write, rename and delete, in order.
     Log(grafts::LogArgs),
-    /// Remove a graft. Refuses if work would be lost (not on Root or a branch), unless --force.
+    /// Remove a graft. Refuses if work would be lost (not on Root or a
+    /// branch, including edits made in a landed graft's stale tree), unless
+    /// --discard (or --force).
     Prune(grafts::PruneArgs),
     /// Write a graft's files out as a plain directory or a branch (commit, push) for a PR.
     Materialize(materialize::MaterializeArgs),
@@ -124,12 +133,42 @@ only if its test gate passes. Set the gate once in graft.toml:
   test = \"cargo test -q\"
 
 Commit the file and approve the command with `graft trust` before it runs.
+The gate runs under bash when it is on PATH (else sh) with a writable home
+and TMPDIR of its own outside the checkout; `shell` pins another.
 `--test CMD` uses a gate for one call instead, needing no trust. With no gate
 set, grafts land untested and graft says so. Everything else the table takes
-(`resolver`, `timeout_secs`, `mode`, `branch`) is in docs/blueprint.md.",
+(`resolver`, `timeout_secs`, `shell`, `mode`, `branch`) is in
+docs/blueprint.md.
+
+To land on the branch Root has checked out and push it in one command, use
+`graft land`. `--commit` and `--push` here are the same thing, because that
+is the sequence crews run by hand.",
         after_help = "Examples:\n  graft integrate auth api\n  graft integrate auth --test \"cargo test -q\" --dry-run"
     )]
     Integrate(integrate::IntegrateArgs),
+    /// Land grafts: integrate, commit and push, in one command.
+    #[command(
+        long_about = "Land grafts: integrate, commit and push, in one command
+
+Each graft is integrated onto the branch Root has checked out with the same
+machinery as `graft integrate` (merge, test gate, commit), so its changes
+are a commit on that branch. Then the branch is pushed to the upstream it is
+configured to follow. Each step is reported, and none is invented:
+
+- a commit is made only when the landing's own files are left staged or
+  modified in Root, and it holds exactly those files, never another
+  thread's staged work;
+- `--no-push` stops after the commit step;
+- with no upstream branch nothing is landed, and the message says how to set
+  one;
+- a refused push leaves the local commit in place and says how to reconcile.
+
+A graft that has already landed is reported as landed and still pushed, so
+`graft land` can be re-run after a rejected push. `graft integrate --commit`
+and `--push` are aliases for `graft land --no-push` and `graft land`.",
+        after_help = "Examples:\n  graft land auth\n  graft land auth api --no-push\n  graft land auth -m \"feat: land auth\" --dry-run"
+    )]
+    Land(land::LandArgs),
     /// Show the integrate queue: what landed, what is waiting, what stopped.
     #[command(
         long_about = "Show the integrate queue: what landed, what is waiting, what stopped
@@ -143,6 +182,9 @@ stay unless `--all` is given. `--dry-run` lists them and removes nothing.",
     Queue(integrate::QueueArgs),
     /// Move a graft onto Root's current head, merging its changes.
     Rebase(integrate::RebaseArgs),
+    /// Continue a landed graft: make it live again on the branch it landed
+    /// on, so a fix round lands as a new commit instead of a new graft.
+    Reopen(integrate::ReopenArgs),
     /// Approve the layer commands and sandbox paths declared in graft.toml.
     Trust(layers::TrustArgs),
     /// Remove layers no graft uses.
@@ -307,6 +349,7 @@ const KNOWN_COMMANDS: &[&str] = &[
     "init",
     "root",
     "new",
+    "adopt",
     "ls",
     "path",
     "env",
@@ -325,8 +368,10 @@ const KNOWN_COMMANDS: &[&str] = &[
     "radar",
     "run",
     "integrate",
+    "land",
     "queue",
     "rebase",
+    "reopen",
     "trust",
     "gc",
     "daemon",
@@ -399,6 +444,7 @@ fn execute(command: Command, env: &Environment) -> anyhow::Result<ExitCode> {
                 }
             }
         }
+        Command::Adopt(args) => ok(adopt::adopt(&args, env))?,
         Command::Ls(args) => ok(grafts::ls(&args, env))?,
         Command::Path(args) => ok(grafts::path(&args, env))?,
         Command::Exec(args) => return exec::exec(&args, env),
@@ -418,9 +464,14 @@ fn execute(command: Command, env: &Environment) -> anyhow::Result<ExitCode> {
         Command::Radar(args) => ok(radar::radar(&args, env))?,
         Command::Run(args) => run::run(&args, env)?,
         Command::Confine(args) => (Output::default(), run::confine(&args)?),
+        Command::Integrate(args) if args.lands() => {
+            land::land(&land::LandArgs::from_integrate(&args), env)?
+        }
         Command::Integrate(args) => integrate::integrate(&args, env)?,
+        Command::Land(args) => land::land(&args, env)?,
         Command::Queue(args) => ok(integrate::queue(&args, env))?,
         Command::Rebase(args) => ok(integrate::rebase(&args, env))?,
+        Command::Reopen(args) => ok(integrate::reopen(&args, env))?,
         Command::Trust(args) => ok(layers::trust(&args, env))?,
         Command::Gc(args) => ok(layers::gc(&args, env))?,
         Command::EmptyTrash => ok(grafts::empty_trash(env))?,

@@ -2,10 +2,11 @@
 //!
 //! The create matrix measures how fast an agent gets a workspace; these
 //! measure every minute it then spends in one: building, testing, running
-//! git, searching, walking and writing. Each method gets one ready
+//! git, searching, walking and writing, and — for grafts only — running
+//! graft's own status, diff, radar and ls. Each method gets one ready
 //! workspace per run (setup is not timed), and every workload runs one
 //! discarded warm-up and then `samples` timed repetitions. Methodology:
-//! ADR 0010.
+//! ADR 0010, and `bench/README.md` for this suite's additions.
 
 use std::fmt::Write as _;
 use std::io::Write as _;
@@ -15,10 +16,11 @@ use std::time::Instant;
 
 use anyhow::{Context, bail};
 
-use crate::methods::Method;
+use crate::fixture::{Kind, Spec, edited_path};
+use crate::methods::{Method, NativeOp};
 use crate::report::{Stat, TIME_FLOOR_S, TOLERANCE};
 
-/// One in-graft workload.
+/// One workload run inside a workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Workload {
     /// `npm run build` from an empty `dist/`, then `npm test`.
@@ -35,7 +37,7 @@ pub enum Workload {
     GitCommit,
     /// `rg` over the whole tree.
     Search,
-    /// `find` of every file, `node_modules` included.
+    /// `find` of every file.
     Find,
     /// `ls -lR`: a stat of every file.
     LsR,
@@ -43,12 +45,23 @@ pub enum Workload {
     WriteSmall,
     /// One 1 GiB file, written in 1 MiB chunks and `fsync`ed.
     WriteLarge,
+    /// `cargo build` from a clean `target/` (Rust fixtures).
+    CargoBuildCold,
+    /// `cargo test --quiet` (Rust fixtures): build and run.
+    CargoTest,
+    /// `graft status <name>` (grafts only).
+    GraftStatus,
+    /// `graft diff <name>` (grafts only).
+    GraftDiff,
+    /// `graft radar` across the live grafts (grafts only).
+    GraftRadar,
+    /// `graft ls --json` (grafts only).
+    GraftLs,
 }
 
 impl Workload {
-    /// Every workload, in the order they run. Git workloads run before the
-    /// write workloads, so their tree holds exactly one change.
-    pub const ALL: [Self; 11] = [
+    /// Every workload, in the order they run.
+    pub const ALL: [Self; 16] = [
         Self::BuildCold,
         Self::Rebuild,
         Self::Test,
@@ -60,6 +73,61 @@ impl Workload {
         Self::LsR,
         Self::WriteSmall,
         Self::WriteLarge,
+        Self::CargoBuildCold,
+        Self::CargoTest,
+        Self::GraftStatus,
+        Self::GraftDiff,
+        Self::GraftRadar,
+    ];
+
+    /// The workloads that make sense for a fixture of `kind`, in run order.
+    #[must_use]
+    pub const fn for_kind(kind: Kind) -> &'static [Self] {
+        match kind {
+            Kind::Node => &[
+                Self::BuildCold,
+                Self::Rebuild,
+                Self::Test,
+                Self::GitStatus,
+                Self::GitDiff,
+                Self::GitCommit,
+                Self::Search,
+                Self::Find,
+                Self::LsR,
+                Self::WriteSmall,
+                Self::WriteLarge,
+            ],
+            Kind::Rust => &[
+                Self::CargoBuildCold,
+                Self::CargoTest,
+                Self::GitStatus,
+                Self::GitDiff,
+                Self::GitCommit,
+                Self::Search,
+                Self::Find,
+                Self::LsR,
+                Self::WriteSmall,
+                Self::WriteLarge,
+            ],
+            Kind::Tree => &[
+                Self::GitStatus,
+                Self::GitDiff,
+                Self::GitCommit,
+                Self::Search,
+                Self::Find,
+                Self::LsR,
+                Self::WriteSmall,
+                Self::WriteLarge,
+            ],
+        }
+    }
+
+    /// The graft-native operations, run only for graft methods.
+    pub const NATIVE: [Self; 4] = [
+        Self::GraftStatus,
+        Self::GraftDiff,
+        Self::GraftRadar,
+        Self::GraftLs,
     ];
 
     /// The name used in results and on the command line.
@@ -77,6 +145,24 @@ impl Workload {
             Self::LsR => "ls-R",
             Self::WriteSmall => "write-10k-small",
             Self::WriteLarge => "write-1gib",
+            Self::CargoBuildCold => "cargo-build-cold",
+            Self::CargoTest => "cargo-test",
+            Self::GraftStatus => "graft-status",
+            Self::GraftDiff => "graft-diff",
+            Self::GraftRadar => "graft-radar",
+            Self::GraftLs => "graft-ls",
+        }
+    }
+
+    /// The graft-native operation this workload runs, if it is one.
+    #[must_use]
+    pub const fn native(self) -> Option<NativeOp> {
+        match self {
+            Self::GraftStatus => Some(NativeOp::Status),
+            Self::GraftDiff => Some(NativeOp::Diff),
+            Self::GraftRadar => Some(NativeOp::Radar),
+            Self::GraftLs => Some(NativeOp::Ls),
+            _ => None,
         }
     }
 
@@ -105,8 +191,6 @@ impl Workload {
     }
 }
 
-/// The file every edit-driven workload touches.
-const EDITED: &str = "src/d0000/m000000.js";
 const WRITES_DIR: &str = "bench-writes";
 
 fn quiet(program: &str, dir: &Path, args: &[&str]) -> Command {
@@ -130,32 +214,38 @@ fn ok(cmd: &mut Command, what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Appends a line to the edited module (its exports are unchanged, so
-/// `npm test` still passes).
-fn edit(ws: &Path, n: usize) -> anyhow::Result<()> {
+/// Appends a line to the edited file (its exports are unchanged, so tests
+/// still pass).
+fn edit(ws: &Path, spec: &Spec, n: usize) -> anyhow::Result<()> {
+    let rel = edited_path(spec);
     let mut f = std::fs::OpenOptions::new()
         .append(true)
-        .open(ws.join(EDITED))
-        .with_context(|| format!("editing {EDITED}"))?;
+        .open(ws.join(&rel))
+        .with_context(|| format!("editing {}", rel.display()))?;
     writeln!(f, "// graft-bench edit {n}")?;
     Ok(())
 }
 
 /// Puts `ws` in the state `w` expects. Not timed.
-fn before(w: Workload, ws: &Path, n: usize) -> anyhow::Result<()> {
+fn before(w: Workload, ws: &Path, spec: &Spec, n: usize) -> anyhow::Result<()> {
     match w {
         Workload::BuildCold => match std::fs::remove_dir_all(ws.join("dist")) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
             _ => Ok(()),
         },
-        Workload::Rebuild | Workload::GitCommit => edit(ws, n),
-        Workload::GitStatus | Workload::GitDiff => {
+        Workload::CargoBuildCold => match std::fs::remove_dir_all(ws.join("target")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+            _ => Ok(()),
+        },
+        Workload::Rebuild | Workload::GitCommit => edit(ws, spec, n),
+        Workload::GitStatus | Workload::GitDiff | Workload::GraftStatus | Workload::GraftDiff => {
             // Exactly one modified file: undo earlier edits, then edit once.
+            let rel = edited_path(spec);
             ok(
-                &mut quiet("git", ws, &["checkout", "--quiet", "--", EDITED]),
+                quiet("git", ws, &["checkout", "--quiet", "--"]).arg(&rel),
                 "git checkout",
             )?;
-            edit(ws, n)
+            edit(ws, spec, n)
         }
         _ => Ok(()),
     }
@@ -201,7 +291,7 @@ fn write_large(ws: &Path) -> anyhow::Result<()> {
 }
 
 /// The timed part of `w`.
-fn timed(w: Workload, ws: &Path) -> anyhow::Result<()> {
+fn timed(w: Workload, ws: &Path, method: &dyn Method) -> anyhow::Result<()> {
     match w {
         Workload::BuildCold => {
             ok(
@@ -215,6 +305,11 @@ fn timed(w: Workload, ws: &Path) -> anyhow::Result<()> {
             "npm run build",
         ),
         Workload::Test => ok(&mut quiet("npm", ws, &["test", "--silent"]), "npm test"),
+        Workload::CargoBuildCold => ok(
+            &mut quiet("cargo", ws, &["build", "--quiet"]),
+            "cargo build",
+        ),
+        Workload::CargoTest => ok(&mut quiet("cargo", ws, &["test", "--quiet"]), "cargo test"),
         Workload::GitStatus => ok(
             &mut quiet("git", ws, &["status", "--porcelain"]),
             "git status",
@@ -245,11 +340,25 @@ fn timed(w: Workload, ws: &Path) -> anyhow::Result<()> {
         Workload::LsR => ok(&mut quiet("ls", ws, &["-lR"]), "ls -lR"),
         Workload::WriteSmall => write_small(ws),
         Workload::WriteLarge => write_large(ws),
+        Workload::GraftStatus | Workload::GraftDiff | Workload::GraftRadar | Workload::GraftLs => {
+            let op = w.native().unwrap_or(NativeOp::Status);
+            let mut cmd = method
+                .native(op, ws)
+                .with_context(|| format!("{} has no native {}", w.name(), op.name()))?;
+            ok(&mut cmd, w.name())
+        }
     }
 }
 
-/// Why `w` cannot run on this machine, if it cannot.
-fn unavailable(w: Workload) -> Option<String> {
+/// Why `w` cannot run on this method, if it cannot.
+fn unavailable(w: Workload, method: &dyn Method, ws: &Path) -> Option<String> {
+    if w.native().is_some()
+        && method
+            .native(w.native().unwrap_or(NativeOp::Status), ws)
+            .is_none()
+    {
+        return Some(format!("n/a: {} has no graft-native equivalent", w.name()));
+    }
     (w == Workload::Search && Command::new("rg").arg("--version").output().is_err())
         .then(|| "skipped: rg is not installed".to_owned())
 }
@@ -259,6 +368,8 @@ fn unavailable(w: Workload) -> Option<String> {
 pub struct Samples {
     /// Median over the timed samples.
     pub median_s: f64,
+    /// 95th percentile over the timed samples.
+    pub p95_s: f64,
     /// Fastest sample.
     pub min_s: f64,
     /// Slowest sample.
@@ -267,14 +378,20 @@ pub struct Samples {
     pub count: usize,
 }
 
-fn measure_one(w: Workload, ws: &Path, samples: usize) -> anyhow::Result<Samples> {
+fn measure_one(
+    w: Workload,
+    ws: &Path,
+    spec: &Spec,
+    method: &dyn Method,
+    samples: usize,
+) -> anyhow::Result<Samples> {
     let mut times = Vec::with_capacity(samples);
     // Sample 0 is a discarded warm-up: the first `git status` after a
     // checkout refreshes the index, the first build fills caches, and so on.
     for n in 0..=samples {
-        before(w, ws, n)?;
+        before(w, ws, spec, n)?;
         let t0 = Instant::now();
-        timed(w, ws)?;
+        timed(w, ws, method)?;
         let t = t0.elapsed().as_secs_f64();
         after(w, ws)?;
         if n > 0 {
@@ -287,7 +404,8 @@ fn measure_one(w: Workload, ws: &Path, samples: usize) -> anyhow::Result<Samples
             (a.min(x), b.max(x))
         });
     Ok(Samples {
-        median_s: crate::median(times),
+        median_s: crate::median(times.clone()),
+        p95_s: crate::percentile(times.clone(), 95.0),
         min_s,
         max_s,
         count: samples,
@@ -310,7 +428,8 @@ pub struct WorkloadRow {
 }
 
 /// CSV header, matching [`WorkloadRow::to_csv`].
-pub const CSV_HEADER: &str = "run,fixture,method,workload,median_s,min_s,max_s,samples,status";
+pub const CSV_HEADER: &str =
+    "run,fixture,method,workload,median_s,p95_s,min_s,max_s,samples,status";
 
 impl WorkloadRow {
     /// The row as a CSV line (no newline).
@@ -322,10 +441,10 @@ impl WorkloadRow {
         );
         match &self.outcome {
             Ok(s) => format!(
-                "{head},{:.4},{:.4},{:.4},{},ok",
-                s.median_s, s.min_s, s.max_s, s.count
+                "{head},{:.4},{:.4},{:.4},{:.4},{},ok",
+                s.median_s, s.p95_s, s.min_s, s.max_s, s.count
             ),
-            Err(why) => format!("{head},,,,,{}", crate::report::csv_field(why)),
+            Err(why) => format!("{head},,,,,,{}", crate::report::csv_field(why)),
         }
     }
 
@@ -336,16 +455,17 @@ impl WorkloadRow {
     /// If the line is malformed.
     pub fn from_csv(line: &str) -> anyhow::Result<Self> {
         let f = crate::report::split_csv(line);
-        anyhow::ensure!(f.len() == 9, "expected 9 fields, got {}: {line}", f.len());
-        let outcome = if f[8] == "ok" {
+        anyhow::ensure!(f.len() == 10, "expected 10 fields, got {}: {line}", f.len());
+        let outcome = if f[9] == "ok" {
             Ok(Samples {
                 median_s: f[4].parse()?,
-                min_s: f[5].parse()?,
-                max_s: f[6].parse()?,
-                count: f[7].parse()?,
+                p95_s: f[5].parse()?,
+                min_s: f[6].parse()?,
+                max_s: f[7].parse()?,
+                count: f[8].parse()?,
             })
         } else {
-            Err(f[8].clone())
+            Err(f[9].clone())
         };
         Ok(Self {
             run: f[0].parse()?,
@@ -372,15 +492,15 @@ pub fn read_csv(path: &Path) -> anyhow::Result<Vec<WorkloadRow>> {
         .collect()
 }
 
-/// A workspace ready for workloads: created, with `node_modules` installed
+/// A workspace ready for workloads: created, with dependencies installed
 /// where the method needs it, and a passing test.
 ///
 /// # Errors
 ///
 /// If creating or preparing the workspace fails.
-pub fn prepare(method: &mut dyn Method) -> anyhow::Result<PathBuf> {
+pub fn prepare(method: &mut dyn Method, spec: &Spec) -> anyhow::Result<PathBuf> {
     let ws = method.create(0)?;
-    if method.needs_install() {
+    if method.needs_install() && spec.kind == Kind::Node {
         ok(
             &mut quiet(
                 "npm",
@@ -396,7 +516,8 @@ pub fn prepare(method: &mut dyn Method) -> anyhow::Result<PathBuf> {
             "npm ci",
         )?;
     }
-    ok(&mut quiet("npm", &ws, &["test", "--silent"]), "npm test")?;
+    let argv = spec.test_argv();
+    ok(&mut quiet(argv[0], &ws, &argv[1..]), &argv.join(" "))?;
     Ok(ws)
 }
 
@@ -409,14 +530,16 @@ pub fn prepare(method: &mut dyn Method) -> anyhow::Result<PathBuf> {
 /// Only if `emit` fails.
 pub fn run_all(
     ws: &Path,
+    spec: &Spec,
+    method: &dyn Method,
     workloads: &[Workload],
     samples: usize,
     mut emit: impl FnMut(Workload, Result<Samples, String>) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     for &w in workloads {
-        let outcome = match unavailable(w) {
+        let outcome = match unavailable(w, method, ws) {
             Some(why) => Err(why),
-            None => measure_one(w, ws, samples).map_err(|e| format!("error: {e:#}")),
+            None => measure_one(w, ws, spec, method, samples).map_err(|e| format!("error: {e:#}")),
         };
         if outcome.is_err() {
             // Leave the next workload a clean tree.
@@ -454,6 +577,7 @@ pub fn stat(rows: &[&WorkloadRow]) -> Option<Stat> {
                 0.0
             },
             runs: 1,
+            p95: one.p95_s,
         }),
         many => Some(Stat::of(
             &many.iter().map(|s| s.median_s).collect::<Vec<_>>(),
@@ -477,7 +601,7 @@ pub fn summary(rows: &[WorkloadRow], header: &str) -> String {
     for fixture in fixtures {
         let _ = write!(
             out,
-            "\n## {fixture}\n\n| workload | {} |\n| --- |{}\n",
+            "\n## {fixture}\n\n| workload | {} |\n| --- |{}\\n",
             methods.join(" | "),
             " ---: |".repeat(methods.len())
         );
@@ -550,6 +674,7 @@ mod tests {
             workload: workload.into(),
             outcome: Ok(Samples {
                 median_s: median,
+                p95_s: median * 1.1,
                 min_s: median * 0.9,
                 max_s: median * 1.2,
                 count: 5,
@@ -574,7 +699,7 @@ mod tests {
             ..r
         };
         assert_eq!(WorkloadRow::from_csv(&skipped.to_csv()).unwrap(), skipped);
-        assert_eq!(CSV_HEADER.split(',').count(), 9);
+        assert_eq!(CSV_HEADER.split(',').count(), 10);
     }
 
     #[test]
@@ -586,24 +711,35 @@ mod tests {
     }
 
     #[test]
-    fn summary_puts_methods_in_columns() {
-        let rows = vec![
-            row(1, "worktree", "test", 1.0),
-            row(1, "graft", "test", 0.5),
-            row(1, "graft", "build-cold", 2.0),
-        ];
-        let md = summary(&rows, "# W\n");
-        assert!(md.contains("| workload | graft | worktree |"), "{md}");
-        // build-cold sorts before test, whatever the input order.
-        let build = md.find("| build-cold |").unwrap();
-        assert!(build < md.find("| test |").unwrap(), "{md}");
-        assert!(md.contains("| build-cold | 2.00 s (±30%) | — |"), "{md}");
+    fn kinds_get_the_workloads_they_can_run() {
+        assert!(Workload::for_kind(Kind::Node).contains(&Workload::BuildCold));
+        assert!(Workload::for_kind(Kind::Rust).contains(&Workload::CargoBuildCold));
+        assert!(Workload::for_kind(Kind::Tree).contains(&Workload::GitStatus));
+        assert!(!Workload::for_kind(Kind::Tree).contains(&Workload::Test));
     }
 
-    /// The real workloads against a plain git checkout of a tiny Node
-    /// project, so every `before`/`timed`/`after` step is exercised.
+    /// A "method" that hands back a plain checkout, so the workloads can be
+    /// exercised without graft or git: the graft-native ones must record
+    /// themselves as n/a rather than fail.
+    struct Plain(PathBuf);
+
+    impl Method for Plain {
+        fn create(&mut self, _i: usize) -> anyhow::Result<PathBuf> {
+            Ok(self.0.clone())
+        }
+        fn needs_install(&self) -> bool {
+            false
+        }
+        fn prune(&mut self, _i: usize, _path: &Path) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn finish(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
-    fn every_workload_runs_and_leaves_the_tree_clean() {
+    fn every_workload_runs_on_a_tiny_checkout() {
         if Command::new("npm").arg("--version").output().is_err() {
             assert!(
                 std::env::var_os("GRAFT_E2E_REQUIRE_NPM").is_none(),
@@ -612,7 +748,8 @@ mod tests {
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let fixture = crate::fixture::ensure(dir.path(), &crate::fixture::TINY).unwrap();
+        let spec = crate::fixture::TINY;
+        let fixture = crate::fixture::ensure(dir.path(), &spec).unwrap();
         ok(
             &mut quiet(
                 "npm",
@@ -628,21 +765,39 @@ mod tests {
             "npm ci",
         )
         .unwrap();
+        let argv = spec.test_argv();
+        ok(
+            &mut quiet(argv[0], &fixture, &argv[1..]),
+            "the fixture test",
+        )
+        .unwrap();
         // Skip the 1 GiB write in a unit test.
-        let workloads: Vec<Workload> = Workload::ALL
-            .into_iter()
+        let list: Vec<Workload> = Workload::for_kind(Kind::Node)
+            .iter()
+            .copied()
             .filter(|w| *w != Workload::WriteLarge)
+            .chain(Workload::NATIVE)
             .collect();
+        let mut plain = Plain(fixture.clone());
         let mut seen = Vec::new();
-        run_all(&fixture, &workloads, 1, |w, outcome| {
-            if w != Workload::Search || outcome.is_ok() {
-                assert!(outcome.is_ok(), "{}: {outcome:?}", w.name());
+        run_all(&fixture, &spec, &plain, &list, 1, |w, outcome| {
+            match w.native() {
+                Some(_) => assert!(
+                    matches!(&outcome, Err(why) if why.contains("n/a")),
+                    "{}: {outcome:?}",
+                    w.name()
+                ),
+                None => {
+                    if w != Workload::Search || outcome.is_ok() {
+                        assert!(outcome.is_ok(), "{}: {outcome:?}", w.name());
+                    }
+                }
             }
             seen.push(w);
             Ok(())
         })
         .unwrap();
-        assert_eq!(seen, workloads);
+        assert_eq!(seen, list);
         assert!(!fixture.join(WRITES_DIR).exists());
         let log = Command::new("git")
             .args(["rev-list", "--count", "HEAD"])
@@ -651,5 +806,21 @@ mod tests {
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&log.stdout).trim(), "1");
         assert!(fixture.join("dist/d0000.js").exists());
+        plain.prune(0, &fixture).unwrap();
+    }
+
+    #[test]
+    fn summary_puts_methods_in_columns() {
+        let rows = vec![
+            row(1, "worktree", "test", 1.0),
+            row(1, "graft", "test", 0.5),
+            row(1, "graft", "build-cold", 2.0),
+        ];
+        let md = summary(&rows, "# W\n");
+        assert!(md.contains("| workload | graft | worktree |"), "{md}");
+        // build-cold sorts before test, whatever the input order.
+        let build = md.find("| build-cold |").unwrap();
+        assert!(build < md.find("| test |").unwrap(), "{md}");
+        assert!(md.contains("| build-cold | 2.00 s (±30%) | — |"), "{md}");
     }
 }

@@ -37,6 +37,19 @@ pub(crate) fn available_bytes(path: &Path) -> io::Result<u64> {
     Ok((st.f_bavail as u64).saturating_mul(st.f_bsize as u64))
 }
 
+/// Writes back every dirty buffer the machine holds (ADR 0068), the only
+/// barrier macOS offers for pages an NFS client has not sent yet.
+///
+/// macOS only: `sync(2)` there covers every mounted filesystem, which is
+/// what an NFS client's dirty pages need, and it returns once they are
+/// written.
+#[cfg(target_os = "macos")]
+pub(crate) fn sync_filesystems() {
+    // SAFETY: sync(2) takes no arguments, reads and writes no memory of
+    // ours, and is safe to call from any thread.
+    unsafe { libc::sync() };
+}
+
 /// Free space is not implemented on other platforms.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn available_bytes(_path: &Path) -> io::Result<u64> {
@@ -69,9 +82,18 @@ pub(crate) fn fs_type_name(path: &Path) -> io::Result<String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// Clones `src` to `dst` (which must not exist) sharing data blocks.
+/// Clones `src` to the new file `dst`, sharing data blocks, and returns
+/// `dst` open. `src_file` must be `src` opened without following symlinks;
+/// `mode` is the mode to create `dst` with (the umask still applies).
+///
+/// macOS copies the mode itself, so `mode` is only used on Linux.
 #[cfg(target_os = "macos")]
-pub(crate) fn reflink(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn reflink(
+    src: &Path,
+    _src_file: &std::fs::File,
+    dst: &Path,
+    _mode: u32,
+) -> io::Result<std::fs::File> {
     let s = c_path(src)?;
     let d = c_path(dst)?;
     // SAFETY: both pointers are valid NUL-terminated strings for the whole
@@ -80,22 +102,30 @@ pub(crate) fn reflink(src: &Path, dst: &Path) -> io::Result<()> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok(())
+    std::fs::File::open(dst)
 }
 
-/// Clones `src` to `dst` (which must not exist) sharing data blocks.
+/// Clones `src` to the new file `dst`, sharing data blocks, and returns
+/// `dst` open. `src_file` must be `src` opened without following symlinks;
+/// `mode` is the mode to create `dst` with (the umask still applies).
 #[cfg(target_os = "linux")]
-pub(crate) fn reflink(src: &Path, dst: &Path) -> io::Result<()> {
+pub(crate) fn reflink(
+    _src: &Path,
+    src_file: &std::fs::File,
+    dst: &Path,
+    mode: u32,
+) -> io::Result<std::fs::File> {
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt as _;
 
-    let src_file = std::fs::File::open(src)?;
     let dst_file = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
+        .mode(mode)
         .open(dst)?;
     // SAFETY: both descriptors are open for the duration of the call (the
-    // `File`s are dropped afterwards), and FICLONE takes the source
-    // descriptor as its integer argument without retaining it.
+    // `File`s outlive it), and FICLONE takes the source descriptor as its
+    // integer argument without retaining it.
     let rc = unsafe { libc::ioctl(dst_file.as_raw_fd(), libc::FICLONE, src_file.as_raw_fd()) };
     if rc != 0 {
         let err = io::Error::last_os_error();
@@ -104,9 +134,18 @@ pub(crate) fn reflink(src: &Path, dst: &Path) -> io::Result<()> {
         let _ = std::fs::remove_file(dst);
         return Err(err);
     }
-    // clonefile copies permissions; FICLONE only copies data.
-    dst_file.set_permissions(src_file.metadata()?.permissions())?;
-    Ok(())
+    Ok(dst_file)
+}
+
+/// Reflinks are not implemented on other platforms.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(crate) fn reflink(
+    _src: &Path,
+    _src_file: &std::fs::File,
+    _dst: &Path,
+    _mode: u32,
+) -> io::Result<std::fs::File> {
+    Err(io::ErrorKind::Unsupported.into())
 }
 
 /// Reflinks are not implemented on other platforms.
@@ -141,6 +180,76 @@ pub(crate) fn is_unsupported(err: &io::Error) -> bool {
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     false
+}
+
+/// Copies exactly `len` bytes from `from` to `to`, both at their current
+/// offsets, and returns how many were copied (less if `from` shrank).
+///
+/// Uses `copy_file_range`, which stays in the kernel instead of bouncing
+/// the data through a userspace buffer like `read`/`write` do, and calls it
+/// once for a file of known length instead of reading until EOF.
+#[cfg(target_os = "linux")]
+pub(crate) fn copy_range(from: &std::fs::File, to: &std::fs::File, len: u64) -> io::Result<u64> {
+    use std::os::fd::AsRawFd;
+
+    let mut copied: u64 = 0;
+    while copied < len {
+        // SAFETY: both descriptors belong to `File`s the caller keeps alive
+        // for the whole call; the kernel copies between them and retains
+        // neither. Null offsets mean "use and advance the file's offset".
+        let n = unsafe {
+            libc::copy_file_range(
+                from.as_raw_fd(),
+                std::ptr::null_mut(),
+                to.as_raw_fd(),
+                std::ptr::null_mut(),
+                usize::try_from(len - copied).unwrap_or(usize::MAX),
+                0,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            // Some filesystems and some kernels cannot copy ranges at all.
+            if copied == 0 && is_unsupported_copy(&err) {
+                return copy_bytes(from, to, len);
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            break;
+        }
+        #[allow(clippy::cast_sign_loss)] // n > 0 here
+        let n = n as u64;
+        copied += n;
+    }
+    Ok(copied)
+}
+
+/// Copies exactly `len` bytes from `from` to `to` with `read`/`write`.
+#[cfg(target_os = "linux")]
+fn copy_bytes(from: &std::fs::File, to: &std::fs::File, len: u64) -> io::Result<u64> {
+    use std::io::Read as _;
+    let mut reader = from.take(len);
+    let mut writer = to;
+    io::copy(&mut reader, &mut writer)
+}
+
+/// Whether `err` means "this kernel or filesystem cannot copy ranges".
+#[cfg(target_os = "linux")]
+fn is_unsupported_copy(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EXDEV | libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP)
+    )
+}
+
+/// Copying a range is `io::copy` elsewhere.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn copy_range(from: &std::fs::File, to: &std::fs::File, len: u64) -> io::Result<u64> {
+    use std::io::Read as _;
+    let mut reader = from.take(len);
+    let mut writer = to;
+    io::copy(&mut reader, &mut writer)
 }
 
 /// Bytes of `path`'s data that no other file shares, or `None` if this

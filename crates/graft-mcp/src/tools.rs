@@ -93,7 +93,7 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_path",
             "Locate a graft",
-            "The absolute path of a graft's working tree, as JSON {name, path}. Run shell commands there (it may contain spaces, so quote it).",
+            "The absolute path of a graft's working tree, as JSON {name, path}. Run shell commands there (it may contain spaces, so quote it). Refused with code graft_not_live for a graft that is not live: a landed graft keeps its mount but nothing done there is integrated again, so the error names where it landed and points at graft_reopen, which makes it live again for a fix round.",
             json!({
                 "type": "object",
                 "properties": {"name": {"type": "string", "description": NAME}},
@@ -154,7 +154,7 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_status",
             "Show a graft's changes",
-            "Show what changed in a graft since its base, as JSON {root, version, grafts: [...]}, each with its changes ({kind: A|M|D|..., path}). Without name, every graft.",
+            "Show what changed in a graft since its base, as JSON {root, version, grafts: [...]}, each with its changes ({kind: A|M|D|..., path}) and, for a graft that has landed, landed {target, commit, at} naming where its delta went and what it landed. A landed graft is reported as landed, not as a live workspace. Without name, every graft.",
             json!({
                 "type": "object",
                 "properties": {"name": {"type": "string", "description": NAME}},
@@ -244,7 +244,7 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_radar",
             "Find overlapping work",
-            "Overlaps between live grafts, as JSON: same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour). With forecast: true, instead merge a set of grafts onto the target's head in memory, in the order given, and report every file whose changes two of them (or Root and one of them) would have to resolve by hand before integrate: JSON {target, order, conflicts, overlaps, notes}. To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all).",
+            "Overlaps between live grafts, as JSON {overlaps, work, notes}: overlaps are the same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour); work lists what each live graft would touch ({name, base, changed, paths}, every path), so you can see each graft's work and not only whether two of them collide. With forecast: true, instead merge a set of grafts onto the target's head in memory, in the order given, and report every file whose changes two of them (or Root and one of them) would have to resolve by hand before integrate: JSON {target, order, conflicts, overlaps, notes}. To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all).",
             json!({
                 "type": "object",
                 "properties": {
@@ -256,6 +256,38 @@ pub fn tools() -> Vec<Tool> {
                 "additionalProperties": false
             }),
             read_only(),
+        ),
+        tool(
+            "graft_adopt",
+            "Adopt an existing directory",
+            "Register a directory that already exists — a git worktree of Root, a checkout made by hand, an agent's scratch copy — as a graft, so graft_status, graft_diff, graft_radar, graft_rebase and graft_integrate work on it where it is. A directory with no repository of its own gets one written into it (a .git directory sharing Root's object store); its files are never moved or rewritten. Refused when the directory is Root, is inside Root or another graft, nests with a live graft's directory, or is a repository unrelated to Root (its commits could not land). Returns JSON {name, path, base, branch, changed, attached_git}.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "The directory to adopt; it stays where it is."},
+                    "name": {"type": "string", "description": format!("{NAME} Defaults to the directory's own name.")},
+                    "from": {"type": "string", "description": "The ref the directory's files came from. Defaults to the newest commit it shares with any ref but its own branch (a checkout), or Root's HEAD (no git of its own)."},
+                    "dry_run": {"type": "boolean", "description": "Report what adopting would do without recording anything or writing a .git."}
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            writes(),
+        ),
+        tool(
+            "graft_reopen",
+            "Continue a landed graft",
+            "Return a landed graft to live, moved onto the branch it landed on, so a review round lands as fix commits on top of what already landed instead of as a new graft. Its already-landed range is history: when the target has it, the graft's base moves past it and only later changes are its next delta; when it landed on a branch of its own, that whole range is still its delta and graft_integrate rebuilds the branch. Returns JSON {name, target, base, landed, merged, moved, changed}.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": NAME},
+                    "onto": {"type": "string", "description": "The branch to reopen onto (default: the branch it landed on)."}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+            writes(),
         ),
         tool(
             "graft_integrate",
@@ -300,12 +332,12 @@ pub fn tools() -> Vec<Tool> {
         tool(
             "graft_prune",
             "Remove a graft",
-            "Remove a graft. Refuses if work would be lost (code work_would_be_lost); work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}.",
+            "Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes in its working tree that are in no commit, including a landed graft's stale tree (it landed, so only what it holds beyond the landed commit counts), and commits Root does not have. Work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}.",
             json!({
                 "type": "object",
                 "properties": {
                     "name": {"type": "string", "description": NAME},
-                    "force": {"type": "boolean", "description": "Discard uncommitted or unintegrated work."},
+                    "force": {"type": "boolean", "description": "Discard that work (the CLI also takes --discard)."},
                     "confirm": {"type": "boolean", "description": "Required (true) with force."}
                 },
                 "required": ["name"],
@@ -327,6 +359,15 @@ fn word(args: &JsonObject, key: &str) -> Result<Option<String>, String> {
         Some(Value::String(s)) => Ok(Some(s.clone())),
         Some(_) => Err(format!("{key} must be a string")),
     }
+}
+
+/// Appends `--key VALUE` when the argument is given.
+fn optional(args: &JsonObject, key: &str, a: &mut Vec<String>) -> Result<(), String> {
+    if let Some(v) = word(args, key)? {
+        a.push(format!("--{}", key.replace('_', "-")));
+        a.push(v);
+    }
+    Ok(())
 }
 
 fn required(args: &JsonObject, key: &str) -> Result<String, String> {
@@ -578,6 +619,18 @@ pub fn invocation(name: &str, args: &JsonObject) -> Result<Invocation, String> {
             }
             inv.radar_filter = word(args, "graft")?;
         }
+        "graft_adopt" => {
+            a.extend(["adopt".to_owned(), required(args, "path")?]);
+            optional(args, "name", a)?;
+            optional(args, "from", a)?;
+            if flag(args, "dry_run")? {
+                a.push("--dry-run".to_owned());
+            }
+        }
+        "graft_reopen" => {
+            a.extend(["reopen".to_owned(), required(args, "name")?]);
+            optional(args, "onto", a)?;
+        }
         "graft_integrate" => integrate(args, a)?,
         "graft_plan" => plan(args, &mut inv.task_text, a)?,
         "graft_prune" => {
@@ -604,6 +657,8 @@ pub fn invocation(name: &str, args: &JsonObject) -> Result<Invocation, String> {
             | "graft_rewind"
             | "graft_integrate"
             | "graft_prune"
+            | "graft_adopt"
+            | "graft_reopen"
     ) {
         inv.args.insert(1, "--json".to_owned());
     }

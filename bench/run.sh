@@ -4,11 +4,13 @@
 # workloads (workloads.csv, workloads.md; Phase 8) and the gate against
 # worktrees (gate.md). Exits non-zero if the gate fails.
 #
-#   bench/run.sh [--suite all|matrix|workloads] [--agents 1,4,8,16]
-#                [--fixtures small,medium,large] [--workload-fixtures medium]
-#                [--methods graft,worktree,clone] [--backends reflink,fuse|nfs]
+#   bench/run.sh [--suite all|matrix|workloads|landing] [--agents 1,4,8,16]
+#                [--fixtures small,medium,large,rust,tree-10k,mixed,deep]
+#                [--workload-fixtures medium] [--landing-fixtures small,rust]
+#                [--methods graft,worktree,clone,clone-shared]
+#                [--backends reflink,fuse|nfs]
 #                [--runs 3] [--samples 5] [--workloads build-cold,test,...]
-#                [--default graft] [--no-gate]
+#                [--default graft] [--no-gate] [--date YYYY-MM-DD]
 #                [--work DIR] [--image-size GIB] [--label NAME]
 #                [--machine "description"] [--margin-gib N] [--no-warmup]
 #
@@ -26,8 +28,8 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-work="" image_gib="" label="" machine="" suite=all default=graft gate=1
-matrix=() inside=() workload_fixtures=()
+work="" image_gib="" label="" machine="" suite=all default=graft gate=1 date=""
+matrix=() inside=() landing=() workload_fixtures=() landing_fixtures=()
 while [[ $# -gt 0 ]]; do
   case $1 in
     --work) work=$2; shift 2 ;;
@@ -38,15 +40,19 @@ while [[ $# -gt 0 ]]; do
     --default) default=$2; shift 2 ;;
     --no-gate) gate=0; shift ;;
     --workload-fixtures) workload_fixtures=(--fixtures "$2"); shift 2 ;;
+    --landing-fixtures) landing_fixtures=(--fixtures "$2"); shift 2 ;;
+    --date) date=$2; shift 2 ;;
     # Shared by both suites.
     --methods|--backends|--runs) matrix+=("$1" "$2"); inside+=("$1" "$2"); shift 2 ;;
     --samples|--workloads) inside+=("$1" "$2"); shift 2 ;;
+    --landing-runs) landing+=("--runs" "$2"); shift 2 ;;
+    --landing-methods) landing+=("--methods" "$2"); shift 2 ;;
     --no-warmup) matrix+=("$1"); shift ;;
     -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
     *) matrix+=("$1" "$2"); shift 2 ;;
   esac
 done
-case $suite in all|matrix|workloads) ;; *) echo "bench/run.sh: --suite must be all, matrix or workloads" >&2; exit 2 ;; esac
+case $suite in all|matrix|workloads|landing) ;; *) echo "bench/run.sh: --suite must be all, matrix, workloads or landing" >&2; exit 2 ;; esac
 
 cargo build --quiet --release --locked --manifest-path "$root/Cargo.toml" -p graft-cli -p graft-daemon -p graft-bench
 graft="$root/target/release/graft"
@@ -89,13 +95,20 @@ fi
 out="$root/bench/results/$label"
 echo "bench/run.sh: results go to $out" >&2
 
-if [[ $suite != workloads ]]; then
+if [[ $suite == all || $suite == matrix ]]; then
   "$harness" run --graft "$graft" --work "$work/bench" --out "$out" --machine "$machine" ${matrix[@]+"${matrix[@]}"}
 fi
-if [[ $suite != matrix ]]; then
+if [[ $suite == all || $suite == workloads ]]; then
   "$harness" workloads --graft "$graft" --work "$work/bench" --out "$out" --machine "$machine" \
     ${workload_fixtures[@]+"${workload_fixtures[@]}"} ${inside[@]+"${inside[@]}"}
 fi
-if (( gate )); then
+if [[ $suite == all || $suite == landing ]]; then
+  "$harness" landing --graft "$graft" --work "$work/bench" --out "$out" --machine "$machine" \
+    ${landing_fixtures[@]+"${landing_fixtures[@]}"} ${landing[@]+"${landing[@]}"}
+fi
+# Export first: the gate exits non-zero when a graft loses, and the numbers
+# are what a failing gate is about.
+"$harness" export "$out" --date "${date:-$(date +%F)}"
+if (( gate )) && [[ $suite != landing ]]; then
   "$harness" gate "$out" --default "$default"
 fi

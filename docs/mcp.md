@@ -26,7 +26,7 @@ object ([ADR 0025](decisions/0025-mcp-errors-for-agents.md)):
 | `not_found` | No such graft (or ring). |
 | `layer_build_failed` | A `graft.toml` layer build failed; nothing was created. `message` ends with the build's output. |
 | `backend_unsupported` | The graft's backend cannot do this (bud, ring and rewind need a virtual graft). |
-| `work_would_be_lost` | `graft_prune` without `force` on a graft with work neither Root nor any branch has. |
+| `work_would_be_lost` | `graft_prune` without `force` on a graft with work neither Root nor any branch has: uncommitted changes (including edits made in a landed graft's stale tree), or commits Root does not have. |
 | `checkout_would_fall_behind` | `graft_integrate` onto the branch Root has checked out, without `update_checkout: true` (a dry run reports it too). |
 | `root_not_clean` | `update_checkout` without `allow_dirty`, and Root has changes to tracked files. |
 | `root_dirty_overlap` | `allow_dirty`, but some of Root's uncommitted changes are files this integration lands; the paths are named and nothing is overwritten. |
@@ -85,6 +85,17 @@ Create a graft: a private copy-on-write workspace checked out from Root. Returns
 | `from` | string | no | Revision to start from (default: Root's HEAD). |
 | `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
 
+### `graft_adopt`
+
+Register a directory that already exists — a git worktree of Root, a checkout made by hand, an agent's scratch copy — as a graft, so `graft_status`, `graft_diff`, `graft_radar`, `graft_rebase` and `graft_integrate` work on it where it is. Its files are never moved or rewritten; a directory with no repository of its own gets one written into it (a `.git` directory sharing Root's object store). Refused: Root itself, a directory inside Root or `$GRAFT_HOME`, one that nests with a live graft's, an existing name, and a repository unrelated to Root (its commits could not land; the error points at `graft_new` plus `graft_import`). A live graft claiming a file the adopted tree changes is reported as a warning. Returns JSON {name, path, base, branch, changed, attached_git}.
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `path` | string | yes | The directory to adopt; it stays where it is. |
+| `name` | string | no | Graft name (lowercase letters, digits and hyphens); defaults to the directory's own name. |
+| `from` | string | no | The ref the directory's files came from. Defaults to the newest commit it shares with any ref but its own branch (a checkout), or Root's HEAD (no git of its own). |
+| `dry_run` | boolean | no | Report what adopting would do without recording anything or writing a `.git`. |
+
 ### `graft_list`
 
 List grafts as JSON {root, version, grafts: [...]}, one object per graft, all cheap except disk_bytes. Each has name, path, backend (reflink | fuse | nfs), state (created | live | integrated | pruned); base (what changed counts from: the newest published commit in HEAD's ancestry) and recorded_base (where the graft started), with published_on naming the reference that published base when it is not recorded_base; branch (HEAD's branch, e.g. graft/auth, null when detached) and head (its commit, null when unborn); ahead and ahead_of_recorded (commits in HEAD since each base); changed (file count vs base); stale (true when the record says live or integrated but the graft's files are unreachable now - its working tree is gone, or graftd is not serving its mount - with the reason in note, and branch, head and ahead null); and git_worktree (whether it is registered as a git worktree of Root). disk_bytes (blocks not shared with Root or the layer cache, so build outputs count) is measured only with disk: true, which walks every file and can take seconds for a large build tree; otherwise, or when unknown, it is null with the reason in note. (read-only)
@@ -95,7 +106,7 @@ List grafts as JSON {root, version, grafts: [...]}, one object per graft, all ch
 
 ### `graft_path`
 
-The absolute path of a graft's working tree, as JSON {name, path}. Run shell commands there (it may contain spaces, so quote it). (read-only)
+The absolute path of a graft's working tree, as JSON {name, path}. Run shell commands there (it may contain spaces, so quote it). Refused with code graft_not_live for a graft that is not live: a landed graft keeps its mount but nothing done there is integrated again, so the error names where it landed and points at graft_reopen, which makes it live again for a fix round. (read-only)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
@@ -134,7 +145,7 @@ Show, turn on or turn off Graft's anonymous usage telemetry. It is off unless th
 
 ### `graft_status`
 
-Show what changed in a graft since its base, as JSON {root, version, grafts: [...]}, each with its changes ({kind: A|M|D|..., path}). Without name, every graft. (read-only)
+Show what changed in a graft since its base, as JSON {root, version, grafts: [...]}, each with its changes ({kind: A|M|D|..., path}) and, for a graft that has landed, landed {target, commit, at} naming where its delta went and what it landed. A landed graft is reported as landed, not as a live workspace. Without name, every graft. (read-only)
 
 List and status report `base` (effective published ancestry) and
 `recorded_base` (the unchanged creation/rebase base). Status also reports
@@ -213,7 +224,7 @@ Restore a graft's changes to a ring made with graft_ring (on a reflink graft: it
 
 ### `graft_radar`
 
-Overlaps between live grafts, as JSON: same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour). With forecast: true, instead merge a set of grafts onto the target's head in memory, in the order given, and report every file whose changes two of them (or Root and one of them) would have to resolve by hand before integrate: JSON {target, order, conflicts, overlaps, notes}. To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all). (read-only)
+Overlaps between live grafts, as JSON {overlaps, work, notes}: overlaps are the same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour); work lists what each live graft would touch ({name, base, changed, paths}, every path), so you can see each graft's work and not only whether two of them collide. With forecast: true, instead merge a set of grafts onto the target's head in memory, in the order given, and report every file whose changes two of them (or Root and one of them) would have to resolve by hand before integrate: JSON {target, order, conflicts, overlaps, notes}. To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all). (read-only)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
@@ -237,7 +248,7 @@ Merge grafts onto a branch of Root through the integrate queue, preserving order
 | `prune` | boolean | no | Prune each graft once it has landed. |
 | `squash` | boolean | no | Opt in to a single commit instead of preserving commits, messages and authors. |
 | `update_checkout` | boolean | no | Allow landing on the branch Root has checked out: Root's working tree is fast-forwarded, which needs no changes to tracked files (untracked files are left alone). |
-| `test` | string | no | Shell command to use as this call's test gate instead of graft.toml's [integrate] test, e.g. "cargo test". Runs confined to the scratch checkout; needs no graft trust. |
+| `test` | string | no | Shell command to use as this call's test gate instead of graft.toml's [integrate] test, e.g. "cargo test". Runs confined to the scratch checkout plus a writable home and TMPDIR of its own, outside the checkout (docs/sandbox.md); needs no graft trust. |
 
 ### `graft_plan`
 
@@ -250,12 +261,21 @@ Split a task into an ordered DAG of grafts along the code's dependency graph, as
 | `task` | string | no | The task, as Markdown. |
 | `task_file` | string | no | Or a path to it. |
 
+### `graft_reopen`
+
+Return a landed graft to live, moved onto the branch it landed on, so a review round lands as fix commits on top of what already landed instead of needing a new graft (ADR 0052). If the target has the landed commit, the graft's base moves past it and only later changes are its next delta; if it landed on a branch of its own, that whole range stays its delta and `graft_integrate` rebuilds the branch. A live graft is refused (it is already open), and so is one that never landed. Returns JSON {name, target, base, landed, merged, moved, changed}.
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `onto` | string | no | The branch to reopen onto (default: the branch it landed on). |
+
 ### `graft_prune`
 
-Remove a graft. Refuses if work would be lost (code work_would_be_lost); work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}. (destructive)
+Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes in its working tree that are in no commit, including a landed graft's stale tree (since it landed, only what it holds beyond the landed commit counts), and commits Root does not have. Work whose files are already on a branch (materialized, or pushed for a PR) is not lost. force discards it and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}. (destructive)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `confirm` | boolean | no | Required (true) with force. |
-| `force` | boolean | no | Discard uncommitted or unintegrated work. |
+| `force` | boolean | no | Discard that work (the CLI also takes `--discard`). |
 | `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |

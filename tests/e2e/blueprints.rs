@@ -470,3 +470,69 @@ fn docker_resources_are_namespaced_and_pruned() {
     f.ok(&["prune", "b", "--force"]);
     assert!(!docker(&["volume", "inspect", &vb]).status.success());
 }
+
+/// A home that cannot be written to, as in a container or under a parent
+/// sandbox: a setup command that writes under `$HOME` must not need it.
+fn read_only_home() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    home
+}
+
+/// A setup command gets a home and temp directory of its own, outside the
+/// graft and outside the operator's home (ADR 0055).
+#[test]
+fn a_setup_command_gets_a_writable_home_and_temp_dir() {
+    let f = Fixture::new(
+        "[blueprint.web]\nsetup = [\"mkdir -p \\\"$HOME/.local/share/app\\\" \
+         && mkdir -p \\\"$TMPDIR/work\\\" && echo ok > setup.txt \
+         && printf '%s' \\\"$HOME\\\" > home.txt\"]\n",
+        &[],
+    );
+    let real = read_only_home();
+    f.ok(&["trust"]);
+    f.graft()
+        .args(["new", "a", "--blueprint", "web"])
+        .env("HOME", real.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("blueprint web: provisioned"));
+    let dir = f.path("a");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("setup.txt")).unwrap(),
+        "ok\n"
+    );
+    let home = std::fs::read_to_string(dir.join("home.txt")).unwrap();
+    assert!(home.contains("scratch-"), "{home}");
+    assert!(
+        !home.starts_with(&dir.display().to_string()),
+        "the setup's home is inside the graft: {home}"
+    );
+    assert_eq!(
+        std::fs::read_dir(real.path()).unwrap().count(),
+        0,
+        "the setup command wrote into the operator's home"
+    );
+}
+
+/// A bashism in a setup command works, as it does in an agent's terminal
+/// (ADR 0053, ADR 0055).
+#[test]
+fn a_setup_command_runs_under_bash() {
+    if Command::new("bash").arg("-c").arg("true").output().is_err() {
+        eprintln!("skipping: bash is not installed");
+        return;
+    }
+    let f = Fixture::new(
+        "[blueprint.web]\nsetup = [\"files=(one two) && [[ -n ${files[1]} ]] \
+         && printf '%s' \\\"${files[1]}\\\" > setup.txt\"]\n",
+        &[],
+    );
+    f.ok(&["trust"]);
+    f.ok(&["new", "a", "--blueprint", "web"]);
+    assert_eq!(
+        std::fs::read_to_string(f.path("a").join("setup.txt")).unwrap(),
+        "two"
+    );
+}

@@ -52,6 +52,26 @@ changes would conflict, plus any that conflict with Root, without a
 scratch checkout, a `[radar] test` or `graft trust` (Andre/CAPY-1 report).
 `graft_radar` takes `forecast`/`names` for the same answer over MCP.
 
+Integrate's test gate and resolver get a writable `HOME`, XDG directories
+and `TMPDIR` of their own under the Root's `tmp/`, outside the checkout
+and removed afterwards, so a suite that writes a `user://` cache or logs
+passes and cannot leak a `.gate-home/` into a landed commit; repository
+commands run under `bash` when it is on `PATH` (else `sh`), `[integrate]
+shell`/`[radar] shell` pin one, and a failing command names the shell that
+ran it (ADR 0053, docs/sandbox.md; André/CAPY-1 report wave 2).
+
+`[[layer]]` `build` and `toolchain` commands and `[blueprint.<name>]`
+`setup` commands get the same home and temp directory as the gate, and
+the same shell: `[shell] program` sets it for every command in
+`graft.toml`, `[integrate] shell`/`[radar] shell` narrow it, and the shell
+is part of what `graft trust` approves (ADR 0055). A build or setup
+command that writes `$HOME` or `$TMPDIR` — `cargo`'s registry, `npm`'s
+cache, an engine's `user://` data — passes and leaves nothing in the
+operator's home. Tests:
+`a_layer_build_gets_a_writable_home_and_temp_dir`,
+`a_build_command_runs_under_bash`, `a_named_shell_runs_the_build_and_is_approved`,
+`a_setup_command_gets_a_writable_home_and_temp_dir`,
+`a_setup_command_runs_under_bash`.
 Integrate applies the target's filter attributes, not the graft's, when it
 replays commits and applies pending or squashed changes, so a target that
 removed a filter lands the graft's clean contents.
@@ -60,12 +80,52 @@ regular files replaced by symlinks; new sides use the resulting attributes.
 Per-side file modes govern cleaning and smudging, preserving concurrent target
 symlinks and avoiding double filtering of pending regular-to-symlink changes.
 
+`graft adopt <path>` registers a directory an agent already made — a git
+worktree of Root, a checkout, or a scratch copy — as a live graft, so
+status, diff, radar, rebase and integrate work on it where it is; the
+directory is recorded on the graft (`grafts.workdir`, format 21, ADR 0051)
+and prune forgets the record without touching the files. A directory with
+no repository of its own gets one written into it, sharing Root's object
+store. `graft reopen <name>` returns a landed graft to live on the branch it
+landed on, so a review round lands as fix commits on top of what already
+landed; a range that landed on the target becomes history, and one that
+landed on the graft's own branch stays its delta (ADR 0052). `locate` finds
+a Root from a linked worktree of it and from inside an adopted directory,
+and `graft init` there reports the existing Root. Tests:
+`adopt_a_worktree_and_land_its_changes`,
+`adopt_measures_from_the_ref_the_worktree_forked_from`,
+`adopt_a_copy_writes_a_repository_and_keeps_its_files`,
+`adopt_refuses_what_it_cannot_register`,
+`prune_leaves_an_adopted_directory_alone`, `adopt_dry_run_writes_nothing`,
+`reopen_lands_a_fix_round_as_new_commits`,
+`reopen_does_not_revert_what_landed_meanwhile`,
+`reopen_keeps_the_range_of_a_graft_that_landed_on_its_own_branch`,
+`reopen_refuses_grafts_that_did_not_land`,
+`registering_a_worktree_finds_the_root_it_belongs_to` (Andre/CAPY-1 report,
+items 7 and 8).
+
+Prune safety (GRAF-26, GRAF-29, ADR 0060): a graft that is not already pruned
+is refused when its working tree holds work in no commit, whatever its state.
+A landed graft is measured against the commit it landed, so the ordinary
+`land`/`integrate` → `prune` flow needs no flag while edits left in its stale
+tree are named; an adopted graft names what forgetting would drop and leaves
+its files; a virtual graft is measured from the landed commit rather than its
+base. `--discard` is the visible alias of `--force` that throws the work away.
+Tests: `prune_refuses_uncommitted_edits_in_a_landed_graft`,
+`prune_prunes_a_landed_graft_that_holds_only_what_landed`,
+`prune_refuses_commits_made_in_a_landed_graft`,
+`prune_after_reopen_is_refused_until_it_lands_again`,
+`prune_refuses_edits_left_in_a_landed_grafts_tree` (graft land),
+`prune_refuses_to_forget_an_adopted_tree_with_unlanded_work`,
+`prune_refuses_to_forget_a_landed_adopted_tree_with_later_work`,
+`prune_refuses_writes_made_to_a_landed_graft` (virtual).
+
 ## Phase 0 — Foundation
 
 Status: done (#1)
 
 - [x] `cargo build`, `cargo test`, `cargo clippy -D warnings`, `cargo fmt --check`, `cargo deny check` pass on Linux and macOS in CI.
-  - Understood on both platforms at the time. Clippy, `cargo deny check` and the doc build are platform-independent and now run on Linux only: their macOS twins were cancelled unrun on the contended macOS runner pool and blocked merges.
+  - Understood on both platforms at the time. macOS keeps the checks Linux cannot answer (APFS test suite, NFS backend, `install.sh` under bsdtar, formula audit). Clippy, `cargo deny check` and the doc build are platform-independent and now run on Linux only: their macOS twins were cancelled unrun on the contended macOS runner pool and blocked merges too. Every job now has a `timeout-minutes`, the two release-plumbing macOS jobs run only on `main` and on PRs touching packaging, and `.github/workflows/ci-rescue.yml` reruns a run whose macOS jobs were never given a runner instead of leaving the merge blocked.
 - [x] `graft doctor` correctly reports reflink support on APFS and btrfs, and its absence on ext4.
   - APFS: supported (clonefile), on the macOS runner and locally.
   - ext4: not supported, on the Ubuntu runner and a loop mount.
@@ -183,6 +243,7 @@ Known limits (ADR 0009): `fsync` on an NFS graft is not durable against power lo
 Status: deferred by the owner (2026-11-06). The owner chose to move on to Phase 9 and return to the remaining Phase 8 work at the end of all phases, before Graft is declared ready; this overrides AGENTS.md §3 rule 1 for this phase. No criterion below is met yet. Open items:
 
 - The cold first graft on XFS is about 10% slower to create than a worktree (cloning a just-built layer).
+- On a filesystem without reflinks (ext4) a graft is a full copy of the tree: as heavy on disk as a worktree, and only the lazy backends avoid that, at 6–46× the in-graft cost (ADR 0056).
 - `rg`, `find` and small-file writes are 2–4% slower in reflink grafts than in worktrees.
 - FUSE and NFS grafts are up to ≈40× slower than worktrees on in-graft workloads (NFS overwrites and AppleDouble traffic reduced, ADRs 0023–0024; `tsc` still ≈6× a reflink graft on macOS).
 - Cache size limits in `config.toml`, tested fallbacks for every mechanism, and `graft doctor` reporting which mechanisms are active.
@@ -191,7 +252,12 @@ Status: deferred by the owner (2026-11-06). The owner chose to move on to Phase 
 
 Progress so far, as stacked PRs. Done: in-graft workloads and the worktree gate (#12, ADR 0010). Profiling: `GRAFT_LOG=graft::timing=debug graft new` logs each step, `scripts/profile-graft-new.sh` compares them with `git worktree add` and `npm ci`, and the `Profile` workflow runs it on the bench runners (`test/profile-graft-new`).
 
-Baseline before any optimisation (`bench/results/`; first recorded from Actions run 42005356393, now replaced by run 42113580319 on `main` with the prune fix; `gate.md` in each directory). Every gate fails today. The figures below are from 42005356393; with 42113580319 the Linux XFS gate is 31 beats, 12 ties, 14 losses, and the macOS large reflink cells have numbers (5 of 6 runs; one prune still failed after the retries). Profile of the first graft: `bench/results/profiles/` (cloning the freshly built layer is the cold loss on XFS). Done: parallel layer cloning (#16, ADR 0011): a warm graft now creates faster than a worktree on XFS and ext4; the cold graft on XFS still loses by about 10% (cloning a just-built layer). Tried and rejected: flushing the layer first, or cloning it into the cache instead (#17, see the profile notes). Done: a cache tree in every graft's index (#19, ADR 0012): `git status`, `git diff` and `git commit` now match or beat worktrees on XFS, and `git status`/`git diff` on ext4.
+Done: the lazy backend's read and write paths (ADR 0059, `perf/lazy-read-through-root`). A lower file is now served from Root's working tree once it hashes to the base commit's blob, so reads cost no decompression and share Root's page cache; the FUSE mount negotiates `readdirplus` (adaptive), `ATOMIC_O_TRUNC`, `PARALLEL_DIROPS`, `CACHE_SYMLINKS`, `ASYNC_DIO`, `clone_fd` and a worker per core, and answers `listxattr`/`getxattr` with `ENOTSUP` so `ls -l` stops asking per file. On the medium fixture on ext4 (`bench/results/linux-x86_64-ext4-lazy/`, 2 runs), against the Phase 8 baseline: `rg` 1 140 ms → 309 ms, `ls -R` 1 330 ms → 322 ms, `find` 165 ms → 118 ms, cold build 3.86 s → 1.91 s, 1 GiB write 6.78 s → 3.06 s, and a real `cargo build --release` of graft itself 118.5 s against 110.3 s for a worktree. Writes barely moved (9.0–12.8 s for 10 000 small files against 234–247 ms: each file is still two transactions and two FUSE requests), and the lazy backend still loses every metadata-heavy workload by 1.3–5.8×. Create is 25 ms and 1.8 MiB against 1 385 ms and ≈135 MiB for a worktree. `graft doctor` now reports whether reads come from Root's working tree.
+
+Baseline before any optimisation (`bench/results/`; first recorded from Actions run 42005356393, now replaced by run 42113580319 on `main` with the prune fix; `gate.md` in each directory). Every gate fails today. The figures below are from 42005356393; with 42113580319 the Linux XFS gate is 31 beats, 12 ties, 14 losses, and the macOS large reflink cells have numbers (5 of 6 runs; one prune still failed after the retries). Profile of the first graft: `bench/results/profiles/` (cloning the freshly built layer is the cold loss on XFS). Done: parallel layer cloning (#16, ADR 0011): a warm graft now creates faster than a worktree on XFS and ext4; the cold graft on XFS still loses by about 10% (cloning a just-built layer). Tried and rejected: flushing the layer first, or cloning it into the cache instead (#17, see the profile notes). Done: a cache tree in every graft's index (#19, ADR 0012): `git status`, `git diff` and `git commit` now match or beat worktrees on XFS, and `git status`/`git diff` on ext4. Done: copying without reflinks (ADR 0056): files are created a whole directory at a time per worker, their index stats come from the descriptors the copy used (no second pass over the tree), and one `copy_file_range` per file replaces two plus a `fchmod`. At 100 000 files `graft new` on ext4 takes 1.6 s instead of 2.6 s (16 MB of tiny files) and 2.4 s instead of 4.3 s (925 MB), 1 405 282 syscalls become 905 336, and reflink creates fell 63–68 % on XFS (`bench/results/linux-x86_64-ext4-copy-path/`). The copy still duplicates the tree, so a graft on ext4 stays as heavy on disk as a worktree.
+Done: the status walk of Root before a graft is planned is gone (ADR 0066): planning keeps only the merge walk over the two indexes, and each file's working-tree copy is compared with the stat Root's index recorded on the worker that would copy it, hashing the file only when its entry is racy (git's racy-git rule). Planning a graft at 100 000 files went from 140 ms to 23 ms and `graft new` from 2.06 s to 1.99 s, 0.315 s to 0.280 s at 10 000 files (`bench/results/linux-x86_64-xfs-2026-12-16-root-copy-check/`). A file Root has modified is still never copied, and a racy file with a clean filter is written from the object store rather than trusted on its stat.
+Done: a graft's checkout is planned without per-file allocations and its index written once (ADR 0065): each job borrows its path from the index, Root's index is matched by one merge walk instead of a map, each stat is written once, files written from an object stream through 64 KiB buffers, and the final index streams into its lock file through a hasher instead of being serialised to memory and decoded back. Creating a graft at 100 000 files peaks at 66 MB instead of 102 MB (36 % less) and at 10 000 files at 19 MB instead of 23 MB, the second and third copies of a 256 MiB blob written from an object store are gone (799 MB to 275 MB, 0.55 s to 0.26 s), and creation is 6-10 % faster on the larger trees (`bench/results/linux-x86_64-*-2026-12-16-firstagent-*/`). Against a worktree that has run the `npm ci` its tests need, the first agent is at parity in time and 1.1x in memory (small: 0.50 s and 102.7 MB against 0.46 s and 91.4 MB; medium: 2.20 s and 199.6 MB against 2.31 s and 188.9 MB, five alternating rounds, `bench/results/linux-x86_64-xfs-2026-12-16-firstagent-attribution/`): the 3.8x and 19x in the baseline compare an end state with a step. The first agent on a Node repo still pays `npm ci`: 93 of its 103 MB and 0.30 s of its 0.43 s, which is why that cell is unchanged; deferring the install was rejected by the owner on 2026-12-16 (ADR 0065): a graft is complete when `graft new` returns, and 11 MB and 0.30 s are not worth an agent meeting a half-provisioned tree. Prune's 13 MB does not scale with the tree and is the CLI's own floor (5.1 MB of code, 6.2 MB to open Root, 1.3 MB for the lost-work check).
+Done: `materialize --branch --push` writes the branch as objects instead of checking the base out (ADR 0062): only the changed blobs and the trees on their paths are written, the commit comes from `git commit-tree` with the same cleanup, trailers, author and signing, and the branch moves with one compare-and-swap ref update, so a failure leaves no branch behind. On the 10 000-file tree it went from 2.7 s to 0.37 s on XFS and 1.86 s to 0.25 s on ext4, against 0.44 s and 0.54 s for `git worktree add` + `git add` + `git commit` + `git push`, which it now beats; the Node and Rust fixtures went from 515/251 ms to 183/163 ms on XFS (`bench/results/linux-x86_64-*-2026-12-16-materialize*/`). What remains is the diff, the changed objects, the commit and the push itself.
 
 - Linux, XFS, create matrix (188 of 189 values within ±10%): the default `graft` method beats worktrees on 40 values, ties 3 and loses 14. It wins on disk (≈10× less) and on ready time for later agents (213 ms against 535 ms on small). It loses on create for the first graft (398 ms against 71 ms on small, 3.74 s against 1.21 s on medium), on create for every medium graft (≈1.5 s against ≈1.2 s), on ready for the first agent on medium (≈3.9 s against ≈2.65 s, the cold layer), and on small-fixture prune (≈41 ms against ≈33 ms). `graft-fuse` loses 14, mostly the cold first agent (large: 16.5 s against 12.8 s to create).
 - In-graft workloads, medium (XFS 16 of 19, ext4 18 of 20 within ±10%): the reflink `graft` ties worktrees on builds, tests, `ls -R` and writes, and loses on `git status` (30 ms against 24 ms on XFS, 42 ms against 36 ms on ext4) and, by 1–8%, on `git diff`, `git commit`, `rg` and (XFS only) `find`. `graft-fuse` loses all 11 workloads: `rg` 20–24× slower, `write-10k-small` 27–39×, `ls -R` ≈8×, cold build 6.5–7×.
@@ -201,6 +267,8 @@ Resumed (`perf/macos-grafts-and-integrate`, ADRs 0021–0024), from the owner's 
 
 - Reflink grafts 5–10× slower than worktrees for `git status`, `git diff`, `rg`, `find` and `tsc` on macOS: **not reproducible**. Interleaved on the same machine, a reflink graft is within noise of a worktree for every command, under `~/Library/Application Support` and elsewhere; Spotlight, Time Machine, xattrs, compression, the graft's `.git` and the path were checked (`bench/results/profiles/reflink-in-graft-macos-arm64-apfs.md`, `scripts/compare-in-workspace.sh`). Nothing changed.
 - `graft integrate` (8.1 s for 4 grafts in the report): one scratch checkout per queue run while no gate or resolver runs, and layers linked only when one does (ADR 0021). Release builds, alternated: 4.3 s → 1.6 s for 4 grafts (`scripts/measure-integrate.sh`). Still ≈9× four `git merge`s (checkout, then a push and `update-ref` per graft). It now says when no test gate ran.
+- `graft integrate` against `git merge --no-ff` plus the same gate (the landing suite's biggest loss: 12.8× on the 10k-file tree): the checkout is now a per-Root landing bay kept at the target's head and reset between landings instead of made and thrown away per request, and everything else the landing does became proportional to the change: one `check-attr` decides whether the filter round trip is needed at all, the landing's objects are copied into Root instead of pushed, the commit message comes from objects not `git log`, one `git add -A` plus `git diff-index` replaces a status walk and an add, each replayed commit costs two processes instead of five per file, Radar's pair scan is skipped below two live grafts, and Root is walked once per request instead of twice (ADR 0063, format v22). XFS: tree-10k 2.78 s → 1.59 s, small 1.36 s → 0.78 s, rust 2.67 s → 2.20 s; ext4: tree-10k 2.17 s → 1.49 s, small 1.14 s → 0.79 s. A Root's *first* landing still pays for the bay and for git rehashing a freshly written index (see the report); a queue of four grafts on tree-10k went 3.75 s → 2.84 s, and a warm single landing 0.57 s against the baseline's 0.38 s.
+- Staging a landing no longer pays git's racy-index rehash: `git add -A` rehashes every entry written in the same whole second as the index, which is every file of a checkout just written (400-650 ms on tree-10k, up to 3.9 s on a busy volume). The landing now stages the paths `graft status`'s comparison reports and `git add`s exactly those. That comparison cannot see a gate that rewrites a file in place to the same length and restores its mtime — the index's `ctime` field holds the file's birth time, not its change time — so staging also takes every tracked path whose inode change time moved since a snapshot taken just before the gate ran, which no process can set back (ADR 0064, correction in graft#123). Interleaved on tree-10k, XFS, first landing in a fresh Root: 4.31 s → 2.21 s; on 250 and 1 000 files it is within noise, since the cost removed is proportional to the bytes rehashed.
 - NFS grafts 7–25× slower for `tsc`: graftd's write path was the cost. Overwrites are journaled once through the write handle with no copy-up (ADR 0023), and AppleDouble files are refused as unsupported so the client stops retrying (ADR 0024). A rebuild's graftd time fell from ≈31 s to ≈10 s; interleaved, `tsc` went from 27.4 s (`main`) to 18.8 s, still ≈6× a reflink graft (`bench/results/profiles/nfs-tsc-macos-arm64-apfs.md`, `scripts/profile-nfs-ops.sh`). Open: group commit of journaling, the staging-row insert per opened file, one AppleDouble round trip per new file.
 - Layer builds no longer flood `graft new` (output kept in `logs/`, `--verbose` streams it; format v13), and `graft doctor` warns about the space in the macOS graft home (kept, ADR 0022).
 
@@ -318,7 +386,7 @@ Status: done (PR #26, ADR 0018). Partitioning is Louvain in a fixed order with L
 
 Status: done (PR #27, ADR 0019). The server runs the `graft` binary for each tool (one implementation, so the MCP tools keep every CLI safety check); graftd is reached through the CLI as before. Radar events are MCP resource subscriptions (`graft://radar`, `graft://radar/<graft>`), not logging notifications, which the SDK deprecates (SEP-2577).
 
-Follow-up from the first agent session over MCP (`reports/graft-mcp-report.md`, ADR 0025, `feat/mcp-agent-ergonomics`): failed calls return JSON `{code, message, hint, output}`; hints name MCP tools; `graft_list` and `graft_status` return JSON; `graft_rewind` added; a failed virtual create no longer leaves graftd running. The first complete agent session (`reports/graft-mcp-report3.md`: every step, every safety check held, no blockers) led to ADR 0026 (`feat/mcp-structured-results`): `graft_run` returns `{exit_code, signal, stdout, stderr, duration_ms, timed_out}`; refusals have their own codes (`work_would_be_lost`, `checkout_would_fall_behind`, per-request integrate codes) with MCP wording; a dry run applies the checked-out-branch rule; every tool but `graft_diff` returns JSON; list, status and the server instructions name the Root and version; layer-build failures name their `PATH`; `graft_plan` expands directories and reports what it could not place. Still open: there is no way to create a graft without its layers (owner's call), per-graft integrate commit messages, radar `detail` for path overlaps.
+Follow-up from the first agent session over MCP (`reports/graft-mcp-report.md`, ADR 0025, `feat/mcp-agent-ergonomics`): failed calls return JSON `{code, message, hint, output}`; hints name MCP tools; `graft_list` and `graft_status` return JSON; `graft_rewind` added; a failed virtual create no longer leaves graftd running. The first complete agent session (`reports/graft-mcp-report3.md`: every step, every safety check held, no blockers) led to ADR 0026 (`feat/mcp-structured-results`): `graft_run` returns `{exit_code, signal, stdout, stderr, duration_ms, timed_out}`; refusals have their own codes (`work_would_be_lost`, `checkout_would_fall_behind`, per-request integrate codes) with MCP wording; a dry run applies the checked-out-branch rule; every tool but `graft_diff` returns JSON; list, status and the server instructions name the Root and version; layer-build failures name their `PATH`; `graft_plan` expands directories and reports what it could not place. Still open: per-graft integrate commit messages, radar `detail` for path overlaps.
 
 Follow-up from the Astrid field report (`reports/graft_report_astrid.md`, two features landed over MCP on a Rust + Swift repo): `graft_init` registers Root over MCP, and `graft mcp` now starts in any git repository (an unregistered one fails with code `not_registered` and hint `call graft_init`); `graft_path` returns a graft's path as JSON.
 

@@ -102,6 +102,10 @@ pub struct GraftRecord {
     pub budded_from: Option<GraftId>,
     /// The blueprint it was created with, if any (ADR 0015).
     pub blueprint: Option<String>,
+    /// An adopted graft's working tree, where `graft adopt` found it; `None`
+    /// for a graft whose working tree graft created under its mounts
+    /// directory (ADR 0051).
+    pub workdir: Option<PathBuf>,
 }
 
 /// A layer recorded in the layer cache.
@@ -408,6 +412,7 @@ impl Store {
             updated_at: now,
             budded_from: None,
             blueprint: None,
+            workdir: None,
         };
         let result = self.conn.execute(
             "INSERT INTO grafts (graft_id, name, base_commit, state, created_at, updated_at, backend)
@@ -434,7 +439,71 @@ impl Store {
         }
     }
 
-    const GRAFT_COLUMNS: &'static str = "graft_id, name, base_commit, state, created_at, updated_at, backend, budded_from, blueprint";
+    /// Records an adopted graft: an existing working tree at `workdir`,
+    /// registered where it already is rather than created under this Root's
+    /// mounts directory (ADR 0051). It is `Live` from the start, because its
+    /// files exist.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::NameTaken`] if a graft that is not pruned has `name`,
+    /// plus SQLite errors.
+    pub fn adopt_graft(
+        &mut self,
+        name: &GraftName,
+        base_commit: &CommitId,
+        workdir: &Path,
+    ) -> Result<GraftRecord> {
+        let now = Timestamp::now();
+        let record = GraftRecord {
+            id: GraftId::random()?,
+            name: name.clone(),
+            base_commit: base_commit.clone(),
+            state: GraftState::Live,
+            backend: BackendKind::Reflink,
+            created_at: now,
+            updated_at: now,
+            budded_from: None,
+            blueprint: None,
+            workdir: Some(workdir.to_owned()),
+        };
+        let result = self.conn.execute(
+            "INSERT INTO grafts (graft_id, name, base_commit, state, created_at, updated_at, backend, workdir)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            (
+                record.id.to_string(),
+                record.name.as_str(),
+                record.base_commit.as_str(),
+                record.state.as_str(),
+                now.as_millis(),
+                now.as_millis(),
+                record.backend.as_str(),
+                record.workdir.as_ref().map(|p| graft_core::path_to_bytes(p)),
+            ),
+        );
+        match result {
+            Ok(_) => Ok(record),
+            Err(e)
+                if e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation)
+                    && self.graft(name)?.is_some() =>
+            {
+                Err(StoreError::NameTaken { name: name.clone() })
+            }
+            Err(e) => Err(self.sql(e)),
+        }
+    }
+
+    /// Every graft that is not pruned and lives in an adopted directory,
+    /// oldest first.
+    ///
+    /// # Errors
+    ///
+    /// SQLite errors and [`StoreError::Corrupt`].
+    pub fn adopted(&self) -> Result<Vec<GraftRecord>> {
+        self.query_grafts("WHERE state <> 'pruned' AND workdir IS NOT NULL", [])
+    }
+
+    const GRAFT_COLUMNS: &'static str = "graft_id, name, base_commit, state, created_at, updated_at, backend, budded_from, blueprint, workdir";
 
     fn decode_graft(&self, row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<GraftRecord>> {
         let id: String = row.get(0)?;
@@ -446,6 +515,7 @@ impl Store {
         let backend: String = row.get(6)?;
         let budded_from: Option<String> = row.get(7)?;
         let blueprint: Option<String> = row.get(8)?;
+        let workdir: Option<Vec<u8>> = row.get(9)?;
         Ok((|| {
             Ok(GraftRecord {
                 id: id
@@ -470,6 +540,7 @@ impl Store {
                     .transpose()
                     .map_err(|e| self.corrupt(format!("grafts.budded_from: {e}")))?,
                 blueprint,
+                workdir: workdir.map(graft_core::path_from_bytes),
             })
         })())
     }
@@ -976,6 +1047,36 @@ mod tests {
         expected.sort_by(|a, b| (a.created_at, &a.name).cmp(&(b.created_at, &b.name)));
         assert_eq!(grafts, expected);
         assert_eq!(grafts.len(), 3);
+    }
+
+    #[test]
+    fn an_adopted_graft_is_live_in_its_own_directory() {
+        let (_dir, mut store) = fresh();
+        let dir = PathBuf::from("/home/agent/scratch/api");
+        let record = store.adopt_graft(&name("api"), &commit(), &dir).unwrap();
+        assert_eq!(record.state, GraftState::Live);
+        assert_eq!(record.workdir.as_deref(), Some(dir.as_path()));
+        assert_eq!(store.graft(&name("api")).unwrap().unwrap(), record);
+        assert_eq!(
+            store
+                .adopted()
+                .unwrap()
+                .iter()
+                .map(|g| &g.name)
+                .collect::<Vec<_>>(),
+            vec![&name("api")]
+        );
+        // A graft graft created has no directory of its own.
+        let created = store
+            .create_graft(&name("own"), &commit(), BackendKind::Reflink)
+            .unwrap();
+        assert_eq!(created.workdir, None);
+        assert_eq!(store.adopted().unwrap().len(), 1);
+        // The name is taken while it is not pruned.
+        let err = store
+            .adopt_graft(&name("api"), &commit(), &dir)
+            .unwrap_err();
+        assert!(matches!(err, StoreError::NameTaken { .. }), "{err:?}");
     }
 
     #[test]

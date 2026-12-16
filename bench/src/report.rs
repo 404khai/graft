@@ -19,8 +19,22 @@ pub struct Metrics {
     pub ready_median_s: f64,
     /// Drop in the filesystem's free space with all workspaces present.
     pub disk_added_bytes: i64,
+    /// Inodes used on the volume with all workspaces present, where the
+    /// filesystem counts them (ext4, XFS); `None` on btrfs and APFS.
+    pub inodes_added: Option<i64>,
+    /// Entries (files, directories, symlinks) the workspaces and the
+    /// method's own state hold, counted by walking them.
+    pub entries_added: u64,
+    /// Peak RSS of creating one workspace, where the platform reports it.
+    pub rss_create_bytes: Option<u64>,
+    /// Peak RSS of pruning one workspace.
+    pub rss_prune_bytes: Option<u64>,
+    /// 95th percentile of the timed creations in a run.
+    pub create_p95_s: f64,
     /// Median time to remove one workspace.
     pub prune_median_s: f64,
+    /// 95th percentile of the timed prunes in a run.
+    pub prune_p95_s: f64,
 }
 
 /// One row of results.
@@ -41,13 +55,16 @@ pub struct Row {
 }
 
 /// CSV header, matching [`Row::to_csv`].
-pub const CSV_HEADER: &str = "run,fixture,tracked_files,method,agents,create_median_s,create_total_s,ready_first_s,ready_median_s,disk_added_bytes,prune_median_s,status";
+pub const CSV_HEADER: &str = "run,fixture,tracked_files,method,agents,create_median_s,create_p95_s,create_total_s,ready_first_s,ready_median_s,disk_added_bytes,inodes_added,entries_added,rss_create_bytes,rss_prune_bytes,prune_median_s,prune_p95_s,status";
 
 pub(crate) fn csv_field(s: &str) -> String {
-    if s.contains([',', '"', '\n']) {
+    // Rows are one line each: a multi-line error (git's, usually) is joined
+    // with spaces rather than quoted across lines.
+    let s = s.replace(['\n', '\r'], " ");
+    if s.contains([',', '"']) {
         format!("\"{}\"", s.replace('"', "\"\""))
     } else {
-        s.to_owned()
+        s
     }
 }
 
@@ -61,15 +78,26 @@ impl Row {
         );
         match &self.outcome {
             Ok(m) => format!(
-                "{head},{:.4},{:.4},{:.4},{:.4},{},{:.4},ok",
+                "{head},{:.4},{:.4},{:.4},{:.4},{:.4},{},{},{},{},{},{:.4},{:.4},ok",
                 m.create_median_s,
+                m.create_p95_s,
                 m.create_total_s,
                 m.ready_first_s,
                 m.ready_median_s,
                 m.disk_added_bytes,
-                m.prune_median_s
+                m.inodes_added.map_or_else(String::new, |v| v.to_string()),
+                m.entries_added,
+                m.rss_create_bytes
+                    .map_or_else(String::new, |v| v.to_string()),
+                m.rss_prune_bytes
+                    .map_or_else(String::new, |v| v.to_string()),
+                m.prune_median_s,
+                m.prune_p95_s
             ),
-            Err(why) => format!("{head},,,,,,,{}", csv_field(why)),
+            Err(why) => {
+                let tail = [""; 12].join(",");
+                format!("{head},{tail},{}", csv_field(why))
+            }
         }
     }
 
@@ -81,8 +109,8 @@ impl Row {
     pub fn from_csv(line: &str) -> anyhow::Result<Self> {
         let fields = split_csv(line);
         anyhow::ensure!(
-            fields.len() == 12,
-            "expected 12 fields, got {}: {line}",
+            fields.len() == 18,
+            "expected 18 fields, got {}: {line}",
             fields.len()
         );
         let num = |i: usize| -> anyhow::Result<f64> {
@@ -90,17 +118,30 @@ impl Row {
                 .parse()
                 .with_context(|| format!("field {i} of {line}"))
         };
-        let outcome = if fields[11] == "ok" {
+        let optional = |i: usize| -> anyhow::Result<Option<u64>> {
+            if fields[i].is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(fields[i].parse()?))
+            }
+        };
+        let outcome = if fields[17] == "ok" {
             Ok(Metrics {
                 create_median_s: num(5)?,
-                create_total_s: num(6)?,
-                ready_first_s: num(7)?,
-                ready_median_s: num(8)?,
-                disk_added_bytes: fields[9].parse()?,
-                prune_median_s: num(10)?,
+                create_p95_s: num(6)?,
+                create_total_s: num(7)?,
+                ready_first_s: num(8)?,
+                ready_median_s: num(9)?,
+                disk_added_bytes: fields[10].parse()?,
+                inodes_added: fields[11].parse().ok(),
+                entries_added: fields[12].parse()?,
+                rss_create_bytes: optional(13)?,
+                rss_prune_bytes: optional(14)?,
+                prune_median_s: num(15)?,
+                prune_p95_s: num(16)?,
             })
         } else {
-            Err(fields[11].clone())
+            Err(fields[17].clone())
         };
         Ok(Self {
             run: fields[0].parse()?,
@@ -175,6 +216,8 @@ fn median(values: &mut [f64]) -> f64 {
 pub struct Stat {
     /// Median over runs.
     pub median: f64,
+    /// 95th percentile over runs (equal to the median for one run).
+    pub p95: f64,
     /// (max - min) / median; 0 for a single run.
     pub spread: f64,
     /// Number of runs.
@@ -197,8 +240,10 @@ impl Stat {
         } else {
             (max - min) / median.abs()
         };
+        let p95 = crate::percentile(v.clone(), 95.0);
         Self {
             median,
+            p95,
             spread,
             runs: v.len(),
         }
@@ -216,6 +261,21 @@ fn fmt_secs(s: f64) -> String {
         format!("{:.0} ms", s * 1000.0)
     } else {
         format!("{s:.2} s")
+    }
+}
+
+/// A count of inodes or entries, rounded for display.
+#[allow(clippy::cast_precision_loss)] // display of counts, never exact past 2^53
+fn fmt_count(n: f64) -> String {
+    // Display only; rounding is intended.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let n = n.round() as u64;
+    if n < 10_000 {
+        format!("{n}")
+    } else if n < 10_000_000 {
+        format!("{:.1}k", n as f64 / 1000.0)
+    } else {
+        format!("{:.1}M", n as f64 / 1_000_000.0)
     }
 }
 
@@ -246,26 +306,49 @@ fn cell(stat: &Stat, floor: f64, fmt: fn(f64) -> String) -> String {
 #[derive(Default)]
 struct Group {
     create: Vec<f64>,
+    create_p95: Vec<f64>,
     ready_first: Vec<f64>,
     ready_median: Vec<f64>,
     disk: Vec<f64>,
+    inodes: Vec<f64>,
+    entries: Vec<f64>,
+    rss_create: Vec<f64>,
+    rss_prune: Vec<f64>,
     prune: Vec<f64>,
+    prune_p95: Vec<f64>,
     errors: Vec<String>,
     files: usize,
 }
 
 pub(crate) fn method_order(m: &str) -> usize {
-    ["graft", "graft-fuse", "graft-nfs", "worktree", "clone"]
-        .iter()
-        .position(|x| *x == m)
-        .unwrap_or(9)
+    [
+        "graft",
+        "graft-fuse",
+        "graft-nfs",
+        "worktree",
+        "clone",
+        "clone-shared",
+    ]
+    .iter()
+    .position(|x| *x == m)
+    .unwrap_or(9)
 }
 
 pub(crate) fn fixture_order(f: &str) -> usize {
-    ["small", "medium", "large"]
-        .iter()
-        .position(|x| *x == f)
-        .unwrap_or(9)
+    [
+        "small",
+        "medium",
+        "large",
+        "rust",
+        "tree-1k",
+        "tree-10k",
+        "tree-100k",
+        "mixed",
+        "deep",
+    ]
+    .iter()
+    .position(|x| *x == f)
+    .unwrap_or(9)
 }
 
 /// How many summary values are held to the tolerance, and how they fared.
@@ -280,6 +363,7 @@ struct Counts {
 fn render_row(out: &mut String, method: &str, agents: usize, g: &Group, counts: &mut Counts) {
     let stats = [
         (Stat::of(&g.create), TIME_FLOOR_S),
+        (Stat::of(&g.create_p95), TIME_FLOOR_S),
         (Stat::of(&g.ready_first), TIME_FLOOR_S),
         (Stat::of(&g.ready_median), TIME_FLOOR_S),
         (Stat::of(&g.disk), DISK_FLOOR_BYTES),
@@ -296,19 +380,42 @@ fn render_row(out: &mut String, method: &str, agents: usize, g: &Group, counts: 
         }
     }
     #[allow(clippy::cast_precision_loss)] // agent counts are tiny
-    let per_agent = stats[3].0.median / agents as f64;
+    let per_agent = stats[4].0.median / agents as f64;
+    let count = |v: &[f64]| -> String {
+        if v.is_empty() {
+            "n/a".to_owned()
+        } else {
+            fmt_count(Stat::of(v).median)
+        }
+    };
+    let bytes_of = |v: &[f64]| -> String {
+        if v.is_empty() {
+            "n/a".to_owned()
+        } else {
+            fmt_bytes(Stat::of(v).median)
+        }
+    };
     let _ = writeln!(
         out,
-        "| {method} | {agents} | {} | {} | {} | {} | {} | {} |",
+        "| {method} | {agents} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
         cell(&stats[0].0, TIME_FLOOR_S, fmt_secs),
         cell(&stats[1].0, TIME_FLOOR_S, fmt_secs),
         cell(&stats[2].0, TIME_FLOOR_S, fmt_secs),
-        cell(&stats[3].0, DISK_FLOOR_BYTES, fmt_bytes),
+        cell(&stats[3].0, TIME_FLOOR_S, fmt_secs),
+        cell(&stats[4].0, DISK_FLOOR_BYTES, fmt_bytes),
         fmt_bytes(per_agent),
-        cell(&stats[4].0, TIME_FLOOR_S, fmt_secs),
+        count(&g.inodes),
+        count(&g.entries),
+        bytes_of(&g.rss_create),
+        bytes_of(&g.rss_prune),
+        cell(&stats[5].0, TIME_FLOOR_S, fmt_secs),
     );
     if !g.errors.is_empty() {
-        let _ = writeln!(out, "| | | errors: {} | | | | | |", g.errors.join("; "));
+        let _ = writeln!(
+            out,
+            "| | | errors: {} | | | | | | | | | | |",
+            g.errors.join("; ")
+        );
     }
 }
 
@@ -329,20 +436,43 @@ pub fn summary(rows: &[Row], header: &str) -> String {
         match &r.outcome {
             Ok(m) => {
                 g.create.push(m.create_median_s);
+                g.create_p95.push(m.create_p95_s);
                 g.ready_first.push(m.ready_first_s);
                 g.ready_median.push(m.ready_median_s);
-                #[allow(clippy::cast_precision_loss)] // bytes of disk: far below 2^53
+                #[allow(clippy::cast_precision_loss)] // bytes and counts: far below 2^53
                 g.disk.push(m.disk_added_bytes as f64);
+                if let Some(n) = m.inodes_added {
+                    #[allow(clippy::cast_precision_loss)]
+                    g.inodes.push(n as f64);
+                }
+                #[allow(clippy::cast_precision_loss)]
+                g.entries.push(m.entries_added as f64);
+                if let Some(n) = m.rss_create_bytes {
+                    #[allow(clippy::cast_precision_loss)]
+                    g.rss_create.push(n as f64);
+                }
+                if let Some(n) = m.rss_prune_bytes {
+                    #[allow(clippy::cast_precision_loss)]
+                    g.rss_prune.push(n as f64);
+                }
                 g.prune.push(m.prune_median_s);
+                g.prune_p95.push(m.prune_p95_s);
             }
             Err(e) => g.errors.push(format!("run {}: {e}", r.run)),
         }
     }
     let method_name = |order: usize| {
-        ["graft", "graft-fuse", "graft-nfs", "worktree", "clone"]
-            .get(order)
-            .copied()
-            .unwrap_or("?")
+        [
+            "graft",
+            "graft-fuse",
+            "graft-nfs",
+            "worktree",
+            "clone",
+            "clone-shared",
+        ]
+        .get(order)
+        .copied()
+        .unwrap_or("?")
     };
 
     let mut out = String::from(header);
@@ -354,15 +484,15 @@ pub fn summary(rows: &[Row], header: &str) -> String {
             let _ = write!(
                 out,
                 "\n## {fixture} ({} tracked files)\n\n\
-                 | method | agents | create (median) | ready, first agent | ready, later agents (median) | disk added, all agents | disk per agent | prune (median) |\n\
-                 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
+                 | method | agents | create (median) | create (p95) | ready, first agent | ready, later agents (median) | disk added, all agents | disk per agent | inodes added | entries added | rss: create | rss: prune | prune (median) |\n\
+                 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |\n",
                 g.files
             );
         }
         if g.create.is_empty() {
             let _ = writeln!(
                 out,
-                "| {} | {agents} | not measured: {} | | | | | |",
+                "| {} | {agents} | not measured: {} | | | | | | | | | | |",
                 method_name(*method),
                 g.errors.join("; ")
             );
@@ -405,11 +535,17 @@ mod tests {
             agents: 4,
             outcome: Ok(Metrics {
                 create_median_s: create,
+                create_p95_s: create * 1.1,
                 create_total_s: create * 4.0,
                 ready_first_s: create + 1.0,
                 ready_median_s: create + 0.5,
                 disk_added_bytes: disk,
+                inodes_added: Some(1234),
+                entries_added: 4321,
+                rss_create_bytes: Some(3 << 20),
+                rss_prune_bytes: Some(2 << 20),
                 prune_median_s: 0.05,
+                prune_p95_s: 0.06,
             }),
         }
     }
@@ -423,7 +559,7 @@ mod tests {
             ..r
         };
         assert_eq!(Row::from_csv(&skipped.to_csv()).unwrap(), skipped);
-        assert_eq!(CSV_HEADER.split(',').count(), 12);
+        assert_eq!(CSV_HEADER.split(',').count(), 18);
     }
 
     #[test]

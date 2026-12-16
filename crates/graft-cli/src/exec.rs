@@ -7,7 +7,6 @@ use std::process::{Command, ExitCode};
 
 use anyhow::{Context, bail};
 use graft_core::GraftState;
-use graft_fs::FsBackend;
 
 use crate::grafts::{daemon, find, open, parse_name};
 use crate::{Environment, Output, emit};
@@ -26,27 +25,28 @@ pub(crate) fn exec(args: &ExecArgs, env: &Environment) -> anyhow::Result<ExitCod
     let ctx = open(env)?;
     let record = find(&ctx.located.store, &name)?;
     if record.state != GraftState::Live {
-        bail!(
-            "graft {name} is {}; only live grafts can run commands",
-            record.state
-        );
+        return Err(crate::grafts::needs_live(&ctx, &record, "run commands"));
     }
 
     let mut out = Output::default();
     let mount = if record.backend.is_virtual() {
         daemon(&ctx.home, &mut out)?.mount(&ctx.located.record.id, &name)?
     } else {
-        ctx.backend.path(&name)
+        ctx.dir(&record)
     };
     let dir = mount
         .canonicalize()
         .with_context(|| format!("resolving graft {name}'s directory at {}", mount.display()))?;
-    let expected = ctx
-        .root_dir()
-        .canonicalize()
-        .context("resolving Root's storage directory")?
-        .join("mounts")
-        .join(name.as_str());
+    // The directory must be the graft's own, not a symlink that took its
+    // place: canonicalising `dir` and leaving the last component of the
+    // expected path as written is what tells them apart.
+    let expected = match (mount.parent(), mount.file_name()) {
+        (Some(parent), Some(leaf)) => parent
+            .canonicalize()
+            .with_context(|| format!("resolving {}", parent.display()))?
+            .join(leaf),
+        _ => mount.clone(),
+    };
     if dir != expected || !dir.is_dir() {
         bail!("graft {name} is not a directory at {}", expected.display());
     }

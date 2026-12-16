@@ -98,7 +98,12 @@ fn same_function_is_symbol_level_and_different_functions_path_level() {
     let a = f.new_graft("a");
     let b = f.new_graft("b");
     let c = f.new_graft("c");
-    assert_eq!(f.ok(&["radar"]), "No overlaps between live grafts.\n");
+    let early = f.ok(&["radar"]);
+    assert!(
+        early.starts_with("No overlaps between live grafts.\n"),
+        "{early}"
+    );
+    assert_eq!(early.matches("nothing changed").count(), 3, "{early}");
     edit(&a, "lib.rs", "    1\n", "    10\n");
     edit(&b, "lib.rs", "    1\n", "    11\n");
     edit(&c, "lib.rs", "    3\n", "    30\n");
@@ -114,10 +119,114 @@ fn same_function_is_symbol_level_and_different_functions_path_level() {
     );
     let table = f.ok(&["radar"]);
     assert!(table.starts_with("LEVEL"), "{table}");
+    let work: Vec<&str> = table
+        .lines()
+        .skip_while(|l| !l.starts_with("GRAFT  "))
+        .skip(1)
+        .take(3)
+        .collect();
+    assert_eq!(work.len(), 3, "one row per live graft: {table}");
+    assert!(
+        work[0].starts_with("a ") && work[0].contains("lib.rs"),
+        "{table}"
+    );
+    assert!(
+        work[1].starts_with("b ") && work[1].contains("lib.rs"),
+        "{table}"
+    );
+    assert!(
+        work[2].starts_with("c ") && work[2].contains("README.md"),
+        "{table}"
+    );
     assert!(
         table.contains("note: behaviour checks are off: graft.toml has no [radar] test"),
         "{table}"
     );
+}
+
+/// Radar says what each live graft would touch, not only whether two of
+/// them overlap: a path list with a count, bounded in the text report and
+/// listed in full with `--paths`. The overlap verdict and the JSON keys
+/// radar already had are unchanged (GRAF-26, ADR 0057).
+#[test]
+fn work_lists_what_each_live_graft_touches() {
+    let files: Vec<(&str, &str)> = std::iter::once(("lib.rs", LIB))
+        .chain([
+            ("f1.txt", "1\n"),
+            ("f2.txt", "2\n"),
+            ("f3.txt", "3\n"),
+            ("f4.txt", "4\n"),
+            ("f5.txt", "5\n"),
+            ("f6.txt", "6\n"),
+            ("f7.txt", "7\n"),
+        ])
+        .collect();
+    let f = Fixture::new(&files);
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    assert!(
+        f.ok(&["radar"]).contains("nothing changed"),
+        "an untouched graft says so"
+    );
+    for n in 1..=7 {
+        std::fs::write(a.join(format!("f{n}.txt")), format!("{n} edited\n")).unwrap();
+    }
+    edit(&a, "lib.rs", "    1\n", "    10\n");
+    edit(&b, "lib.rs", "    2\n", "    20\n");
+
+    // The verdict is unchanged, and now says what each graft would land.
+    let table = f.ok(&["radar"]);
+    assert!(table.contains("a + b"), "{table}");
+    assert!(table.contains("TOUCHES"), "{table}");
+    let rows: Vec<&str> = table
+        .lines()
+        .skip_while(|l| !l.starts_with("GRAFT  "))
+        .filter(|l| l.starts_with("a ") || l.starts_with("b "))
+        .collect();
+    assert_eq!(rows.len(), 2, "one row per live graft: {table}");
+    assert!(rows[0].starts_with("a "), "{table}");
+    assert!(rows[0].contains('8'), "a changed eight paths: {table}");
+    assert!(
+        rows[0].contains("(+3 more; `graft radar --paths` lists every path)"),
+        "five paths, then a count of the rest: {table}"
+    );
+    assert!(!rows[0].contains("f7.txt"), "the list is bounded: {table}");
+    assert!(
+        rows[1].starts_with("b ") && rows[1].contains("lib.rs"),
+        "{table}"
+    );
+
+    // --paths lists every path, `--verbose` too.
+    for flag in ["--paths", "--verbose"] {
+        let all = f.ok(&["radar", flag]);
+        assert!(all.contains("f6.txt") && all.contains("f7.txt"), "{all}");
+        assert!(!all.contains(" more"), "{all}");
+    }
+
+    // JSON keeps its shape and carries every path.
+    let v = f.json(&[]);
+    assert_eq!(
+        levels(&v),
+        [("path".to_owned(), "a+b".to_owned(), String::new())]
+    );
+    let work = v["work"].as_array().unwrap();
+    assert_eq!(work.len(), 2, "{v}");
+    assert_eq!(work[0]["name"], "a");
+    assert_eq!(work[0]["changed"], 8);
+    let paths: Vec<&str> = work[0]["paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "f1.txt", "f2.txt", "f3.txt", "f4.txt", "f5.txt", "f6.txt", "f7.txt", "lib.rs"
+        ]
+    );
+    assert_eq!(work[1]["name"], "b");
+    assert_eq!(work[1]["changed"], 1);
 }
 
 /// AGENTS.md Phase 12 target: a same-function overlap is reported at
@@ -183,23 +292,7 @@ fn a_seeded_behavioural_conflict_is_detected() {
         ("test_calc.py", "import calc\nassert calc.total(5) == 10\n"),
         ("graft.toml", RADAR_TOML),
     ]);
-    let a = f.new_graft("a");
-    let b = f.new_graft("b");
-    // a renames rate() and updates its caller; b adds a function calling
-    // rate(). Each passes alone; calc.py merges cleanly; merged, b's test
-    // fails.
-    edit(&a, "calc.py", "def rate():", "def unit_rate():");
-    edit(&a, "calc.py", "x * rate()", "x * unit_rate()");
-    std::fs::write(
-        b.join("calc.py"),
-        format!("{CALC}\n\ndef discount(x):\n    return total(x) - rate()\n"),
-    )
-    .unwrap();
-    std::fs::write(
-        b.join("test_discount.py"),
-        "import calc\nassert calc.discount(5) == 8\n",
-    )
-    .unwrap();
+    let (_a, b) = seeded_pair(&f);
 
     // The command needs approval before it runs.
     let v = f.json(&["--check"]);
@@ -240,6 +333,57 @@ fn a_seeded_behavioural_conflict_is_detected() {
         .flatten()
         .collect();
     assert!(left.is_empty(), "radar left {left:?}");
+}
+
+/// Two grafts whose tests pass alone and fail merged: `a` renames
+/// `rate()` and updates its caller, `b` adds a function calling `rate()`.
+/// `calc.py` merges cleanly, and merged, b's test fails.
+fn seeded_pair(f: &Fixture) -> (PathBuf, PathBuf) {
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    edit(&a, "calc.py", "def rate():", "def unit_rate():");
+    edit(&a, "calc.py", "x * rate()", "x * unit_rate()");
+    std::fs::write(
+        b.join("calc.py"),
+        format!("{CALC}\n\n\ndef discount(x):\n    return total(x) - rate()\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        b.join("test_discount.py"),
+        "import calc\nassert calc.discount(5) == 8\n",
+    )
+    .unwrap();
+    (a, b)
+}
+
+/// A behaviour check runs under `bash` when it is available and gets a
+/// writable home of its own, like Integrate's gate (ADR 0053): arrays,
+/// `[[ ... ]]` and a cache under `$HOME` work in `[radar] test`, so the
+/// seeded conflict is still measured rather than reported as a broken
+/// command.
+#[test]
+fn a_behaviour_check_runs_under_bash_with_a_writable_home() {
+    let toml = r#"[radar]
+test = 'files=(test_*.py); for t in ${files[@]}; do [[ -f $t ]] && mkdir -p "$HOME/.cache/godot" && printf x > "$HOME/.cache/godot/hit" && python3 $t || exit 1; done'
+timeout_secs = 120
+"#;
+    let f = Fixture::new(&[
+        ("calc.py", CALC),
+        ("test_calc.py", "import calc\nassert calc.total(5) == 10\n"),
+        ("graft.toml", toml),
+    ]);
+    let _ = seeded_pair(&f);
+    f.ok(&["trust"]);
+    let v = f.json(&["--check"]);
+    assert_eq!(v["overlaps"][0]["level"], "behaviour", "{v}");
+    assert_eq!(v["overlaps"][0]["grafts"], serde_json::json!(["a", "b"]));
+    assert!(
+        v["overlaps"][0]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("NameError"),
+        "{v}"
+    );
 }
 
 #[test]

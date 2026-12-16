@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context as _;
 use graft_root::graft::{ChangeKind, FileDiff, GraftRepo};
 use graft_root::tree::ObjectStore;
 use graft_store::GraftRecord;
@@ -41,12 +42,91 @@ pub(crate) fn diffs(
     record: &GraftRecord,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<Vec<FileDiff>> {
+    diffs_since(
+        home,
+        located,
+        root_dir,
+        mount,
+        record,
+        Read {
+            since: &record.base_commit,
+            settle: false,
+        },
+        warnings,
+    )
+}
+
+/// As [`diffs`], for a change set that must be whole: a landing, or a prune
+/// deciding whether work would be lost (ADR 0068). A write the client has
+/// not flushed yet is in the mount and not in the delta, so the client is
+/// made to flush first; a graft whose mount cannot be made to settle is an
+/// error rather than an incomplete change set.
+///
+/// # Errors
+///
+/// As for [`diffs`], plus a failure to settle the mount.
+pub(crate) fn diffs_settled(
+    home: &graft_core::GraftHome,
+    located: &Located,
+    root_dir: &Path,
+    mount: &Path,
+    record: &GraftRecord,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<Vec<FileDiff>> {
+    diffs_since(
+        home,
+        located,
+        root_dir,
+        mount,
+        record,
+        Read {
+            since: &record.base_commit,
+            settle: true,
+        },
+        warnings,
+    )
+}
+
+/// What graft `record` holds beyond the tree of `since`, the graft's delta
+/// laid over that commit instead of its base. For a landed graft `since` is
+/// the commit it landed, so what landed is not counted as work pruning
+/// would lose.
+/// How a graft's changes are read.
+#[derive(Clone, Copy)]
+struct Read<'a> {
+    /// The commit the delta is laid over.
+    since: &'a graft_core::CommitId,
+    /// Make the mount settle before the delta is read: for a change set that
+    /// must be whole (a landing, a prune's safety check, ADR 0068).
+    settle: bool,
+}
+
+fn diffs_since(
+    home: &graft_core::GraftHome,
+    located: &Located,
+    root_dir: &Path,
+    mount: &Path,
+    record: &GraftRecord,
+    read: Read<'_>,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<Vec<FileDiff>> {
+    if read.settle {
+        // Before the daemon sync, so the order is: the client writes back,
+        // graftd journals what it holds, the delta is read.
+        graft_fs::settle_client_writes(record.backend).with_context(|| {
+            format!(
+                "flushing {}'s mount before reading its changes",
+                record.name
+            )
+        })?;
+    }
     sync(home, located, record, warnings);
+    let since = read.since;
     let objects = ObjectStore::open(&located.repo);
     let layers = graft_fs::layer_mounts(&located.store, root_dir, record.id)?;
     let delta = located.store.delta(record.id)?;
     let blobs = BlobStore::new(root_dir.join("blobs"));
-    let diffs = graft_fs::virtual_diffs(&objects, &record.base_commit, layers, &delta, &blobs)?;
+    let diffs = graft_fs::virtual_diffs(&objects, since, layers, &delta, &blobs)?;
     let added: Vec<PathBuf> = diffs
         .iter()
         .filter(|d| d.change.kind == ChangeKind::Added)
@@ -80,31 +160,51 @@ pub(crate) fn disk(
     )?)
 }
 
-/// Why pruning would lose work, if it would: changes against the base, or
-/// commits in the graft's `.git` that Root does not have.
+/// Why pruning would lose work, if it would: what the graft holds beyond
+/// `since` (its base, or the commit a landed graft landed), or commits in
+/// the graft's `.git` that Root does not have.
 pub(crate) fn work_at_risk(
     home: &graft_core::GraftHome,
     located: &Located,
     root_dir: &Path,
     mount: &Path,
     record: &GraftRecord,
+    since: &graft_core::CommitId,
 ) -> anyhow::Result<Option<String>> {
     let mut why = String::new();
     let mut warnings = Vec::new();
-    let changes = diffs(home, located, root_dir, mount, record, &mut warnings)?;
+    let changes = diffs_since(
+        home,
+        located,
+        root_dir,
+        mount,
+        record,
+        Read {
+            since,
+            settle: true,
+        },
+        &mut warnings,
+    )?;
     if !changes.is_empty() {
         let shown: Vec<_> = changes
             .iter()
             .take(5)
             .map(|d| d.change.path.display().to_string())
             .collect();
-        let _ = write!(why, "  changes since base: {}", shown.join(", "));
+        let what = if since == &record.base_commit {
+            "changes since base".to_owned()
+        } else {
+            format!("changes since it landed at {}", since.short(7))
+        };
+        let _ = write!(why, "  {what}: {}", shown.join(", "));
         if changes.len() > shown.len() {
             let _ = write!(why, " (and {} more)", changes.len() - shown.len());
         }
         why.push('\n');
     }
-    if has_git(located, root_dir, mount, record) {
+    if since == &record.base_commit && has_git(located, root_dir, mount, record) {
+        // A landed graft's delta already holds what its own commits changed,
+        // so comparing it with the landed commit covers them (ADR 0060).
         match GraftRepo::open(mount).and_then(|g| g.unintegrated(&located.repo)) {
             Ok(lost) => {
                 for l in lost {

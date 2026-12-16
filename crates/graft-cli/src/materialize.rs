@@ -5,11 +5,19 @@
 //! (committed as asked, and pushed for a pull request), for tools that cannot work on a graft directly. Import is the way back:
 //! it makes a graft's files match a directory or branch, so the graft's
 //! delta becomes the difference between that tree and the graft's base.
+//!
+//! A branch is written the way git would write it from a checkout of the
+//! base with the changes over it, without the checkout: the base tree is in
+//! Root's object store already, so only the changed blobs and the trees on
+//! their paths are written, and the branch moves with one compare-and-swap
+//! ref update at the end. A failure before that leaves objects git will
+//! collect, and no branch.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, bail};
 use graft_core::{CommitId, GraftId, GraftName, GraftState};
@@ -203,21 +211,15 @@ pub(crate) fn materialize(args: &MaterializeArgs, env: &Environment) -> anyhow::
         bail!("--push takes a remote name, not {remote}");
     }
     let mut out = Output::default();
-    let diffs = changes(&ctx, &record, &mut out)?;
-    let scratch = Scratch::new(&ctx, &record.base_commit)?;
-    apply_changes(&ctx, &record, &scratch.path, &diffs)?;
+    let diffs = crate::timing::time("materialize:changes", || changes(&ctx, &record, &mut out))?;
     if let Some(b) = &args.branch {
-        commit_branch(
-            &ctx,
-            &record,
-            args,
-            b,
-            tip.as_ref(),
-            &scratch.path,
-            &mut out,
-        )?;
+        commit_branch(&ctx, &record, args, b, tip.as_ref(), &diffs, &mut out)?;
     }
     if let Some(dir) = &args.dir {
+        // The files are wanted on disk too: a checkout of the base with the
+        // changes written over it.
+        let scratch = Scratch::new(&ctx, &record.base_commit)?;
+        apply_changes(&ctx, &record, &scratch.path, &diffs)?;
         // An empty directory may be there already; rmdir cannot remove
         // anything else.
         if dir.exists() {
@@ -282,10 +284,10 @@ fn message(args: &MaterializeArgs, name: &GraftName) -> anyhow::Result<String> {
 /// Paths where `branch_tip` has changes that committing `tree` on it would
 /// undo: what the branch changed since the graft last put its files there
 /// (its newest commit with the graft's trailer, else the graft's base),
-/// merged with `tree`, must give `tree` back. `scratch` has both commits
-/// and the tree.
+/// merged with `tree`, must give `tree` back. `root` has both commits and
+/// the tree.
 fn undone_paths(
-    scratch: &Path,
+    root: &Path,
     record: &graft_store::GraftRecord,
     branch_tip: &CommitId,
     tree: &str,
@@ -293,7 +295,7 @@ fn undone_paths(
     let range = format!("{}..{}", record.base_commit.as_str(), branch_tip.as_str());
     let grep = format!("--grep=Graft: {} {}", record.name, record.id);
     let last = git(
-        scratch,
+        root,
         &["log", "-1", "--format=%H", "--fixed-strings", &grep, &range],
     )?;
     let since = if last.is_empty() {
@@ -302,7 +304,7 @@ fn undone_paths(
         last
     };
     let candidate = git(
-        scratch,
+        root,
         &[
             "commit-tree",
             tree,
@@ -314,7 +316,7 @@ fn undone_paths(
     )?;
     let merged = std::process::Command::new("git")
         .arg("-C")
-        .arg(scratch)
+        .arg(root)
         .args(["merge-tree", "--write-tree", "--name-only", "--no-messages"])
         .arg(format!("--merge-base={since}"))
         .args([candidate.as_str(), branch_tip.as_str()])
@@ -326,7 +328,7 @@ fn undone_paths(
     let paths = match merged.status.code() {
         Some(0) if merged_tree == tree => return Ok(Vec::new()),
         Some(0) => git(
-            scratch,
+            root,
             &["diff", "--name-only", "--no-renames", tree, merged_tree],
         )?,
         // Conflicts: the paths follow the tree.
@@ -356,23 +358,18 @@ fn append_onto(
     record: &graft_store::GraftRecord,
     branch: &str,
     tip: &CommitId,
-    scratch: &Path,
+    root: &Path,
     tree: &str,
 ) -> anyhow::Result<CommitId> {
     let name = &record.name;
     let base = record.base_commit.as_str();
-    if git(
-        scratch,
-        &["merge-base", "--is-ancestor", base, tip.as_str()],
-    )
-    .is_err()
-    {
+    if git(root, &["merge-base", "--is-ancestor", base, tip.as_str()]).is_err() {
         bail!(
             "branch {branch} does not contain graft {name}'s base {} (was the graft rebased since?); materialize to a new branch, or pass --parent to choose the commit to build on",
             record.base_commit.short(12)
         );
     }
-    let undone = undone_paths(scratch, record, tip, tree)?;
+    let undone = undone_paths(root, record, tip, tree)?;
     if !undone.is_empty() {
         let shown: Vec<_> = undone.iter().take(5).map(String::as_str).collect();
         bail!(
@@ -388,7 +385,206 @@ fn append_onto(
     Ok(tip.clone())
 }
 
-/// Commits the files checked out at `scratch` and points `branch` (whose
+/// The changes `diffs` make to the graft's base, as edits to its tree.
+fn edits(diffs: &[FileDiff]) -> Vec<graft_root::TreeEdit> {
+    let mut edits: Vec<_> = diffs
+        .iter()
+        .map(|d| graft_root::TreeEdit {
+            path: d.change.path.clone(),
+            content: d.new.clone(),
+            mode: d.mode,
+        })
+        .collect();
+    // A path that turns into a directory (or the reverse) edits both a
+    // path and one below it: the removal comes first, so the addition
+    // writes over what is left rather than being removed with it.
+    edits.sort_by(|a, b| a.path.cmp(&b.path));
+    edits
+}
+
+/// The graft's files as a tree of Root, written to its object store: the
+/// tree a checkout of the base with the graft's changes written over it
+/// would commit, without the checkout or the re-hashing of files this
+/// graft did not touch.
+fn tree_of_graft(
+    ctx: &Ctx,
+    record: &graft_store::GraftRecord,
+    diffs: &[FileDiff],
+) -> anyhow::Result<String> {
+    ctx.located
+        .repo
+        .tree_with_edits(&record.base_commit, &edits(diffs))
+        .context("writing the graft's files as a tree in Root")
+}
+
+/// Commits `tree` in Root with `message` and the author, trailers and
+/// signing `args` ask for; returns the commit.
+fn create_commit(
+    ctx: &Ctx,
+    tree: &str,
+    parent: &CommitId,
+    args: &MaterializeArgs,
+    text: &str,
+    name: &GraftName,
+    id: &GraftId,
+) -> anyhow::Result<CommitId> {
+    let root = &ctx.located.record.path;
+    let msg = prepared_message(root, args, text, name, id)?;
+    let mut commit = Command::new("git");
+    commit.arg("-C").arg(root).args(["commit-tree", tree]);
+    commit.args(["-p", parent.as_str()]);
+    commit.args(["-m", &msg]);
+    if let Some(author) = &args.author {
+        let (who, email) = split_author(author)?;
+        commit
+            .env("GIT_AUTHOR_NAME", who)
+            .env("GIT_AUTHOR_EMAIL", email);
+    }
+    if ctx.located.repo.config_bool("commit.gpgsign") == Some(true) {
+        commit.arg("-S");
+    }
+    let out = commit.output().context("running git commit-tree")?;
+    if !out.status.success() {
+        bail!(
+            "git commit-tree failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse()
+        .context("reading the new commit id")
+}
+
+/// The commit message `args` ask for as `git commit --cleanup=whitespace`
+/// and `--trailer` would write it.
+fn prepared_message(
+    root: &Path,
+    args: &MaterializeArgs,
+    text: &str,
+    name: &GraftName,
+    id: &GraftId,
+) -> anyhow::Result<String> {
+    let mut trailers = args.trailer.clone();
+    if !args.no_graft_trailer {
+        trailers.push(format!("Graft: {name} {id}"));
+    }
+    // `git commit --cleanup=whitespace` strips the message the way
+    // `git stripspace` does, then adds the trailers.
+    let stripped = match stripped(text) {
+        Some(stripped) => stripped,
+        None => git_with_input(root, &["stripspace"], text.as_bytes())?,
+    };
+    if trailers.is_empty() {
+        return Ok(stripped);
+    }
+    let mut command = vec!["interpret-trailers".to_owned()];
+    command.extend(trailers.iter().map(|t| format!("--trailer={t}")));
+    let command: Vec<&str> = command.iter().map(String::as_str).collect();
+    git_with_input(root, &command, stripped.as_bytes())
+}
+
+/// `text` as `git stripspace` writes it, when that is the text itself with
+/// one trailing newline, which is what it is for almost every message;
+/// `None` when git has to strip something.
+///
+/// Skipping the `git stripspace` it would otherwise run costs more than the
+/// strip does on a small graft.
+fn stripped(text: &str) -> Option<String> {
+    let body = text.strip_suffix('\n').unwrap_or(text);
+    if body.is_empty() {
+        return None;
+    }
+    let mut blank_before = false;
+    for (i, line) in body.split('\n').enumerate() {
+        // Trailing whitespace, a leading blank line, two blank lines in a
+        // row or a trailing blank line: git stripspace has work to do.
+        if line.trim_end() != line || (line.is_empty() && (i == 0 || blank_before)) {
+            return None;
+        }
+        blank_before = line.is_empty();
+    }
+    if blank_before {
+        return None;
+    }
+    Some(format!("{body}\n"))
+}
+
+/// `Name <email>` split in two, as `git commit --author` reads it.
+fn split_author(author: &str) -> anyhow::Result<(&str, &str)> {
+    let (name, rest) = author
+        .split_once('<')
+        .map_or((None, None), |(n, r)| (Some(n), Some(r)));
+    let (Some(name), Some(email)) = (name, rest.and_then(|r| r.split_once('>'))) else {
+        bail!("--author takes `Name <email>`, not {author}");
+    };
+    let (name, email) = (name.trim(), email.0.trim());
+    if name.is_empty() || email.is_empty() {
+        bail!("--author takes `Name <email>`, not {author}");
+    }
+    Ok((name, email))
+}
+
+/// `git` in `dir` with `input` on stdin; returns stdout with its last
+/// newline kept.
+fn git_with_input(dir: &Path, args: &[&str], input: &[u8]) -> anyhow::Result<String> {
+    use std::io::Write as _;
+
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("running git")?;
+    let mut stdin = child.stdin.take().context("git took no input")?;
+    stdin.write_all(input).context("writing to git")?;
+    drop(stdin);
+    let out = child.wait_with_output().context("running git")?;
+    if !out.status.success() {
+        bail!(
+            "git {} failed: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Points `refs/heads/<branch>` at `commit`, provided the branch is still
+/// what `tip` says (or still absent when `tip` is `None`). Nothing is
+/// changed if it is not, so a concurrent update is never overwritten and a
+/// failure before this leaves no branch behind.
+fn set_branch(
+    ctx: &Ctx,
+    branch: &str,
+    commit: &CommitId,
+    tip: Option<&CommitId>,
+) -> anyhow::Result<()> {
+    let refname = format!("refs/heads/{branch}");
+    let repo = &ctx.located.repo;
+    if repo.head_ref()?.as_deref() == Some(refname.as_str()) {
+        bail!(
+            "branch {branch} is checked out in Root; choose another branch name (Root's working tree is never written by materialize)"
+        );
+    }
+    let expect = match tip {
+        Some(tip) => graft_root::RefExpect::At(tip),
+        None => graft_root::RefExpect::Missing,
+    };
+    repo.set_ref(
+        &refname,
+        commit,
+        expect,
+        &format!("graft: materialize {branch}"),
+    )
+    .with_context(|| format!("recording branch {branch} in Root"))?;
+    Ok(())
+}
+
+/// Commits the graft's files as a tree of Root and points `branch` (whose
 /// tip is `tip`, if it exists) at the commit, then pushes it if asked.
 fn commit_branch(
     ctx: &Ctx,
@@ -396,69 +592,41 @@ fn commit_branch(
     args: &MaterializeArgs,
     branch: &str,
     tip: Option<&CommitId>,
-    scratch: &Path,
+    diffs: &[FileDiff],
     out: &mut Output,
 ) -> anyhow::Result<()> {
     let name = &record.name;
-    git(scratch, &["add", "-A", "--force"])?;
-    let tree = git(scratch, &["write-tree"])?;
     let root = &ctx.located.record.path;
+    let tree = crate::timing::time("materialize:tree", || tree_of_graft(ctx, record, diffs))?;
+    // Where git's path commits: on what --parent names, else on the branch
+    // being appended to, else on the graft's base.
     let parent = match (&args.parent, tip) {
-        (Some(rev), _) => Some(ctx.located.repo.resolve_commit(rev)?),
-        (None, Some(tip)) => Some(append_onto(record, branch, tip, scratch, &tree)?),
-        (None, None) => None,
+        (Some(rev), _) => ctx.located.repo.resolve_commit(rev)?,
+        (None, Some(tip)) => append_onto(record, branch, tip, root, &tree)?,
+        (None, None) => record.base_commit.clone(),
     };
     let up_to_date = tip.is_some_and(|t| {
-        args.parent.is_none()
-            && git(root, &["rev-parse", &format!("{}^{{tree}}", t.as_str())])
-                .is_ok_and(|t| t == tree)
+        args.parent.is_none() && ctx.located.repo.tree_of(t).is_ok_and(|have| have == tree)
     });
     let commit = if up_to_date {
-        let tip = tip.map(CommitId::as_str).unwrap_or_default().to_owned();
+        let tip = tip.cloned().unwrap_or_else(|| record.base_commit.clone());
         let _ = writeln!(
             out.stdout,
             "Branch {branch} already has graft {name}'s files ({})",
-            &tip[..12]
+            tip.short(12)
         );
         tip
     } else {
-        if let Some(parent) = &parent {
-            git(scratch, &["reset", "-q", "--soft", parent.as_str()])?;
-        }
-        let msg_path = scratch.join(".git").join("GRAFT_MATERIALIZE_MSG");
-        std::fs::write(&msg_path, message(args, name)?)?;
-        let msg_arg = msg_path.display().to_string();
-        let mut commit_args = vec![
-            "commit".to_owned(),
-            "-q".to_owned(),
-            "--no-verify".to_owned(),
-            "--allow-empty".to_owned(),
-            "--cleanup=whitespace".to_owned(),
-            "-F".to_owned(),
-            msg_arg,
-        ];
-        if let Some(author) = &args.author {
-            commit_args.push(format!("--author={author}"));
-        }
-        for t in &args.trailer {
-            commit_args.push(format!("--trailer={t}"));
-        }
-        if !args.no_graft_trailer {
-            commit_args.push(format!("--trailer=Graft: {name} {}", record.id));
-        }
-        let commit_args: Vec<&str> = commit_args.iter().map(String::as_str).collect();
-        git(scratch, &commit_args)?;
-        let git_dir = ctx.located.repo.git_dir().display().to_string();
-        let mut push = vec!["push", "-q", "--no-verify"];
-        let lease;
-        if let Some(tip) = tip {
-            lease = format!("--force-with-lease=refs/heads/{branch}:{}", tip.as_str());
-            push.push(&lease);
-        }
-        let refspec = format!("HEAD:refs/heads/{branch}");
-        push.extend([git_dir.as_str(), refspec.as_str()]);
-        git(scratch, &push)?;
-        let commit = git(scratch, &["rev-parse", "HEAD"])?;
+        let commit = create_commit(
+            ctx,
+            &tree,
+            &parent,
+            args,
+            &message(args, name)?,
+            name,
+            &record.id,
+        )?;
+        set_branch(ctx, branch, &commit, tip)?;
         let verb = if tip.is_some() {
             "Added a commit to branch"
         } else {
@@ -468,16 +636,19 @@ fn commit_branch(
             out.stdout,
             "{} {branch} ({})",
             verb.replace("{name}", name.as_str()),
-            &commit[..12]
+            commit.short(12)
         );
         commit
     };
     if let Some(remote) = &args.push {
         let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-        git(root, &["push", "-q", remote, &refspec]).with_context(|| {
+        crate::timing::time("materialize:push-origin", || {
+            git(root, &["push", "-q", remote, &refspec])
+        })
+        .with_context(|| {
             format!(
                 "branch {branch} ({}) is in Root, but pushing it to {remote} failed",
-                &commit[..12]
+                commit.short(12)
             )
         })?;
         let _ = writeln!(out.stdout, "Pushed {branch} to {remote}");
@@ -500,7 +671,7 @@ pub(crate) fn saved_on(
     git(&scratch.path, &["add", "-A", "--force"])?;
     let tree = git(&scratch.path, &["write-tree"])?;
     let own = graft_root::worktree::live_ref(&record.name);
-    let graft_dir = ctx.backend.path(&record.name);
+    let graft_dir = ctx.dir(record);
     let mut places = vec![(
         ctx.located.record.path.clone(),
         vec!["refs/heads", "refs/remotes"],
@@ -609,7 +780,7 @@ pub(crate) fn import(args: &ImportArgs, env: &Environment) -> anyhow::Result<Out
     let target = if record.backend.is_virtual() {
         daemon(&ctx.home, &mut out)?.mount(&ctx.located.record.id, &name)?
     } else {
-        ctx.backend.path(&name)
+        ctx.dir(&record)
     };
     // What the graft has now: its base's files, with its own adds and
     // deletes. Ignored files and layers are not part of it.
@@ -676,4 +847,64 @@ pub(crate) fn import(args: &ImportArgs, env: &Environment) -> anyhow::Result<Out
         )
     );
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stripped;
+
+    /// What `git stripspace` makes of `text`.
+    fn stripspace(text: &str) -> String {
+        use std::io::Write as _;
+
+        let mut child = std::process::Command::new("git")
+            .arg("stripspace")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("git is installed");
+        child
+            .stdin
+            .take()
+            .expect("stdin is piped")
+            .write_all(text.as_bytes())
+            .expect("writing to git");
+        let out = child.wait_with_output().expect("running git");
+        assert!(out.status.success());
+        String::from_utf8(out.stdout).expect("git writes UTF-8")
+    }
+
+    #[test]
+    fn the_message_is_stripped_exactly_as_git_stripspace_strips_it() {
+        let cases = [
+            "chore: materialize graft a",
+            "chore: materialize graft a\n",
+            "feat(x): title\n\nWhy it changed, wrapped at 72 characters because\nthat is what the guide asks for.\n",
+            "one\n\n\ntwo\n",
+            "one\n\n two\n",
+            "no newline at the end",
+            "trailing spaces  \nkept? no\n",
+            "  \n",
+            "\n",
+            "",
+            "line\r\nwith crlf\r\n",
+            "\ttabbed\n",
+            "one\n \ntwo\n",
+            "one\n\n\n\n",
+        ];
+        for text in cases {
+            let git = stripspace(text);
+            if let Some(have) = stripped(text) {
+                assert_eq!(have, git, "fast path for {text:?}");
+            } else {
+                // Only when git would change the text.
+                let body = text.strip_suffix('\n').unwrap_or(text);
+                assert_ne!(
+                    git,
+                    format!("{body}\n"),
+                    "{text:?} did not need git, but was sent to it"
+                );
+            }
+        }
+    }
 }

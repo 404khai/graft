@@ -171,6 +171,25 @@ impl Store {
         self.query_integrations(&filter, i64::from(limit))
     }
 
+    /// The most recent request for graft `id` that landed, if any: where
+    /// `graft reopen` finds the branch a graft landed on.
+    ///
+    /// # Errors
+    ///
+    /// SQLite errors and [`crate::StoreError::Corrupt`].
+    pub fn last_landed(&self, id: GraftId) -> Result<Option<Integration>> {
+        let sql = format!(
+            "SELECT {COLUMNS} FROM integrations
+             WHERE graft_id = ?1 AND state = 'landed'
+             ORDER BY id DESC LIMIT 1"
+        );
+        self.conn
+            .query_row(&sql, [id.to_string()], |r| self.decode_integration(r))
+            .optional()
+            .map_err(|e| self.sql(e))?
+            .transpose()
+    }
+
     /// Every request, oldest first.
     ///
     /// # Errors
@@ -256,5 +275,62 @@ impl Store {
             )
             .map_err(|e| self.sql(e))?;
         Ok(n as u64)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use graft_core::{CommitId, GraftName, Timestamp};
+
+    use crate::{IntegrationState, RootRecord, Store};
+
+    fn fresh() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let record = RootRecord {
+            id: graft_core::RootId::from_bytes([1; 16]),
+            path: std::path::PathBuf::from("/src/app"),
+            first_commit: "a".repeat(40).parse::<CommitId>().unwrap(),
+            registered_at: Timestamp::from_millis(1),
+        };
+        let (store, _) = Store::create(dir.path(), &record).unwrap();
+        (dir, store)
+    }
+
+    /// Reopening a graft needs the request that landed it, and the newest
+    /// one when it has landed more than once.
+    #[test]
+    fn last_landed_is_the_newest_request_that_landed() {
+        let (_dir, mut store) = fresh();
+        let name: GraftName = "api".parse().unwrap();
+        let base = "b".repeat(40).parse::<CommitId>().unwrap();
+        let record = store
+            .create_graft(&name, &base, graft_core::BackendKind::Reflink)
+            .unwrap();
+        assert!(store.last_landed(record.id).unwrap().is_none());
+
+        let first = store
+            .enqueue(record.id, &name, "land", None, false)
+            .unwrap();
+        store
+            .set_integration(first, IntegrationState::Landed, "", Some(&"c".repeat(40)))
+            .unwrap();
+        let second = store
+            .enqueue(record.id, &name, "land", None, false)
+            .unwrap();
+        store
+            .set_integration(second, IntegrationState::Landed, "", Some(&"d".repeat(40)))
+            .unwrap();
+        let failed = store
+            .enqueue(record.id, &name, "land", None, false)
+            .unwrap();
+        store
+            .set_integration(failed, IntegrationState::Failed, "gate failed", None)
+            .unwrap();
+
+        let landed = store.last_landed(record.id).unwrap().unwrap();
+        assert_eq!(landed.id, second);
+        assert_eq!(landed.commit.as_deref(), Some("d".repeat(40).as_str()));
+        assert_eq!(landed.target, "land");
     }
 }

@@ -680,3 +680,89 @@ fn a_failed_build_shows_its_output_and_keeps_no_log() {
         .stderr(predicate::str::contains("rerun with --verbose"));
     assert_eq!(build_logs(&f), Vec::<PathBuf>::new());
 }
+
+/// A home that cannot be written to, as in a container or under a parent
+/// sandbox: a build that writes under `$HOME` must not need it.
+fn read_only_home() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(home.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+    home
+}
+
+/// A layer build gets a home and temp directory of its own, outside the
+/// graft and outside the operator's home (ADR 0055).
+#[test]
+fn a_layer_build_gets_a_writable_home_and_temp_dir() {
+    let build = "mkdir deps && mkdir -p \"$HOME/cache\" && mkdir -p \"$TMPDIR/work\" \
+                 && printf \"%s\" \"$HOME\" > deps/home && printf \"%s\" \"$TMPDIR\" > deps/tmp \
+                 && printf \"%s\" \"$GRAFT_SANDBOX_REAL_HOME\" > deps/real";
+    let f = Fixture::with_toml(&graft_toml(build, None));
+    let real = read_only_home();
+    f.stdout(&["trust"]);
+    f.cmd(&["new", "a"])
+        .env("HOME", real.path())
+        .assert()
+        .success();
+    let deps = f.path("a").join("deps");
+    let home = std::fs::read_to_string(deps.join("home")).unwrap();
+    let tmp = std::fs::read_to_string(deps.join("tmp")).unwrap();
+    assert!(home.contains("scratch-"), "{home}");
+    let scratch = std::path::Path::new(&home).parent().unwrap();
+    assert_eq!(std::path::Path::new(&tmp), scratch.join("tmp"), "{tmp}");
+    assert!(
+        !home.starts_with(&f.path("a").display().to_string()),
+        "the build's home is inside the graft: {home}"
+    );
+    // The operator's home stays reachable read-only, by path.
+    assert_eq!(
+        std::fs::read_to_string(deps.join("real")).unwrap(),
+        real.path().display().to_string()
+    );
+    assert_eq!(
+        std::fs::read_dir(real.path()).unwrap().count(),
+        0,
+        "the build wrote into the operator's home"
+    );
+}
+
+/// A bashism in a build command works, as it does in an agent's terminal
+/// (ADR 0053, ADR 0055).
+#[test]
+#[allow(clippy::print_stderr)] // a skipped check must say so
+fn a_build_command_runs_under_bash() {
+    if Command::new("bash").arg("-c").arg("true").output().is_err() {
+        eprintln!("skipping: bash is not installed");
+        return;
+    }
+    let build = "files=(one two) && mkdir deps && [[ -n ${files[1]} ]] \
+                 && printf \"%s\" \"${files[1]}\" > deps/copy";
+    let f = Fixture::with_toml(&graft_toml(build, None));
+    f.stdout(&["trust"]);
+    f.run(&["new", "a"]).success();
+    assert_eq!(
+        std::fs::read_to_string(f.path("a").join("deps/copy")).unwrap(),
+        "two"
+    );
+}
+
+/// `[shell] program` pins the shell a build runs under, for a machine
+/// whose `sh` is `dash`, and it is part of what `graft trust` approves.
+#[test]
+fn a_named_shell_runs_the_build_and_is_approved() {
+    // An unterminated `if` is a syntax error under dash and under bash in
+    // sh mode alike (macOS's `/bin/sh` is bash), so the failure is checked
+    // on every platform.
+    let toml = format!(
+        "[shell]\nprogram = \"sh\"\n\n{}",
+        graft_toml("if true; then printf open", None)
+    );
+    let f = Fixture::with_toml(&toml);
+    let approved = f.stdout(&["trust"]);
+    assert!(approved.contains("(shell sh)"), "{approved}");
+    f.run(&["new", "a"])
+        .failure()
+        .stderr(predicate::str::contains("under `/"))
+        .stderr(predicate::str::contains("not a failing build"))
+        .stderr(predicate::str::contains("[shell] program"));
+}

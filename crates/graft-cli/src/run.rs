@@ -12,7 +12,6 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context, bail};
 use graft_blueprint::{BLUEPRINT_FILE, SandboxSpec, expand_home, parse_sandbox};
 use graft_core::{CommitId, GraftId, GraftState};
-use graft_fs::FsBackend;
 use graft_root::Repo;
 use graft_sandbox::Policy;
 use graft_store::GraftRecord;
@@ -105,10 +104,7 @@ pub(crate) fn run(args: &RunArgs, env: &Environment) -> anyhow::Result<(Output, 
     let ctx = open(env)?;
     let record = find(&ctx.located.store, &name)?;
     if record.state != GraftState::Live {
-        bail!(
-            "graft {name} is {}; only live grafts can run commands",
-            record.state
-        );
+        return Err(crate::grafts::needs_live(&ctx, &record, "run commands"));
     }
     let mut out = Output::default();
     let mut write = args.write.clone();
@@ -117,7 +113,7 @@ pub(crate) fn run(args: &RunArgs, env: &Environment) -> anyhow::Result<(Output, 
     }
     let started = std::time::Instant::now();
     let command = command_or_shell(&args.command);
-    let ended = run_in(&ctx, &record, &write, &command, &mut out)?;
+    let ended = run_in(&ctx, &record, &write, &command, &mut out, None)?;
     let took = started.elapsed();
     let sandbox = report_sandbox(&ended, &command, took);
     out.warnings.extend(sandbox.note());
@@ -338,17 +334,14 @@ fn registered_writes(
     })
 }
 
-/// Runs `command` confined to graft `record`, with its blueprint's
-/// environment, and waits for it. `extra_write` paths are writable too.
-pub(crate) fn run_in(
+/// The extra writable paths `graft run` and blueprint setup get from the
+/// `[sandbox] write` table at the graft's base, refusing any that have not
+/// been approved.
+pub(crate) fn sandbox_writes(
     ctx: &Ctx,
     record: &GraftRecord,
-    extra_write: &[PathBuf],
-    command: &[OsString],
     out: &mut Output,
-) -> anyhow::Result<Ended> {
-    let name = &record.name;
-    // Extra paths from graft.toml at the base must be approved.
+) -> anyhow::Result<Vec<PathBuf>> {
     let spec = sandbox_at(&ctx.located.repo, &record.base_commit)?;
     let mut unapproved = Vec::new();
     for p in &spec.write {
@@ -383,6 +376,24 @@ pub(crate) fn run_in(
             ));
         }
     }
+    Ok(extra)
+}
+
+/// Runs `command` confined to graft `record`, with its blueprint's
+/// environment, and waits for it. `extra_write` paths are writable too.
+/// `scratch`, when given, is the home and temp directory the command gets
+/// instead of the operator's home, and is added to what it may write
+/// (blueprint setup commands, ADR 0055).
+pub(crate) fn run_in(
+    ctx: &Ctx,
+    record: &GraftRecord,
+    extra_write: &[PathBuf],
+    command: &[OsString],
+    out: &mut Output,
+    scratch: Option<&ScratchHome>,
+) -> anyhow::Result<Ended> {
+    let name = &record.name;
+    let mut extra = sandbox_writes(ctx, record, out)?;
     extra.extend(extra_write.iter().cloned());
 
     // Where the graft is, mounting a virtual one if needed.
@@ -393,12 +404,15 @@ pub(crate) fn run_in(
     };
     let graft_dir = match &mut client {
         Some(c) => c.mount(&ctx.located.record.id, name)?,
-        None => ctx.backend.path(name),
+        None => ctx.dir(record),
     };
     let tmp = tmp_dir(&ctx.root_dir(), record.id);
     create_private_dir(&tmp)?;
     let mut writable = vec![graft_dir.clone(), tmp.clone()];
     writable.extend(extra);
+    if let Some(home) = scratch {
+        writable.push(home.path().to_path_buf());
+    }
     let git = registered_writes(ctx, name, &graft_dir)?;
     writable.extend(git.writable);
     let session = GraftId::random()?.to_string();
@@ -416,14 +430,18 @@ pub(crate) fn run_in(
         .split_first()
         .context("graft run needs a command after --")?;
     let mut cmd = confined(&policy, program, rest)?;
-    cmd.current_dir(&cwd)
-        .envs(blueprint_env)
-        .env("GRAFT_NAME", name.as_str())
+    cmd.current_dir(&cwd).envs(blueprint_env);
+    if let Some(home) = scratch {
+        // `HOME`, `XDG_*`, `TMPDIR` and the rest point into the scratch
+        // area, and `GRAFT_SANDBOX_REAL_HOME` at the operator's home.
+        cmd.envs(home.env());
+    } else {
+        let tmp = &policy.writable()[1];
+        cmd.env("TMPDIR", tmp).env("TMP", tmp).env("TEMP", tmp);
+    }
+    cmd.env("GRAFT_NAME", name.as_str())
         .env("GRAFT_ID", record.id.to_string())
-        .env("GRAFT_RUN", &session)
-        .env("TMPDIR", &policy.writable()[1])
-        .env("TMP", &policy.writable()[1])
-        .env("TEMP", &policy.writable()[1]);
+        .env("GRAFT_RUN", &session);
 
     let actor = format!("run:{session}");
     if let Some(c) = &mut client {
@@ -452,27 +470,140 @@ pub(crate) fn run_in(
     })
 }
 
-/// Runs shell command `script` confined to scratch checkout `dir`, with
-/// `env`, a private `TMPDIR` inside `dir`, and a timeout. Returns its exit
-/// status (`None`: killed at the timeout) and the last 4,000 bytes of its
-/// output. Used by Radar's checks and Integrate's gate and resolver.
+/// A writable home and temp area for one scratch run: Integrate's test
+/// gate and resolver, a Radar behaviour check (ADR 0053), a layer build or
+/// a blueprint's setup commands (ADR 0055).
+///
+/// It is created under the Root's `tmp/`, outside the checkout the run
+/// happens in, and removed when the run ends. A suite that writes its
+/// cache, logs or `user://` data under `$HOME`, `$XDG_*` or `$TMPDIR` then
+/// works without redirecting them into the tree, where the gate's writes
+/// become part of what lands.
+pub(crate) struct ScratchHome {
+    root: PathBuf,
+}
+
+impl ScratchHome {
+    /// `base/scratch-<n>/`, with `home/` (and the XDG directories in it),
+    /// `tmp/` and `run/` made mode 0700. `base` must exist: the Root's
+    /// `tmp/`.
+    pub(crate) fn create(base: &Path) -> anyhow::Result<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let root = base.join(format!("scratch-{}-{nanos}", std::process::id()));
+        for dir in [
+            "home/.config",
+            "home/.cache",
+            "home/.local/share",
+            "home/.local/state",
+            "tmp",
+            "run",
+        ] {
+            create_private_dir(&root.join(dir))?;
+        }
+        Ok(Self { root })
+    }
+
+    /// The scratch area itself, for a command that wants a path inside it.
+    pub(crate) fn path(&self) -> &Path {
+        &self.root
+    }
+
+    /// A subdirectory of the scratch area, made mode 0700.
+    pub(crate) fn dir(&self, name: &str) -> anyhow::Result<PathBuf> {
+        let dir = self.root.join(name);
+        create_private_dir(&dir)?;
+        Ok(dir)
+    }
+
+    /// The environment a run gets: a home of its own and the temp
+    /// directories pointing into it.
+    pub(crate) fn env(&self) -> Vec<(OsString, OsString)> {
+        let home = self.root.join("home");
+        let tmp = self.root.join("tmp");
+        let mut env: Vec<(OsString, OsString)> = [
+            ("HOME", home.clone()),
+            ("XDG_CONFIG_HOME", home.join(".config")),
+            ("XDG_CACHE_HOME", home.join(".cache")),
+            ("XDG_DATA_HOME", home.join(".local/share")),
+            ("XDG_STATE_HOME", home.join(".local/state")),
+            ("XDG_RUNTIME_DIR", self.root.join("run")),
+            ("TMPDIR", tmp.clone()),
+            ("TMP", tmp.clone()),
+            ("TEMP", tmp),
+            ("GRAFT_SANDBOX_HOME", self.root.clone()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (OsString::from(k), v.into_os_string()))
+        .collect();
+        // `git` reads `$HOME/.gitconfig`; with the home moved, commit
+        // identity, `core.excludesFile` and `url.*.insteadOf` would be
+        // lost. Keep the user's own file reachable, read-only.
+        if std::env::var_os("GIT_CONFIG_GLOBAL").is_none()
+            && let Some(real) = std::env::var_os("HOME")
+        {
+            let gitconfig = Path::new(&real).join(".gitconfig");
+            if gitconfig.is_file() {
+                env.push((
+                    OsString::from("GIT_CONFIG_GLOBAL"),
+                    gitconfig.into_os_string(),
+                ));
+            }
+        }
+        // The operator's home, for a command that needs to read something
+        // in it by path (helping discover a toolchain the moved HOME hid).
+        if let Some(real) = std::env::var_os("HOME") {
+            env.push((OsString::from("GRAFT_SANDBOX_REAL_HOME"), real));
+        }
+        env
+    }
+}
+
+impl Drop for ScratchHome {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.root) {
+            tracing::warn!(dir = %self.root.display(), "could not remove scratch home: {e}");
+        }
+    }
+}
+
+/// Runs `script` under `shell` confined to scratch checkout `dir`, with a
+/// writable home and `TMPDIR` of its own under `home_base`, `env` on top
+/// of the home environment, and a timeout. Returns its exit status
+/// (`None`: killed at the timeout) and the last 4,000 bytes of its output.
+/// Used by Radar's checks and Integrate's gate and resolver.
 pub(crate) fn run_scratch(
     dir: &Path,
+    home_base: &Path,
+    shell: &Path,
+    script: &str,
+    env: &[(&str, &str)],
+    timeout: std::time::Duration,
+) -> anyhow::Result<(Option<std::process::ExitStatus>, String)> {
+    let home = ScratchHome::create(home_base)?;
+    run_confined(dir, &home, shell, script, env, timeout)
+}
+
+/// [`run_scratch`] in a home the caller already made, for a run that
+/// needs to put something else there first (`GRAFT_INTEGRATE_INFO`).
+pub(crate) fn run_confined(
+    dir: &Path,
+    home: &ScratchHome,
+    shell: &Path,
     script: &str,
     env: &[(&str, &str)],
     timeout: std::time::Duration,
 ) -> anyhow::Result<(Option<std::process::ExitStatus>, String)> {
     use std::process::Stdio;
-    let tmp = dir.join(".graft-scratch-tmp");
-    create_private_dir(&tmp)?;
-    let policy = Policy::new([dir])?;
-    let log_path = tmp.join("output");
+    let policy = Policy::new([dir, home.path()])?;
+    let log_path = home.path().join("output");
     let log = std::fs::File::create(&log_path)?;
     let command = ["-c", script].map(OsString::from);
-    let mut cmd = confined(&policy, &OsString::from("sh"), &command)?;
+    let mut cmd = confined(&policy, &shell.as_os_str().to_owned(), &command)?;
     cmd.current_dir(dir)
+        .envs(home.env())
         .envs(env.iter().copied())
-        .env("TMPDIR", &tmp)
         .stdin(Stdio::null())
         .stdout(log.try_clone()?)
         .stderr(log);
@@ -493,7 +624,6 @@ pub(crate) fn run_scratch(
     };
     let output = std::fs::read(&log_path).unwrap_or_default();
     let tail = String::from_utf8_lossy(&output[output.len().saturating_sub(4000)..]).into_owned();
-    std::fs::remove_dir_all(&tmp).with_context(|| format!("removing {}", tmp.display()))?;
     Ok((status, tail))
 }
 

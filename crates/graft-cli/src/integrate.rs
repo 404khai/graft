@@ -23,7 +23,7 @@ use graft_core::{CommitId, GraftId, GraftName, GraftState};
 use graft_fs::{FsBackend, GraftSpec, ReflinkBackend};
 use graft_integrate::{DeletedIn, Merged, Merger, Method};
 use graft_root::Repo;
-use graft_root::graft::{Change, ChangeKind, FileDiff, GraftRepo};
+use graft_root::graft::{Change, ChangeKind, ChangeTimes, FileDiff, GraftRepo};
 use graft_store::{GraftRecord, Integration, IntegrationState};
 
 use crate::grafts::{Ctx, find, open, parse_name};
@@ -75,10 +75,83 @@ pub(crate) struct IntegrateArgs {
     /// A task description for the resolver hook.
     #[arg(long, value_name = "FILE")]
     task: Option<PathBuf>,
+    /// Commit in Root and stop there: `graft land --no-push` for the branch
+    /// Root has checked out.
+    #[arg(long)]
+    commit: bool,
+    /// Commit in Root and push it to the branch's upstream: the same as
+    /// `graft land`.
+    #[arg(long)]
+    push: bool,
     /// Print JSON: `{"results": [{graft, target, state, code, commit, commits, commit_count,
-    /// output}], "gated": bool, "radar": [overlaps involving them]}`.
+    /// checkout, output}], "gated": bool, "radar": [overlaps involving them]}`.
     #[arg(long)]
     json: bool,
+}
+
+impl IntegrateArgs {
+    /// The call `graft land` makes (ADR 0058): onto the branch Root has
+    /// checked out, fast-forwarding it, asking for JSON back.
+    pub(crate) fn landing(names: Vec<String>, target: &str, args: &crate::land::LandArgs) -> Self {
+        Self {
+            names,
+            onto: Some(target.to_owned()),
+            create_branch: false,
+            test: None,
+            message: args.message(),
+            squash: args.squash(),
+            dry_run: args.dry_run(),
+            prune: args.prune(),
+            update_checkout: true,
+            allow_dirty: args.allow_dirty(),
+            task: None,
+            commit: false,
+            push: false,
+            json: true,
+        }
+    }
+
+    /// Whether this call asks for `graft land` instead: `--commit` lands
+    /// without pushing, `--push` lands and pushes.
+    pub(crate) fn lands(&self) -> bool {
+        self.commit || self.push
+    }
+
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    pub(crate) fn onto(&self) -> Option<&str> {
+        self.onto.as_deref()
+    }
+
+    pub(crate) fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    pub(crate) fn squash(&self) -> bool {
+        self.squash
+    }
+
+    pub(crate) fn push(&self) -> bool {
+        self.push
+    }
+
+    pub(crate) fn prune(&self) -> bool {
+        self.prune
+    }
+
+    pub(crate) fn allow_dirty(&self) -> bool {
+        self.allow_dirty
+    }
+
+    pub(crate) fn dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    pub(crate) fn json(&self) -> bool {
+        self.json
+    }
 }
 
 /// Arguments for `graft queue`.
@@ -102,6 +175,19 @@ pub(crate) struct QueueArgs {
     /// With `--prune`, list what would be removed and remove nothing.
     #[arg(long, requires = "prune")]
     dry_run: bool,
+}
+
+/// Arguments for `graft reopen`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ReopenArgs {
+    /// The graft to reopen.
+    name: String,
+    /// The branch to reopen onto. Defaults to the branch it landed on.
+    #[arg(long, value_name = "BRANCH")]
+    onto: Option<String>,
+    /// Print JSON: `{name, target, base, landed, merged, moved, changed}`.
+    #[arg(long)]
+    json: bool,
 }
 
 /// Arguments for `graft rebase`.
@@ -145,12 +231,16 @@ fn spec_at(repo: &Repo, commit: &CommitId) -> anyhow::Result<IntegrateSpec> {
 
 /// The trust hashes of the integrate gate and resolver.
 pub(crate) fn approvals(spec: &IntegrateSpec) -> Vec<(graft_core::CommandHash, String)> {
+    let shell = spec
+        .shell
+        .as_ref()
+        .map_or_else(String::new, |s| format!(" under `{s}`"));
     let mut out = Vec::new();
     if let Some(t) = &spec.test {
-        out.push(format!("test `{t}`"));
+        out.push(format!("test `{t}`{shell}"));
     }
     if let Some(r) = &spec.resolver {
-        out.push(format!("resolver `{r}`"));
+        out.push(format!("resolver `{r}`{shell}"));
     }
     out.into_iter()
         .map(|item| {
@@ -217,14 +307,19 @@ fn start_of(ctx: &Ctx, branch: &str, create: bool) -> anyhow::Result<Start> {
 }
 
 /// A graft's changes against its base, with contents.
+///
+/// What this returns is committed, so a virtual graft's mount is settled
+/// first: a write the NFS client has not flushed yet is in the mount and not
+/// in the delta, and landing without it would write an incomplete change set
+/// (ADR 0068).
 pub(crate) fn changes(
     ctx: &Ctx,
     record: &GraftRecord,
     out: &mut Output,
 ) -> anyhow::Result<Vec<FileDiff>> {
-    let path = ctx.backend.path(&record.name);
+    let path = ctx.dir(record);
     if record.backend.is_virtual() {
-        return crate::virtual_grafts::diffs(
+        return crate::virtual_grafts::diffs_settled(
             &ctx.home,
             &ctx.located,
             &ctx.root_dir(),
@@ -239,7 +334,7 @@ pub(crate) fn changes(
 /// The permission bits of `path` in the graft, if it is a file there.
 pub(crate) fn graft_mode(ctx: &Ctx, record: &GraftRecord, path: &Path) -> Option<u32> {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::symlink_metadata(ctx.backend.path(&record.name).join(path))
+    std::fs::symlink_metadata(ctx.dir(record).join(path))
         .ok()
         .filter(std::fs::Metadata::is_file)
         .map(|m| m.permissions().mode() & 0o777)
@@ -528,8 +623,7 @@ pub(crate) fn write_entry(path: &Path, contents: Option<&[u8]>, link: bool) -> a
 
 /// Whether `path` is a symlink in the graft.
 pub(crate) fn graft_is_link(ctx: &Ctx, record: &GraftRecord, path: &Path) -> bool {
-    std::fs::symlink_metadata(ctx.backend.path(&record.name).join(path))
-        .is_ok_and(|m| m.file_type().is_symlink())
+    std::fs::symlink_metadata(ctx.dir(record).join(path)).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 /// Admits every change of `record` against other live grafts' claims
@@ -579,22 +673,38 @@ fn has_markers(bytes: &[u8]) -> bool {
 }
 
 /// The commit message for graft `record`.
-fn message_for(ctx: &Ctx, record: &GraftRecord, given: Option<&str>) -> String {
-    let subject = given.map(str::to_owned).or_else(|| {
-        let dir = ctx.backend.path(&record.name);
-        let range = format!("{}..HEAD", record.base_commit);
-        git(&dir, &["log", "--reverse", "--format=%s (%h)", &range])
-            .ok()
-            .map(|s| format!("chore: integrate graft {}\n\n{s}", record.name))
-            .filter(|s| !s.is_empty())
-    });
+fn message_for(
+    ctx: &Ctx,
+    record: &GraftRecord,
+    given: Option<&str>,
+    originals: &[String],
+) -> String {
+    // The subjects come from the commits' own objects: the same text
+    // `git log --format=%s (%h)` prints, without starting a process.
+    let listed = || -> Option<String> {
+        let repo = graft_root::Repo::discover(&ctx.dir(record)).ok()?;
+        let mut lines = Vec::with_capacity(originals.len());
+        for original in originals {
+            let id: CommitId = original.parse().ok()?;
+            let subject = repo.subject(&id).ok()??;
+            lines.push(format!("{subject} ({})", id.short(7)));
+        }
+        Some(format!(
+            "chore: integrate graft {}\n\n{}",
+            record.name,
+            lines.join("\n")
+        ))
+    };
+    let subject = given
+        .map(str::to_owned)
+        .or_else(|| if originals.is_empty() { None } else { listed() });
     let subject = subject.unwrap_or_else(|| format!("chore: integrate graft {}", record.name));
     format!("{subject}\n\nGraft: {} {}\n", record.name, record.id)
 }
 
 /// Commits made in the graft since its base, in dependency order.
 fn original_commits(ctx: &Ctx, record: &GraftRecord) -> anyhow::Result<Vec<String>> {
-    let source = ctx.backend.path(&record.name);
+    let source = ctx.dir(record);
     if record.backend.is_virtual()
         && !crate::virtual_grafts::has_git(&ctx.located, &ctx.root_dir(), &source, record)
     {
@@ -609,28 +719,58 @@ fn original_commits(ctx: &Ctx, record: &GraftRecord) -> anyhow::Result<Vec<Strin
     )
 }
 
-/// Creates the optional final commit and the message file used by publish.
+/// What a landing stages and commits once its tree is final.
+struct Pending<'a> {
+    /// The graft's own change, as the replay left it.
+    diffs: &'a [FileDiff],
+    /// The graft's commits, for the message.
+    originals: &'a [String],
+    /// Commit whatever happened, even an empty change.
+    squash: bool,
+    /// The tracked files' inode change times from before the gate ran: a file
+    /// whose change time moved is staged even when its stat data says nothing.
+    before_gate: &'a ChangeTimes,
+}
+
+/// Stages the checkout and commits it when anything changed (the gate's
+/// writes are part of the change, docs/blueprint.md), or when `squash`
+/// asks for a commit whatever happened.
+///
+/// Staging is what finds the change: `git add -A` refreshes the index and
+/// `git diff-index --cached` then compares it with the head commit's tree,
+/// which is proportional to what changed. Asking `git status` first walked
+/// the whole tree a second time. Also writes the message file publish uses.
 fn commit_pending(
     ctx: &Ctx,
     record: &GraftRecord,
     entry: &Integration,
     dir: &Path,
-    needed: bool,
+    pending: &Pending<'_>,
 ) -> anyhow::Result<(PathBuf, Option<String>)> {
     let message = dir.join(".git").join("GRAFT_INTEGRATE_MSG");
-    std::fs::write(&message, message_for(ctx, record, entry.message.as_deref()))?;
-    let commit = if needed {
-        time("integrate: commit", || git(dir, &["add", "-A"]))?;
-        git(
-            dir,
-            &[
-                "commit",
-                "--allow-empty",
-                "-q",
-                "-F",
-                &message.display().to_string(),
-            ],
-        )?;
+    std::fs::write(
+        &message,
+        message_for(ctx, record, entry.message.as_deref(), pending.originals),
+    )?;
+    // A graft with uncommitted changes gets one final commit even when
+    // those changes end up identical to what already merged (docs/mcp.md):
+    // the commit is the record of the operation.
+    let staged = time("integrate: stage", || {
+        stage_changes(dir, pending.before_gate)
+    })?;
+    let commit = if staged || pending.squash || !pending.diffs.is_empty() {
+        time("integrate: commit", || {
+            git(
+                dir,
+                &[
+                    "commit",
+                    "--allow-empty",
+                    "-q",
+                    "-F",
+                    &message.display().to_string(),
+                ],
+            )
+        })?;
         Some(git(dir, &["rev-parse", "HEAD"])?)
     } else {
         None
@@ -638,93 +778,206 @@ fn commit_pending(
     Ok((message, commit))
 }
 
-/// The changes introduced by one commit, relative to its first parent,
-/// as stored blobs.
-fn commit_diffs(dir: &Path, parent: &str, commit: &str) -> anyhow::Result<Vec<FileDiff>> {
-    let names = Command::new("git")
+/// Stages everything in `dir` and says whether the index now differs from
+/// `HEAD`.
+///
+/// What changed is found by the same comparison `graft status` uses, which
+/// looks at stat data and hashes only files whose metadata differs. `git add
+/// -A` performs the same comparison but with racy-git conservatism: every
+/// entry whose modification time falls in the whole second the index was
+/// written in is rehashed, and a checkout that was just created has all of
+/// its files in that second. On a 10 000-file tree that is 400-650 ms of
+/// hashing per landing; here it is the handful of files that differ.
+fn stage_changes(dir: &Path, before_gate: &ChangeTimes) -> anyhow::Result<bool> {
+    let changed = GraftRepo::open(dir)?.changed_paths_after(Some(before_gate))?;
+    if !changed.is_empty() {
+        let mut input = Vec::with_capacity(changed.len() * 32);
+        for path in &changed {
+            input.extend_from_slice(path.as_os_str().as_bytes());
+            input.push(0);
+        }
+        // `--literal-pathspecs`: a file named `*.txt` is one file.
+        time("integrate: add", || {
+            git_with_input(
+                dir,
+                &[
+                    "--literal-pathspecs".as_ref(),
+                    "add".as_ref(),
+                    "-A".as_ref(),
+                    "--pathspec-from-file=-".as_ref(),
+                    "--pathspec-file-nul".as_ref(),
+                ],
+                &input,
+            )
+        })
+        .with_context(|| {
+            let shown: Vec<_> = changed.iter().take(5).collect();
+            format!(
+                "staging {} changed path{}: {shown:?}{}",
+                changed.len(),
+                if changed.len() == 1 { "" } else { "s" },
+                if changed.len() > 5 { ", ..." } else { "" }
+            )
+        })?;
+    }
+    let out = Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["diff", "--no-renames", "--name-only", "-z", parent, commit])
+        .args(["diff-index", "--cached", "--quiet", "HEAD", "--"])
+        .output()
+        .context("running git diff-index")?;
+    match out.status.code() {
+        Some(0) => Ok(false),
+        // 1 means "differs", which is not an error.
+        Some(1) => Ok(true),
+        _ => bail!(
+            "git diff-index failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ),
+    }
+}
+
+/// One path of `git diff-tree --raw` output: modes, blob ids and status.
+struct RawChange {
+    path: PathBuf,
+    mode: u32,
+    old_mode: Option<u32>,
+    old: Option<String>,
+    new: Option<String>,
+    kind: ChangeKind,
+}
+
+/// The changes introduced by one commit, relative to its first parent,
+/// as stored blobs.
+///
+/// One `git diff-tree --raw` gives every path's modes and blob ids and one
+/// `git cat-file --batch` gives every blob: two processes per commit,
+/// however many files it touched. Asking per file (`diff --name-only`,
+/// `cat-file blob`, `ls-tree` for each mode) was five processes per file.
+fn commit_diffs(dir: &Path, parent: &str, commit: &str) -> anyhow::Result<Vec<FileDiff>> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "diff-tree",
+            "-r",
+            "-z",
+            "--no-renames",
+            "--raw",
+            parent,
+            commit,
+            "--",
+        ])
         .output()?;
-    anyhow::ensure!(names.status.success(), "listing commit changes failed");
-    let mut diffs = Vec::new();
-    for name in names.stdout.split(|b| *b == 0).filter(|b| !b.is_empty()) {
-        let path = PathBuf::from(std::ffi::OsStr::from_bytes(name));
-        let read = |rev: &str| -> anyhow::Result<Option<Vec<u8>>> {
-            let mut object = std::ffi::OsString::from(format!("{rev}:"));
-            object.push(&path);
-            let result = Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(["cat-file", "blob"])
-                .arg(object)
-                .output()?;
-            if !result.status.success() {
-                let entry = Command::new("git")
-                    .arg("-C")
-                    .arg(dir)
-                    .args(["ls-tree", rev, "--"])
-                    .arg(&path)
-                    .output()?;
-                anyhow::ensure!(
-                    entry.status.success() && entry.stdout.is_empty(),
-                    "reading commit file: {}",
-                    String::from_utf8_lossy(&result.stderr)
-                );
-            }
-            Ok(result.status.success().then_some(result.stdout))
-        };
-        let old = read(parent)?;
-        let new = read(commit)?;
-        let mode_rev = if new.is_some() { commit } else { parent };
-        let mode = Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            .args(["ls-tree", mode_rev, "--"])
-            .arg(&path)
-            .output()?;
-        anyhow::ensure!(mode.status.success(), "reading commit file mode failed");
-        let mode = String::from_utf8_lossy(&mode.stdout);
-        let mode = u32::from_str_radix(
-            mode.split_whitespace()
-                .next()
-                .context("missing file mode")?,
-            8,
-        )?;
-        let kind = if old.is_none() {
-            ChangeKind::Added
-        } else if new.is_none() {
-            ChangeKind::Deleted
-        } else {
-            ChangeKind::Modified
-        };
-        let old_mode = if old.is_some() {
-            let entry = Command::new("git")
-                .arg("-C")
-                .arg(dir)
-                .args(["ls-tree", parent, "--"])
-                .arg(&path)
-                .output()?;
-            anyhow::ensure!(entry.status.success(), "reading parent file mode failed");
-            Some(u32::from_str_radix(
-                String::from_utf8_lossy(&entry.stdout)
-                    .split_whitespace()
-                    .next()
-                    .context("missing parent file mode")?,
-                8,
-            )?)
-        } else {
-            None
-        };
-        diffs.push(FileDiff {
-            change: Change { path, kind },
+    anyhow::ensure!(
+        out.status.success(),
+        "listing commit changes failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    let zero = "0".repeat(40);
+    let mut fields = out.stdout.split(|b| *b == 0);
+    let mut raws: Vec<RawChange> = Vec::new();
+    while let Some(header) = fields.next() {
+        if header.is_empty() {
+            break;
+        }
+        let header = String::from_utf8_lossy(header);
+        let mut parts = header.trim_start_matches(':').split(' ');
+        let (old_mode, new_mode) = (
+            parts.next().context("missing old mode")?,
+            parts.next().context("missing new mode")?,
+        );
+        let (old, new) = (
+            parts.next().context("missing old blob")?.to_owned(),
+            parts.next().context("missing new blob")?.to_owned(),
+        );
+        let status = parts.next().context("missing status")?;
+        let path = fields.next().context("missing path")?;
+        let mode = u32::from_str_radix(new_mode, 8)?;
+        let added = status.starts_with('A') || old == zero;
+        let deleted = status.starts_with('D') || new == zero;
+        raws.push(RawChange {
+            path: PathBuf::from(std::ffi::OsStr::from_bytes(path)),
             mode,
-            old_mode,
-            old,
-            new,
+            old_mode: (!added)
+                .then(|| u32::from_str_radix(old_mode, 8))
+                .transpose()?,
+            old: (!added).then_some(old),
+            new: (!deleted).then_some(new),
+            kind: match (added, deleted) {
+                (true, _) => ChangeKind::Added,
+                (_, true) => ChangeKind::Deleted,
+                _ => ChangeKind::Modified,
+            },
         });
     }
-    Ok(diffs)
+    let mut wanted: Vec<String> = Vec::new();
+    for raw in &raws {
+        for id in raw.old.iter().chain(raw.new.iter()) {
+            if !wanted.contains(id) {
+                wanted.push(id.clone());
+            }
+        }
+    }
+    let blobs = if wanted.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        git_cat_file_batch(dir, &wanted)?
+    };
+    let read = |id: &Option<String>| -> Option<Vec<u8>> {
+        id.as_ref().and_then(|id| blobs.get(id).cloned())
+    };
+    Ok(raws
+        .into_iter()
+        .map(|raw| FileDiff {
+            change: Change {
+                path: raw.path,
+                kind: raw.kind,
+            },
+            mode: raw.mode,
+            old_mode: raw.old_mode,
+            old: read(&raw.old),
+            new: read(&raw.new),
+        })
+        .collect())
+}
+
+/// The contents of the blobs `ids`, read by one `git cat-file --batch`.
+fn git_cat_file_batch(
+    dir: &Path,
+    ids: &[String],
+) -> anyhow::Result<std::collections::HashMap<String, Vec<u8>>> {
+    let mut input = Vec::new();
+    for id in ids {
+        input.extend_from_slice(id.as_bytes());
+        input.push(b'\n');
+    }
+    let out = git_with_input(dir, &["cat-file".as_ref(), "--batch".as_ref()], &input)?;
+    let mut found = std::collections::HashMap::with_capacity(ids.len());
+    let mut rest = out.as_slice();
+    while !rest.is_empty() {
+        let Some(nl) = rest.iter().position(|b| *b == b'\n') else {
+            bail!("git cat-file --batch: a header with no newline");
+        };
+        let header = String::from_utf8_lossy(&rest[..nl]).into_owned();
+        let mut parts = header.split(' ');
+        let id = parts.next().unwrap_or_default().to_owned();
+        let kind = parts.next().unwrap_or_default();
+        let size: usize = parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .with_context(|| format!("git cat-file --batch: cannot read {header}"))?;
+        let body = &rest[nl + 1..];
+        anyhow::ensure!(body.len() >= size, "git cat-file --batch: short object");
+        if kind == "blob" {
+            found.insert(id, body[..size].to_vec());
+        }
+        rest = &body[size..];
+        if rest.first() == Some(&b'\n') {
+            rest = &rest[1..];
+        }
+    }
+    Ok(found)
 }
 
 /// Runs git in `dir` with `input` on stdin; its stdout.
@@ -755,10 +1008,90 @@ fn git_with_input(dir: &Path, args: &[&std::ffi::OsStr], input: &[u8]) -> anyhow
     Ok(output.stdout)
 }
 
+/// The paths among `diffs` whose bytes git would change going between the
+/// working tree and the repository: those with an attribute that selects a
+/// filter, ident expansion or an end-of-line conversion, or any path at all
+/// when `core.autocrlf` converts line endings.
+///
+/// One `git check-attr` call answers for every path. A repository that sets
+/// no such attribute converts nothing, so the callers below skip the
+/// per-file `hash-object`/`cat-file --filters` round trip entirely; that
+/// round trip is how a two-file landing used to spawn eight git processes.
+fn converting_paths(dir: &Path, diffs: &[FileDiff]) -> std::collections::HashSet<PathBuf> {
+    let mut converting = std::collections::HashSet::new();
+    if diffs.is_empty() {
+        return converting;
+    }
+    if graft_root::Repo::discover(dir).is_ok_and(|repo| repo.converts_line_endings()) {
+        converting.extend(diffs.iter().map(|d| d.change.path.clone()));
+        return converting;
+    }
+    let mut input = Vec::new();
+    for d in diffs {
+        input.extend_from_slice(d.change.path.as_os_str().as_bytes());
+        input.push(0);
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args([
+            "check-attr",
+            "--stdin",
+            "-z",
+            "filter",
+            "ident",
+            "text",
+            "eol",
+            "working-tree-encoding",
+        ])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .and_then(|mut child| {
+            use std::io::Write as _;
+            let mut stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| std::io::Error::other("git check-attr has no stdin"))?;
+            let writer = std::thread::spawn(move || stdin.write_all(&input));
+            let out = child.wait_with_output()?;
+            let _ = writer.join();
+            Ok(out)
+        });
+    let Ok(out) = out else {
+        // Cannot ask: convert everything, which is always correct.
+        converting.extend(diffs.iter().map(|d| d.change.path.clone()));
+        return converting;
+    };
+    if !out.status.success() {
+        converting.extend(diffs.iter().map(|d| d.change.path.clone()));
+        return converting;
+    }
+    let fields: Vec<&[u8]> = out.stdout.split(|b| *b == 0).collect();
+    for triple in fields.chunks(3) {
+        let [path, _attr, value] = triple else {
+            continue;
+        };
+        let value = std::str::from_utf8(value).unwrap_or("unspecified");
+        // `unspecified` is the default the attribute has anyway; `unset`
+        // switches a conversion off (`-text`, `-filter`).
+        if value == "unspecified" || value == "unset" {
+            continue;
+        }
+        converting.insert(PathBuf::from(std::ffi::OsStr::from_bytes(path)));
+    }
+    converting
+}
+
 /// Cleans the graft's working-file contents in `diffs` with the graft's
 /// filters.
 fn clean_with_filters(source: &Path, diffs: &mut [FileDiff]) -> anyhow::Result<()> {
+    let converting = converting_paths(source, diffs);
     for diff in diffs {
+        if !converting.contains(&diff.change.path) {
+            continue;
+        }
         let path = diff.change.path.as_os_str();
         for (contents, mode) in [
             (&mut diff.old, diff.old_mode),
@@ -792,9 +1125,18 @@ fn clean_with_filters(source: &Path, diffs: &mut [FileDiff]) -> anyhow::Result<(
     Ok(())
 }
 
-/// Smudges the stored contents in `diffs` with `dir`'s filters.
-fn smudge_with_filters(dir: &Path, diffs: &mut [FileDiff], old: bool) -> anyhow::Result<()> {
+/// Smudges the stored contents in `diffs` with `dir`'s filters, for the
+/// paths in `converting` only.
+fn smudge_with_filters(
+    dir: &Path,
+    diffs: &mut [FileDiff],
+    old: bool,
+    converting: &std::collections::HashSet<PathBuf>,
+) -> anyhow::Result<()> {
     for diff in diffs {
+        if !converting.contains(&diff.change.path) {
+            continue;
+        }
         let link = if old {
             diff.old_mode == Some(0o120_000)
         } else {
@@ -837,21 +1179,29 @@ fn smudge_with_filters(dir: &Path, diffs: &mut [FileDiff], old: bool) -> anyhow:
 /// new sides under the attributes the graft leaves behind.
 fn apply_with_filters(dir: &Path, diffs: &[FileDiff], merger: &Merger) -> anyhow::Result<Applied> {
     let mut diffs = diffs.to_vec();
-    smudge_with_filters(dir, &mut diffs, true)?;
+    // Which paths git would convert under the attributes in force now.
+    let converting = converting_paths(dir, &diffs);
+    smudge_with_filters(dir, &mut diffs, true, &converting)?;
     let (mut attributes, mut rest): (Vec<_>, Vec<_>) = diffs.into_iter().partition(|d| {
         d.change
             .path
             .file_name()
             .is_some_and(|n| n == ".gitattributes")
     });
-    smudge_with_filters(dir, &mut attributes, false)?;
+    smudge_with_filters(dir, &mut attributes, false, &converting)?;
     let mut applied = apply(dir, &attributes, merger)?;
     if !attributes.is_empty() {
         let mut args: Vec<&std::ffi::OsStr> = vec!["add".as_ref(), "-A".as_ref(), "--".as_ref()];
         args.extend(attributes.iter().map(|d| d.change.path.as_os_str()));
         git_with_input(dir, &args, &[])?;
     }
-    smudge_with_filters(dir, &mut rest, false)?;
+    // The `.gitattributes` the graft lands changes what applies to the rest.
+    let converting = if attributes.is_empty() {
+        converting
+    } else {
+        converting_paths(dir, &rest)
+    };
+    smudge_with_filters(dir, &mut rest, false, &converting)?;
     let more = apply(dir, &rest, merger)?;
     applied.structural.extend(more.structural);
     applied.conflicts.extend(more.conflicts);
@@ -888,6 +1238,8 @@ struct Outcome {
     /// What it resolved on the way in: delete/modify conflicts and dropped
     /// sidecars, shown even when it landed.
     notes: Vec<String>,
+    /// What Root's checkout holds after the landing (ADR 0058).
+    checkout: Option<CheckoutState>,
 }
 
 impl Outcome {
@@ -929,6 +1281,7 @@ impl Outcome {
             ungated: false,
             code: None,
             notes: Vec::new(),
+            checkout: None,
         }
     }
 
@@ -961,21 +1314,21 @@ impl Outcome {
             ungated: spec.test.is_none(),
             code: None,
             notes: Vec::new(),
+            checkout: None,
         }
     }
 }
 
-/// Context the resolver hook gets, as files in the scratch checkout.
+/// Context the resolver hook gets, as files in a directory of its own
+/// outside the checkout, so nothing it leaves behind can be committed.
 fn write_resolver_inputs(
     ctx: &Ctx,
     record: &GraftRecord,
-    dir: &Path,
+    info: &Path,
     head: &CommitId,
     diffs: &[FileDiff],
     task: Option<&Path>,
-) -> anyhow::Result<PathBuf> {
-    let info = dir.join(".graft-integrate");
-    std::fs::create_dir_all(&info)?;
+) -> anyhow::Result<()> {
     let graft_diff: String = diffs.iter().map(graft_root::graft::unified_diff).collect();
     std::fs::write(info.join("graft.diff"), graft_diff)?;
     let root_range = format!("{}..{}", record.base_commit, head);
@@ -1001,17 +1354,40 @@ fn write_resolver_inputs(
         std::fs::copy(t, info.join("task.md"))
             .with_context(|| format!("reading {}", t.display()))?;
     }
-    Ok(info)
+    Ok(())
 }
 
-/// Runs the test gate in `dir`; an [`Outcome`] if it stopped the entry.
-fn gate(dir: &Path, spec: &IntegrateSpec, log: &mut String) -> anyhow::Result<Option<Outcome>> {
+/// The shell for this request's gate: one named in `graft.toml` must
+/// exist before anything is checked out or run.
+fn gate_shell(spec: &IntegrateSpec) -> anyhow::Result<crate::shell::Shell> {
+    crate::shell::resolve("[integrate] shell", spec.shell.as_deref())
+}
+
+/// Runs the test gate in `dir` under `shell`; an [`Outcome`] if it
+/// stopped the entry.
+fn gate(
+    ctx: &Ctx,
+    dir: &Path,
+    shell: &crate::shell::Shell,
+    spec: &IntegrateSpec,
+    log: &mut String,
+) -> anyhow::Result<Option<Outcome>> {
     let Some(test) = &spec.test else {
         log.push_str("no test gate configured ([integrate] test is not set)\n");
         return Ok(None);
     };
     let timeout = Duration::from_secs(spec.timeout_secs);
-    let (status, tail) = crate::run::run_scratch(dir, test, &[("GRAFT_INTEGRATE", "1")], timeout)?;
+    let run = || {
+        crate::run::run_scratch(
+            dir,
+            &scratch_homes(ctx),
+            shell.program(),
+            test,
+            &[("GRAFT_INTEGRATE", "1")],
+            timeout,
+        )
+    };
+    let (status, tail) = time("integrate: gate", run)?;
     Ok(match status {
         Some(s) if s.success() => {
             let _ = writeln!(log, "test gate `{test}` passed");
@@ -1020,7 +1396,11 @@ fn gate(dir: &Path, spec: &IntegrateSpec, log: &mut String) -> anyhow::Result<Op
         Some(s) => Some(
             Outcome::stop(
                 IntegrationState::Failed,
-                format!("{log}test gate `{test}` failed ({s}):\n{tail}"),
+                format!(
+                    "{log}test gate `{test}` failed ({s}) under `{}`:\n{tail}{}",
+                    shell.program().display(),
+                    crate::shell::syntax_hint(shell, "test", "[integrate] shell", &tail)
+                ),
             )
             .with_code("gate_failed"),
         ),
@@ -1028,13 +1408,20 @@ fn gate(dir: &Path, spec: &IntegrateSpec, log: &mut String) -> anyhow::Result<Op
             Outcome::stop(
                 IntegrationState::Failed,
                 format!(
-                    "{log}test gate `{test}` timed out after {}s:\n{tail}",
-                    spec.timeout_secs
+                    "{log}test gate `{test}` timed out after {}s under `{}`:\n{tail}",
+                    spec.timeout_secs,
+                    shell.program().display()
                 ),
             )
             .with_code("gate_failed"),
         ),
     })
+}
+
+/// Where a scratch run's writable home goes: the Root's `tmp/`, outside
+/// every checkout.
+fn scratch_homes(ctx: &Ctx) -> PathBuf {
+    ctx.root_dir().join("tmp")
 }
 
 /// Hands remaining conflicts to the resolver hook; an [`Outcome`] if they
@@ -1048,6 +1435,7 @@ fn resolve(
     diffs: &[FileDiff],
     applied: &Applied,
     spec: &IntegrateSpec,
+    shell: &crate::shell::Shell,
     args: &IntegrateArgs,
     log: &mut String,
 ) -> anyhow::Result<Option<Outcome>> {
@@ -1069,7 +1457,9 @@ fn resolve(
             format!("{log}conflicts:\n{listed}{note}"),
         )));
     };
-    let info = write_resolver_inputs(ctx, record, dir, head, diffs, args.task.as_deref())?;
+    let home = crate::run::ScratchHome::create(&scratch_homes(ctx))?;
+    let info = home.dir("info")?;
+    write_resolver_inputs(ctx, record, &info, head, diffs, args.task.as_deref())?;
     let paths: Vec<String> = applied
         .conflicts
         .iter()
@@ -1077,8 +1467,10 @@ fn resolve(
         .collect();
     let joined = paths.join("\n");
     let info_s = info.display().to_string();
-    let (status, tail) = crate::run::run_scratch(
+    let (status, tail) = crate::run::run_confined(
         dir,
+        &home,
+        shell.program(),
         resolver,
         &[
             ("GRAFT_CONFLICTS", &joined),
@@ -1087,7 +1479,6 @@ fn resolve(
         ],
         Duration::from_secs(spec.timeout_secs),
     )?;
-    std::fs::remove_dir_all(&info)?;
     let unresolved = paths
         .iter()
         .any(|p| std::fs::read(dir.join(p)).map_or(true, |b| has_markers(&b)));
@@ -1101,16 +1492,19 @@ fn resolve(
     Ok(None)
 }
 
+/// A graft's changes, and the commits that made them.
+type Incoming = (Vec<FileDiff>, Vec<String>);
+
 /// Checks before merging: approvals (not of the gate when the caller
-/// gave it), something to integrate, claims. The graft's changes, or the
-/// outcome that stops the entry.
+/// gave it), something to integrate, claims. The graft's changes and the
+/// commits that made them, or the outcome that stops the entry.
 fn preflight(
     ctx: &mut Ctx,
     record: &GraftRecord,
     spec: &IntegrateSpec,
     caller_gate: bool,
     out: &mut Output,
-) -> anyhow::Result<Result<Vec<FileDiff>, Outcome>> {
+) -> anyhow::Result<Result<Incoming, Outcome>> {
     let checked = IntegrateSpec {
         test: if caller_gate { None } else { spec.test.clone() },
         ..spec.clone()
@@ -1125,8 +1519,8 @@ fn preflight(
         }
     }
     let diffs = changes(ctx, record, out)?;
-    let has_commits = !original_commits(ctx, record)?.is_empty();
-    if diffs.is_empty() && !has_commits {
+    let originals = original_commits(ctx, record)?;
+    if diffs.is_empty() && originals.is_empty() {
         return Ok(Err(Outcome::stop(
             IntegrationState::Failed,
             "nothing to integrate: no changes since base",
@@ -1138,16 +1532,40 @@ fn preflight(
             Outcome::stop(IntegrationState::Failed, refused).with_code("claimed")
         ));
     }
-    Ok(Ok(diffs))
+    Ok(Ok((diffs, originals)))
 }
 
-/// A scratch checkout of a target's head under `integrate/`.
+/// The name of the Root's landing bay: the checkout Integrate merges into
+/// and runs the gate in. It is per Root, not per graft, because every
+/// landing onto a target starts from that target's head.
+const BAY: &str = "landing-bay";
+
+/// The file in the bay's git directory that says what it holds: the commit
+/// it is checked out at, then `clean` or `dirty` (something ran in it since
+/// and the tree may hold anything).
+const BAY_STATE: &str = "GRAFT_BAY";
+
+/// What the bay's state file said.
+#[derive(Default)]
+struct BayState {
+    /// The commit the checkout was left at.
+    head: Option<String>,
+    /// A gate, resolver or failed attempt ran in it since then.
+    dirty: bool,
+}
+
+/// The landing bay: the checkout under `integrate/` that Integrate merges a
+/// graft's changes into, runs the test gate in and commits from.
 ///
-/// One checkout serves a whole queue run while nothing runs in it: after
-/// a request lands without a resolver or test gate, the checkout is at
-/// the commit it just landed, so the next request on the same target
-/// reuses it instead of checking out a fresh tree (ADR 0021). Anything
-/// that ran in it, or any doubt about its state, gets a fresh one.
+/// It is kept between landings instead of being made and thrown away per
+/// integrate, because making one costs a whole tree (a `git worktree add`
+/// costs several times that) and throwing it away costs the same again.
+/// After a landing the bay is at the commit it landed, which is the target
+/// head the next landing starts from, so the next landing only has to reset
+/// it (proportional to what moved) or, when the target has not moved and no
+/// gate ran, not touch it at all. Anything else about its state is
+/// untrusted: a bay that ran a gate, a resolver or a failed attempt is
+/// cleaned first (ADR 0063).
 struct Scratch {
     backend: ReflinkBackend,
     name: GraftName,
@@ -1155,13 +1573,16 @@ struct Scratch {
     dir: PathBuf,
     /// The commit the checkout is at, with a clean tree.
     head: CommitId,
+    /// Something ran in it since `head`: clean it before the next use.
+    dirty: bool,
 }
 
 impl Scratch {
+    /// A brand new bay at `head`, replacing any there.
     fn create(ctx: &Ctx, head: &CommitId) -> anyhow::Result<Self> {
         let backend = ReflinkBackend::new(ctx.root_dir().join("integrate"));
         let id = GraftId::random()?;
-        let name: GraftName = format!("land-{}", &id.to_string()[..12]).parse()?;
+        let name: GraftName = BAY.parse()?;
         let created = time("integrate: check out scratch tree", || {
             backend.create(
                 &ctx.located.repo,
@@ -1182,38 +1603,120 @@ impl Scratch {
             id,
             dir: created.path,
             head: head.clone(),
+            dirty: false,
         };
-        git(&scratch.dir, &["checkout-index", "--all", "--force"])?;
+        // The checkout's files are already what `head` checks out under the
+        // attributes in force: `create_worktree` clones a file from Root's
+        // working tree only when Root's index holds the same blob, the same
+        // mode and no `.gitattributes` above it changed, and writes every
+        // other file through the filter pipeline. Re-checking out the whole
+        // tree (`git checkout-index --all --force`) to be sure cost 590 ms of
+        // the 2.6 s landing on the 10k-file fixture, and nothing it produced
+        // differed.
+        let mut scratch = scratch;
+        scratch.begin()?;
         Ok(scratch)
     }
 
-    /// Whether the checkout is exactly `head`: HEAD matches and nothing
-    /// is modified, untracked or ignored.
-    fn is_exactly(&self, head: &CommitId) -> bool {
-        self.head == *head
-            && git(&self.dir, &["rev-parse", "HEAD"]).is_ok_and(|h| h == head.as_str())
-            && git(
-                &self.dir,
-                &[
-                    "status",
-                    "--porcelain",
-                    "--ignored=matching",
-                    "--untracked-files=all",
-                ],
-            )
-            .is_ok_and(|s| s.is_empty())
-    }
-
-    /// The kept checkout if it is exactly `head`, else a fresh one.
-    fn for_head(ctx: &Ctx, kept: Option<Self>, head: &CommitId) -> anyhow::Result<Self> {
-        match kept {
-            Some(s) if s.is_exactly(head) => Ok(s),
-            Some(s) => {
-                s.remove()?;
+    /// The bay at `head`: the one already here when it is at `head` and
+    /// clean, else the same one reset to `head`.
+    fn open(ctx: &Ctx, head: &CommitId) -> anyhow::Result<Self> {
+        let backend = ReflinkBackend::new(ctx.root_dir().join("integrate"));
+        let name: GraftName = BAY.parse()?;
+        let dir = backend.path(&name);
+        if !dir.is_dir() {
+            return Self::create(ctx, head);
+        }
+        let state = read_bay_state(&dir);
+        if state.head.as_deref() == Some(head.as_str()) && !state.dirty {
+            let mut bay = Self {
+                backend,
+                name,
+                id: GraftId::random()?,
+                dir,
+                head: head.clone(),
+                dirty: false,
+            };
+            bay.begin()?;
+            return Ok(bay);
+        }
+        let mut bay = Self {
+            backend,
+            name,
+            id: GraftId::random()?,
+            dir,
+            head: head.clone(),
+            dirty: state.dirty || state.head.as_deref() != Some(head.as_str()),
+        };
+        match bay.reset(head) {
+            Ok(()) => Ok(bay),
+            Err(e) => {
+                // A bay we cannot reset (half-removed, not a git directory
+                // any more) is worth nothing: make a new one.
+                tracing::debug!(dir = %bay.dir.display(), error = %e, "resetting the landing bay failed; making a new one");
+                let dir = bay.dir.clone();
+                if let Err(e) = bay.remove() {
+                    tracing::warn!(dir = %dir.display(), error = %e, "could not remove the landing bay");
+                }
                 Self::create(ctx, head)
             }
-            None => Self::create(ctx, head),
         }
+    }
+
+    /// Marks the bay in use before anything is written to it, so a landing
+    /// killed halfway through leaves a bay the next one cleans rather than
+    /// trusts.
+    fn begin(&mut self) -> anyhow::Result<()> {
+        self.dirty = true;
+        self.save()
+    }
+
+    /// Puts the checkout back at `head` and cleans what ran in it.
+    fn reset(&mut self, head: &CommitId) -> anyhow::Result<()> {
+        time("integrate: reset scratch tree", || -> anyhow::Result<()> {
+            git(&self.dir, &["reset", "--hard", "-q", head.as_str()])?;
+            if self.dirty {
+                // Everything the last gate or resolver left behind, ignored
+                // files included, so the next gate sees a fresh checkout.
+                git(&self.dir, &["clean", "-xffdq"])?;
+            }
+            Ok(())
+        })?;
+        self.head = head.clone();
+        self.begin()
+    }
+
+    /// The checkout if it is at `head` and clean, else the bay reset to
+    /// `head`.
+    fn for_head(ctx: &Ctx, kept: Option<Self>, head: &CommitId) -> anyhow::Result<Self> {
+        match kept {
+            Some(s) if s.head == *head && !s.dirty => Ok(s),
+            Some(mut s) => {
+                s.reset(head)?;
+                Ok(s)
+            }
+            None => Self::open(ctx, head),
+        }
+    }
+
+    /// Says what the checkout holds, for the next run.
+    fn save(&self) -> anyhow::Result<()> {
+        let path = self.dir.join(".git").join(BAY_STATE);
+        std::fs::write(
+            &path,
+            format!(
+                "{}\n{}\n",
+                self.head.as_str(),
+                if self.dirty { "dirty" } else { "clean" }
+            ),
+        )
+        .with_context(|| format!("writing {}", path.display()))
+    }
+
+    /// Keeps the checkout for the next landing, recording what it holds.
+    fn keep(self) -> anyhow::Result<()> {
+        let this = std::mem::ManuallyDrop::new(self);
+        this.save()
     }
 
     fn remove(self) -> anyhow::Result<()> {
@@ -1225,11 +1728,34 @@ impl Scratch {
     }
 }
 
+/// What the bay's state file says; any doubt makes it dirty.
+fn read_bay_state(dir: &Path) -> BayState {
+    let Ok(text) = std::fs::read_to_string(dir.join(".git").join(BAY_STATE)) else {
+        return BayState {
+            head: None,
+            dirty: true,
+        };
+    };
+    let mut lines = text.lines();
+    let head = lines.next().map(str::trim).filter(|h| !h.is_empty());
+    let clean = lines.next().map(str::trim) == Some("clean");
+    BayState {
+        head: head.map(str::to_owned),
+        dirty: !clean,
+    }
+}
+
 impl Drop for Scratch {
-    /// A scratch checkout left by an error is removed on the way out.
+    /// A bay left behind by a failure is marked dirty: the next landing
+    /// cleans it rather than trusting it. It is never deleted, since
+    /// remaking it costs a whole tree.
     fn drop(&mut self) {
-        if let Err(e) = self.backend.prune(&self.name, self.id) {
-            tracing::warn!(dir = %self.dir.display(), "could not remove scratch checkout: {e}");
+        if self.dirty {
+            return;
+        }
+        self.dirty = true;
+        if let Err(e) = self.save() {
+            tracing::warn!(dir = %self.dir.display(), "could not mark the landing bay dirty: {e}");
         }
     }
 }
@@ -1237,15 +1763,21 @@ impl Drop for Scratch {
 /// Clones Root's cached layers into a scratch checkout, for a resolver or
 /// test gate to use. Missing layers are not built.
 fn link_layers(ctx: &Ctx, head: &CommitId, dir: &Path) -> anyhow::Result<()> {
-    if let Ok(planned) = crate::layers::plan(
-        &ctx.located.repo,
-        &ctx.located.store,
-        &ctx.layers,
-        head,
-        None,
-        None,
-        &[],
-    ) {
+    let planned = crate::layers::Commands::new(&ctx.located.repo, head, &ctx.root_dir()).and_then(
+        |commands| {
+            crate::layers::plan(
+                &ctx.located.repo,
+                &ctx.located.store,
+                &ctx.layers,
+                head,
+                None,
+                None,
+                &[],
+                &commands,
+            )
+        },
+    );
+    if let Ok(planned) = planned {
         time("integrate: link layers", || {
             crate::layers::link_ready(&planned, &ctx.layers, dir)
         })?;
@@ -1335,7 +1867,7 @@ fn replay(
 ) -> anyhow::Result<Replayed> {
     let dir = &scratch.dir;
     let head = &scratch.head;
-    let source = ctx.backend.path(&record.name);
+    let source = ctx.dir(record);
     if originals.is_empty() || args.squash {
         return Ok(Replayed::History {
             commits: Vec::new(),
@@ -1354,6 +1886,7 @@ fn replay(
         });
     }
     let merger = Merger::detect();
+    let shell = gate_shell(spec)?;
     let mut mapped = HashMap::new();
     let mut commits = Vec::new();
     let mut ran = false;
@@ -1376,7 +1909,9 @@ fn replay(
                 link_layers(ctx, head, dir)?;
                 ran = true;
             }
-            if let Some(stop) = resolve(ctx, record, dir, head, &part, &applied, spec, args, log)? {
+            if let Some(stop) = resolve(
+                ctx, record, dir, head, &part, &applied, spec, &shell, args, log,
+            )? {
                 return Ok(Replayed::Stopped(stop));
             }
         }
@@ -1421,11 +1956,11 @@ fn prepare(
     scratch: &mut Scratch,
     head: &CommitId,
     diffs: &[FileDiff],
+    originals: &[String],
     spec: &IntegrateSpec,
     args: &IntegrateArgs,
     log: &mut String,
 ) -> anyhow::Result<Result<Prepared, Outcome>> {
-    let originals = original_commits(ctx, record)?;
     let mark = log.len();
     let mut prepared = Prepared {
         dir: scratch.dir.clone(),
@@ -1434,7 +1969,7 @@ fn prepare(
         ran: false,
         originals: originals.len(),
     };
-    match replay(ctx, record, scratch, &originals, diffs, spec, args, log)? {
+    match replay(ctx, record, scratch, originals, diffs, spec, args, log)? {
         Replayed::History { commits, ran } => {
             prepared.commits = commits;
             prepared.ran = ran;
@@ -1451,9 +1986,8 @@ changes are merged as a whole",
                 &commit[..7]
             );
             prepared.net_only = true;
-            let fresh = Scratch::for_head(ctx, None, head)?;
-            prepared.dir.clone_from(&fresh.dir);
-            std::mem::replace(scratch, fresh).remove()?;
+            scratch.reset(head)?;
+            prepared.dir.clone_from(&scratch.dir);
         }
     }
     Ok(Ok(prepared))
@@ -1472,13 +2006,19 @@ fn attempt(
     let start = start_of(ctx, &entry.target, args.create_branch)?;
     let head = &start.head;
     let (spec, caller_gate) = call_spec(ctx, head, entry, args)?;
-    let diffs = match preflight(ctx, record, &spec, caller_gate, out)? {
+    let (diffs, originals) = match time("integrate: find changes", || {
+        preflight(ctx, record, &spec, caller_gate, out)
+    })? {
         Ok(d) => d,
         Err(stop) => return Ok(stop),
     };
-    if let Some(stop) = target_refusal(ctx, entry, record, &spec, args)? {
+    let (root_checked, refusal) = time("integrate: refuse", || {
+        target_refusal(ctx, entry, record, &spec, args)
+    })?;
+    if let Some(stop) = refusal {
         return Ok(stop);
     }
+    let shell = gate_shell(&spec)?;
     let mut scratch = Scratch::for_head(ctx, kept.take(), head)?;
     // What the target holds for each incoming path, read while the checkout
     // is exactly its head, before any of the graft's history goes in.
@@ -1488,9 +2028,13 @@ fn attempt(
     let mut ran = false;
     let result = (|scratch: &mut Scratch| -> anyhow::Result<Outcome> {
         let merger = Merger::detect();
-        let source = ctx.backend.path(&record.name);
+        let source = ctx.dir(record);
         let mut log = String::new();
-        let prepared = match prepare(ctx, record, scratch, head, &diffs, &spec, args, &mut log)? {
+        let prepared = match time("integrate: replay", || {
+            prepare(
+                ctx, record, scratch, head, &diffs, &originals, &spec, args, &mut log,
+            )
+        })? {
             Ok(prepared) => prepared,
             Err(stop) => return Ok(stop),
         };
@@ -1499,10 +2043,15 @@ fn attempt(
         let mut pending = if prepared.net_only {
             diffs.clone()
         } else {
-            GraftRepo::open(&source)?.diff_since(&git(&source, &["rev-parse", "HEAD"])?.parse()?)?
+            time("integrate: diff the graft", || -> anyhow::Result<_> {
+                Ok(GraftRepo::open(&source)?
+                    .diff_since(&git(&source, &["rev-parse", "HEAD"])?.parse()?)?)
+            })?
         };
         let mut commits = prepared.commits;
-        clean_with_filters(&source, &mut pending)?;
+        time("integrate: clean filters", || {
+            clean_with_filters(&source, &mut pending)
+        })?;
         let applied = time("integrate: apply changes", || {
             apply_with_filters(&dir, &pending, &merger)
         })?;
@@ -1513,13 +2062,14 @@ fn attempt(
                 ran = true;
             }
             if let Some(stop) = resolve(
-                ctx, record, &dir, head, &diffs, &applied, &spec, args, &mut log,
+                ctx, record, &dir, head, &diffs, &applied, &spec, &shell, args, &mut log,
             )? {
                 return Ok(stop);
             }
         }
+        let lost = lost_paths(&before, &dir)?;
         if let Some(warning) = stale_warning(
-            &lost_paths(&before, &dir)?,
+            &lost,
             record.name.as_str(),
             &entry.target,
             &record.base_commit,
@@ -1529,17 +2079,32 @@ fn attempt(
             }
             let _ = writeln!(log, "{warning}");
         }
+        // The gate can rewrite a tracked file in place to the same length and
+        // put its modification time back, which the index's stat data cannot
+        // see; the inode's change time can, so take it before the gate runs.
+        let before_gate = GraftRepo::open(&dir)?.change_times()?;
         if let Some(stop) = finish_tree(ctx, head, &dir, &spec, &diffs, &mut ran, &mut log)? {
             return Ok(stop);
         }
-        let needed = args.squash
-            || !pending.is_empty()
-            || !git(&dir, &["status", "--porcelain"])?.is_empty();
-        let (msg_path, extra) = commit_pending(ctx, record, entry, &dir, needed)?;
-        if let Some(extra) = extra {
-            commits.push(extra);
-        }
-        let new = git(&dir, &["rev-parse", "HEAD"])?;
+        let (msg_path, extra) = commit_pending(
+            ctx,
+            record,
+            entry,
+            &dir,
+            &Pending {
+                diffs: &pending,
+                originals: &originals,
+                squash: args.squash,
+                before_gate: &before_gate,
+            },
+        )?;
+        let new = match &extra {
+            Some(commit) => {
+                commits.push(commit.clone());
+                commit.clone()
+            }
+            None => git(&dir, &["rev-parse", "HEAD"])?,
+        };
         let refname = landed_ref(&spec, &entry.target, record);
         if spec.mode == IntegrateMode::Commit
             && let Some(stop) =
@@ -1560,15 +2125,30 @@ fn attempt(
             return Ok(outcome);
         }
         time("integrate: land", || {
-            land(ctx, &dir, &start, &new, &entry.target, record, &spec, args)
+            land(
+                ctx,
+                &dir,
+                &start,
+                &new,
+                &entry.target,
+                record,
+                &spec,
+                args,
+                root_checked,
+            )
         })?;
         let _ = writeln!(log, "landed {} on {refname}", &new[..12]);
         if spec.mode == IntegrateMode::Push {
             publish(ctx, &spec, &entry.target, record, &msg_path, &mut log)?;
         }
+        // What Root's checkout holds now, so `landed` never stands alone
+        // (ADR 0058).
+        let landed = landing_paths(&dir, head.as_str(), &new)?;
+        let checkout = checkout_state(&ctx.located.record.path, &new, &landed)?;
         let mut outcome = Outcome::passed(IntegrationState::Landed, log.clone(), Some(new), &spec);
         outcome.commits = commits;
         outcome.notes = notes_of(&log);
+        outcome.checkout = Some(checkout);
         Ok(outcome)
     })(&mut scratch);
     // Reuse only a checkout that holds exactly what just landed on the
@@ -1581,11 +2161,15 @@ fn attempt(
             commit: Some(c), ..
         }) = &result
     {
+        // Nothing ran in it (that is what makes it reusable), so the tree is
+        // exactly the commit it landed: clean at the new head.
         scratch.head = c.parse()?;
+        scratch.dirty = false;
+        scratch.save()?;
         *kept = Some(scratch);
-    } else {
-        scratch.remove()?;
     }
+    // Anything else leaves the bay marked dirty, so the next landing
+    // cleans it before using it.
     result
 }
 
@@ -1605,7 +2189,7 @@ fn finish_tree(
         link_layers(ctx, head, dir)?;
         *ran = true;
     }
-    gate(dir, spec, log)
+    gate(ctx, dir, &gate_shell(spec)?, spec, log)
 }
 
 fn landed_ref(spec: &IntegrateSpec, target: &str, record: &GraftRecord) -> String {
@@ -1734,6 +2318,108 @@ fn landing_paths(dir: &Path, head: &str, new: &str) -> anyhow::Result<Vec<PathBu
         .collect())
 }
 
+/// What Root's checkout holds for a landing, which a `landed` line alone
+/// cannot say (ADR 0058).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CheckoutState {
+    /// Root's HEAD is the landed commit, whose paths are unmodified.
+    Current,
+    /// Root's HEAD is another commit: the landing moved a ref, not the
+    /// checkout.
+    NotUpdated,
+    /// The landed paths are staged or modified in Root, so they are in no
+    /// commit: `git log` shows the old head and a push sends nothing.
+    Uncommitted(Vec<PathBuf>),
+}
+
+impl CheckoutState {
+    /// The name it carries in `--json`.
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::NotUpdated => "not_updated",
+            Self::Uncommitted(_) => "uncommitted",
+        }
+    }
+
+    /// What to tell the operator, for a landing of `commit` on `branch`
+    /// that did not reach Root's checkout; `None` when it did.
+    pub(crate) fn warning(
+        &self,
+        root: &Path,
+        branch: &str,
+        commit: Option<&str>,
+    ) -> Option<String> {
+        let short = commit.map_or_else(String::new, |c| c[..12.min(c.len())].to_owned());
+        match self {
+            Self::Current => None,
+            Self::Uncommitted(paths) => {
+                let listed: Vec<String> =
+                    paths.iter().map(|p| format!("  {}", p.display())).collect();
+                Some(format!(
+                    "Root holds this landing's changes staged but uncommitted in {}:\n{}\n\
+                     They are in no commit, so `git log` shows the old head and `git push` sends \
+                     nothing. `graft land` commits them; otherwise run `git -C {} commit`.",
+                    root.display(),
+                    listed.join("\n"),
+                    root.display()
+                ))
+            }
+            Self::NotUpdated => Some(format!(
+                "the landing moved {branch} to {short}, but Root's checkout did not follow it; \
+                 catch the checkout up with `git -C {} merge --ff-only {short}`",
+                root.display()
+            )),
+        }
+    }
+}
+
+/// What Root's checkout holds for landing `commit`, whose paths are
+/// `paths` (ADR 0058).
+pub(crate) fn checkout_state(
+    root: &Path,
+    commit: &str,
+    paths: &[PathBuf],
+) -> anyhow::Result<CheckoutState> {
+    let uncommitted = modified_paths(root, paths)?;
+    let head = git(root, &["rev-parse", "HEAD"]).unwrap_or_default();
+    Ok(match (head == commit, uncommitted.is_empty()) {
+        (true, true) => CheckoutState::Current,
+        (true | false, false) => CheckoutState::Uncommitted(uncommitted),
+        (false, true) => CheckoutState::NotUpdated,
+    })
+}
+
+/// The paths of `paths` that `dir` has staged, modified or untracked.
+fn modified_paths(dir: &Path, paths: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args([
+        "status",
+        "--porcelain",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--",
+    ]);
+    cmd.args(paths);
+    let out = cmd.output().context("running git status")?;
+    if !out.status.success() {
+        bail!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|r| r.len() > 3)
+        .map(|r| PathBuf::from(OsStr::from_bytes(&r[3..])))
+        .collect())
+}
+
 /// The paths Root has changed that landing `new` would overwrite: exactly
 /// the paths `--allow-dirty` refuses on.
 fn dirty_overlap(root: &Path, dir: &Path, head: &str, new: &str) -> anyhow::Result<Vec<PathBuf>> {
@@ -1775,7 +2461,7 @@ fn checkout_refusal(
     }
     // Untracked files are left alone by a fast-forward, so only tracked
     // changes stop it.
-    let dirty = dirty_paths(root, false)?;
+    let dirty = time("integrate: root status", || dirty_paths(root, false))?;
     if dirty.is_empty() || args.allow_dirty {
         return Ok(None);
     }
@@ -1838,21 +2524,23 @@ fn dirty_landing_refusal(
 }
 
 /// [`checkout_refusal`] when `entry` lands on the branch Root has checked
-/// out.
+/// out, with whether it was asked: it walks Root's working tree, and the
+/// landing need not ask again for the same request.
 fn target_refusal(
     ctx: &Ctx,
     entry: &Integration,
     record: &GraftRecord,
     spec: &IntegrateSpec,
     args: &IntegrateArgs,
-) -> anyhow::Result<Option<Outcome>> {
+) -> anyhow::Result<(bool, Option<Outcome>)> {
     let checked_out = spec.mode == IntegrateMode::Commit
         && ctx.located.repo.head_ref()?.as_deref()
             == Some(landed_ref(spec, &entry.target, record).as_str());
     if !checked_out {
-        return Ok(None);
+        return Ok((false, None));
     }
-    checkout_refusal(&ctx.located.record.path, &entry.target, args)
+    let refusal = checkout_refusal(&ctx.located.record.path, &entry.target, args)?;
+    Ok((true, refusal))
 }
 
 /// Copies commit `new` into Root and moves the ref from `head` to it, or
@@ -1867,23 +2555,22 @@ fn land(
     record: &GraftRecord,
     spec: &IntegrateSpec,
     args: &IntegrateArgs,
+    root_checked: bool,
 ) -> anyhow::Result<()> {
     let (head, new_branch) = (&start.head, start.new_branch);
     let root = ctx.located.record.path.clone();
-    let git_dir = ctx.located.repo.git_dir().display().to_string();
-    let staging = format!("refs/graft/integrating/{}", record.id);
-    // Push copies the objects into Root's object store.
-    git(
-        scratch,
-        &[
-            "push",
-            "-q",
-            "--no-verify",
-            &git_dir,
-            &format!("{new}:{staging}"),
-        ],
-    )?;
-    let moved = (|| {
+    // The checkout shares Root's objects through an alternate, so what the
+    // landing added is a handful of new objects (a commit, the trees on the
+    // changed paths, the blobs). Copying those is a few hundred bytes each;
+    // a `git push` to Root copied the same objects through receive-pack,
+    // pack-objects and unpack-objects, three processes and a pack for it.
+    let new_id: CommitId = new.parse()?;
+    time("integrate: copy objects", || {
+        ctx.located
+            .repo
+            .copy_objects_from(&scratch.join(".git"), &new_id)
+    })?;
+    (|| {
         let refname = landed_ref(spec, target, record);
         if spec.mode != IntegrateMode::Commit {
             return git(&root, &["update-ref", &refname, new]).map(drop);
@@ -1900,16 +2587,16 @@ fn land(
             };
             return git(&root, &["update-ref", &refname, new, old]).map(drop);
         }
-        if let Some(stop) = checkout_refusal(&root, target, args)? {
+        // Already refused or allowed for this request, with Root's tree
+        // unchanged in between (the gate runs confined in the bay).
+        if !root_checked && let Some(stop) = checkout_refusal(&root, target, args)? {
             bail!(stop.output);
         }
         if git(&root, &["rev-parse", "HEAD"])? != head.as_str() {
             bail!("{target} moved while integrating");
         }
         git(&root, &["merge", "--ff-only", "-q", new]).map(drop)
-    })();
-    let _ = git(&root, &["update-ref", "-d", &staging]);
-    moved
+    })()
 }
 
 /// The end of a queue run: the JSON or the no-gate note, and under
@@ -1945,6 +2632,22 @@ fn finish(
             None,
         );
     }
+}
+
+/// A landing that did not reach Root's checkout says so, here and in the
+/// queue record, so `landed` never reads as "pushed" (ADR 0058).
+fn note_checkout(ctx: &Ctx, entry: &Integration, outcome: &mut Outcome, out: &mut Output) {
+    let Some(line) = outcome.checkout.as_ref().and_then(|state| {
+        state.warning(
+            &ctx.located.record.path,
+            &entry.target,
+            outcome.commit.as_deref(),
+        )
+    }) else {
+        return;
+    };
+    out.warnings.push(line.clone());
+    let _ = writeln!(outcome.output, "{line}");
 }
 
 /// Processes the queue in order, holding `integrate.lock`.
@@ -1989,6 +2692,8 @@ fn process(
             ),
             None => Outcome::stop(IntegrationState::Failed, "the graft no longer exists"),
         };
+        let mut outcome = outcome;
+        note_checkout(ctx, &entry, &mut outcome, out);
         ctx.located.store.set_integration(
             entry.id,
             outcome.state,
@@ -2004,6 +2709,7 @@ fn process(
             "commit": outcome.commit,
             "commits": outcome.commits,
             "commit_count": outcome.commits.len(),
+            "checkout": outcome.checkout.as_ref().map(CheckoutState::as_str),
             "output": outcome.output.trim_end(),
         }));
         let short = outcome.commit.as_deref().map_or("", |c| &c[..12]);
@@ -2041,11 +2747,23 @@ fn process(
         }
     }
     if let Some(s) = kept {
-        s.remove()?;
+        s.keep()?;
     }
     finish(args, out, &results, ungated, first_failure, overlaps);
     drop(lock);
     Ok(all_ok)
+}
+
+/// How many grafts are live in this Root: how many could overlap with each
+/// other.
+fn live_grafts(ctx: &Ctx) -> anyhow::Result<usize> {
+    Ok(ctx
+        .located
+        .store
+        .grafts()?
+        .iter()
+        .filter(|g| g.state == GraftState::Live)
+        .count())
 }
 
 /// An [`Environment`] for calling other commands from inside one.
@@ -2093,7 +2811,16 @@ pub(crate) fn integrate(
     }
     let mut out = Output::default();
     // Flag overlapping live grafts before anything lands (Radar, ADR 0016).
-    let (overlaps, lines) = crate::radar::overlaps_involving(&mut ctx, &args.names, &mut out)?;
+    // An overlap is a pair, so one live graft cannot have any, and finding
+    // them costs a scan of every graft; the common case (one agent landing)
+    // skips it.
+    let (overlaps, lines) = if live_grafts(&ctx)? < 2 {
+        (Vec::new(), Vec::new())
+    } else {
+        time("integrate: radar", || {
+            crate::radar::overlaps_involving(&mut ctx, &args.names, &mut out)
+        })?
+    };
     out.warnings.extend(lines);
     let ok = process(&mut ctx, args, &mut out, &overlaps)?;
     let code = if ok {
@@ -2232,7 +2959,11 @@ fn prune(ctx: &mut Ctx, args: &QueueArgs, all: &[Integration]) -> anyhow::Result
 }
 
 /// The files `range` changed in Root (paths relative to the top level).
-fn changed_in_root(root: &Path, from: &CommitId, to: &CommitId) -> anyhow::Result<Vec<PathBuf>> {
+pub(crate) fn changed_in_root(
+    root: &Path,
+    from: &CommitId,
+    to: &CommitId,
+) -> anyhow::Result<Vec<PathBuf>> {
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
@@ -2546,6 +3277,137 @@ fn rebase_virtual(
     Ok(out)
 }
 
+/// Whether Root's commit `commit` is in the history of `head`.
+fn is_ancestor(ctx: &Ctx, commit: &str, head: &CommitId) -> bool {
+    git(
+        &ctx.located.record.path,
+        &["merge-base", "--is-ancestor", commit, head.as_str()],
+    )
+    .is_ok()
+}
+
+/// `graft reopen`: returns a landed graft to `Live` and moves it onto the
+/// branch it landed on, so the next `graft integrate` lands only what
+/// changed since (ADR 0052).
+pub(crate) fn reopen(args: &ReopenArgs, env: &Environment) -> anyhow::Result<Output> {
+    let name = parse_name(&args.name)?;
+    let mut ctx = open(env)?;
+    let record = reopenable(&ctx, &name)?;
+    let landed = ctx
+        .located
+        .store
+        .last_landed(record.id)?
+        .with_context(|| format!("graft {name} has no landed integration to reopen from"))?;
+    let commit = landed
+        .commit
+        .clone()
+        .with_context(|| format!("the integration that landed graft {name} recorded no commit"))?;
+    let target = args.onto.clone().unwrap_or_else(|| landed.target.clone());
+    let head = branch_head(&ctx, &target).with_context(|| {
+        format!(
+            "finding the branch graft {name} landed on ({target}); pass --onto with the branch to reopen on"
+        )
+    })?;
+    let merged = is_ancestor(&ctx, &commit, &head);
+    let path = ctx.dir(&record);
+    if !path.is_dir() {
+        bail!(
+            "graft {name}'s working tree is gone ({}); there is nothing left to continue",
+            path.display()
+        );
+    }
+    let moved = head != record.base_commit;
+    ctx.located.store.set_state(record.id, GraftState::Live)?;
+    if moved && let Err(e) = move_to(&mut ctx, &record, &target) {
+        let _ = ctx
+            .located
+            .store
+            .set_state(record.id, GraftState::Integrated);
+        return Err(e);
+    }
+    let record = ctx.located.store.graft_by_id(record.id)?.unwrap_or(record);
+    let mut sink = Output::default();
+    let changed = changes(&ctx, &record, &mut sink)?.len();
+    let text = reopened_report(&record, &target, &commit, merged, changed);
+    Ok(Output::stdout(text).json_if(args.json, || {
+        serde_json::json!({
+            "name": name.as_str(),
+            "target": target,
+            "base": record.base_commit.as_str(),
+            "landed": commit,
+            "merged": merged,
+            "moved": moved,
+            "changed": changed,
+        })
+    }))
+}
+
+/// The graft `graft reopen` acts on: an existing graft that has landed.
+fn reopenable(ctx: &Ctx, name: &GraftName) -> anyhow::Result<GraftRecord> {
+    let Some(record) = ctx.located.store.graft(name)? else {
+        if ctx.located.store.pruned_graft(name)?.is_some() {
+            bail!("graft {name} was pruned; if its directory still exists, `graft adopt` it again");
+        }
+        return find(&ctx.located.store, name);
+    };
+    match record.state {
+        GraftState::Integrated => Ok(record),
+        GraftState::Live => bail!(
+            "graft {name} is already live; edit it and `graft integrate {name}` lands the changes"
+        ),
+        GraftState::Pruned => {
+            bail!("graft {name} was pruned; if its directory still exists, `graft adopt` it again")
+        }
+        GraftState::Created => bail!("graft {name} was never fully created"),
+    }
+}
+
+/// What `graft reopen` prints.
+fn reopened_report(
+    record: &GraftRecord,
+    target: &str,
+    commit: &str,
+    merged: bool,
+    changed: usize,
+) -> String {
+    let name = &record.name;
+    let base = &record.base_commit;
+    let mut text = format!(
+        "Reopened graft {name}: integrated → live on {target} ({})\n",
+        &commit[..7]
+    );
+    let _ = writeln!(
+        text,
+        "  {}",
+        if merged {
+            format!(
+                "its landed commit {} is in {target}'s history, so only what changed after landing is its next delta",
+                &commit[..7]
+            )
+        } else {
+            format!(
+                "its landed commit {} is not in {target}'s history (it landed on a branch of its own), so that whole range is still its delta",
+                &commit[..7]
+            )
+        }
+    );
+    let _ = writeln!(
+        text,
+        "  {}",
+        if changed == 0 {
+            "nothing changed since it landed; edit the graft and `graft integrate` lands the changes"
+                .to_owned()
+        } else {
+            format!(
+                "{changed} {} differ from its base {}; `graft integrate` lands them",
+                if changed == 1 { "file" } else { "files" },
+                base.short(7)
+            )
+        }
+    );
+    text
+}
+
 /// `graft rebase`: moves a graft onto the target's head.
 pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Output> {
     let name = parse_name(&args.name)?;
@@ -2558,7 +3420,14 @@ pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Out
         );
     }
     let target = target_branch(&ctx, args.onto.as_deref())?;
-    let head = branch_head(&ctx, &target)?;
+    move_to(&mut ctx, &record, &target)
+}
+
+/// Moves live graft `record` onto the head of `target`: `graft rebase`, and
+/// the step `graft reopen` takes to bring a landed graft forward.
+fn move_to(ctx: &mut Ctx, record: &GraftRecord, target: &str) -> anyhow::Result<Output> {
+    let name = &record.name;
+    let head = branch_head(ctx, target)?;
     if head == record.base_commit {
         return Ok(Output::stdout(format!(
             "graft {name} is already based on {target} ({})\n",
@@ -2567,11 +3436,11 @@ pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Out
     }
     let sidecars = spec_at(&ctx.located.repo, &head)?.sidecars;
     if record.backend.is_virtual() {
-        return rebase_virtual(&mut ctx, &record, &target, &head, sidecars);
+        return rebase_virtual(ctx, record, target, &head, sidecars);
     }
     let mut out = Output::default();
-    let dir = ctx.backend.path(&name);
-    let diffs = changes(&ctx, &record, &mut out)?;
+    let dir = ctx.dir(record);
+    let diffs = changes(ctx, record, &mut out)?;
     let touched: std::collections::BTreeSet<&PathBuf> =
         diffs.iter().map(|d| &d.change.path).collect();
     // First bring every file Root changed and the graft did not to the new
@@ -2632,7 +3501,7 @@ pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Out
     rebase_drop_sidecars(&dir, sidecars, &root_deleted, &diffs, &mut notes)?;
     // Move the graft's git state and record to the new base.
     git(&dir, &["reset", "-q", "--mixed", head.as_str()])?;
-    ctx.located.repo.pin(record.id, &head, &name)?;
+    ctx.located.repo.pin(record.id, &head, name)?;
     ctx.located.store.set_base(record.id, &head)?;
     let _ = writeln!(
         out.stdout,

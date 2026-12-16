@@ -1,8 +1,36 @@
 //! The three ways to give N agents a workspace.
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::{Context, bail};
+
+/// A graft-only operation, timed against the equivalent git command in a
+/// worktree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeOp {
+    /// `graft status <name>`: what changed since the base.
+    Status,
+    /// `graft diff <name>`.
+    Diff,
+    /// `graft radar`: overlaps across live grafts.
+    Radar,
+    /// `graft ls --json`: every graft's state and disk use.
+    Ls,
+}
+
+impl NativeOp {
+    /// The name used in results.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Status => "graft-status",
+            Self::Diff => "graft-diff",
+            Self::Radar => "graft-radar",
+            Self::Ls => "graft-ls",
+        }
+    }
+}
 
 /// A way of giving agents workspaces of one fixture.
 pub trait Method {
@@ -12,6 +40,29 @@ pub trait Method {
     ///
     /// If the underlying command fails.
     fn create(&mut self, i: usize) -> anyhow::Result<PathBuf>;
+
+    /// Creates workspace `i` for the peak-RSS probe, returning its path and
+    /// the peak RSS of the command that made it, where the platform and the
+    /// method can report one.
+    ///
+    /// # Errors
+    ///
+    /// If the underlying command fails.
+    fn create_peak(&mut self, i: usize) -> anyhow::Result<(PathBuf, Option<u64>)> {
+        let path = self.create(i)?;
+        Ok((path, None))
+    }
+
+    /// Removes the probe workspace `i`, returning the peak RSS of the
+    /// removal.
+    ///
+    /// # Errors
+    ///
+    /// If the underlying command fails.
+    fn prune_peak(&mut self, i: usize, path: &Path) -> anyhow::Result<Option<u64>> {
+        self.prune(i, path)?;
+        Ok(None)
+    }
 
     /// Whether a workspace needs its own `npm ci` before tests can run.
     fn needs_install(&self) -> bool;
@@ -32,6 +83,18 @@ pub trait Method {
     /// If cleanup fails.
     fn reset(&mut self) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// State the method keeps outside the workspace itself (a layer cache,
+    /// an index), so its inodes are counted with the workspace's.
+    fn state_paths(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// A command running `op` for the workspace at `path`, for methods that
+    /// have one of their own (graft); `None` for a plain worktree or clone.
+    fn native(&self, _op: NativeOp, _path: &Path) -> Option<Command> {
+        None
     }
 
     /// Undoes any setup, leaving the fixture as it was.
@@ -109,6 +172,23 @@ impl Method for GraftMethod {
         )?))
     }
 
+    fn create_peak(&mut self, i: usize) -> anyhow::Result<(PathBuf, Option<u64>)> {
+        let name = format!("agent{i}");
+        let peak = crate::metrics::peak(&mut self.cmd(&["new", &name, "--backend", self.backend]))?;
+        let path = PathBuf::from(run(&mut self.cmd(&["path", &name]), "graft path")?);
+        Ok((path, peak.rss_bytes))
+    }
+
+    fn prune_peak(&mut self, i: usize, _path: &Path) -> anyhow::Result<Option<u64>> {
+        let peak = crate::metrics::peak(&mut self.cmd(&[
+            "prune",
+            &format!("agent{i}"),
+            "--force",
+            "--wait",
+        ]))?;
+        Ok(peak.rss_bytes)
+    }
+
     fn needs_install(&self) -> bool {
         false
     }
@@ -121,6 +201,21 @@ impl Method for GraftMethod {
             "graft prune",
         )?;
         Ok(())
+    }
+
+    fn state_paths(&self) -> Vec<PathBuf> {
+        vec![self.home.clone()]
+    }
+
+    fn native(&self, op: NativeOp, path: &Path) -> Option<Command> {
+        let name = path.file_name()?.to_string_lossy().into_owned();
+        let args: Vec<&str> = match op {
+            NativeOp::Status => vec!["status", &name],
+            NativeOp::Diff => vec!["diff", &name],
+            NativeOp::Radar => vec!["radar"],
+            NativeOp::Ls => vec!["ls", "--json"],
+        };
+        Some(self.cmd(&args))
     }
 
     fn reset(&mut self) -> anyhow::Result<()> {
@@ -144,12 +239,21 @@ pub struct WorktreeMethod {
 
 impl WorktreeMethod {
     /// Worktrees of `fixture` under `cell`.
-    #[must_use]
-    pub fn new(fixture: &Path, cell: &Path) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// If `git worktree prune` fails.
+    pub fn new(fixture: &Path, cell: &Path) -> anyhow::Result<Self> {
+        // A previous run killed mid-cell leaves registrations whose
+        // directories are gone; without this, `worktree add` refuses.
+        run(
+            crate::command("git", fixture).args(["worktree", "prune"]),
+            "git worktree prune",
+        )?;
+        Ok(Self {
             fixture: fixture.to_owned(),
             cell: cell.to_owned(),
-        }
+        })
     }
 }
 
@@ -170,6 +274,26 @@ impl Method for WorktreeMethod {
         true
     }
 
+    fn create_peak(&mut self, i: usize) -> anyhow::Result<(PathBuf, Option<u64>)> {
+        let path = self.cell.join(format!("agent{i}"));
+        let peak = crate::metrics::peak(
+            crate::command("git", &self.fixture)
+                .args(["worktree", "add", "--quiet", "--detach"])
+                .arg(&path)
+                .arg("HEAD"),
+        )?;
+        Ok((path, peak.rss_bytes))
+    }
+
+    fn prune_peak(&mut self, _i: usize, path: &Path) -> anyhow::Result<Option<u64>> {
+        let peak = crate::metrics::peak(
+            crate::command("git", &self.fixture)
+                .args(["worktree", "remove", "--force"])
+                .arg(path),
+        )?;
+        Ok(peak.rss_bytes)
+    }
+
     fn prune(&mut self, _i: usize, path: &Path) -> anyhow::Result<()> {
         run(
             crate::command("git", &self.fixture)
@@ -185,6 +309,69 @@ impl Method for WorktreeMethod {
             crate::command("git", &self.fixture).args(["worktree", "prune"]),
             "git worktree prune",
         )?;
+        Ok(())
+    }
+}
+
+/// `git clone --shared`: the third reference point. The clone shares Root's
+/// object store through `objects/info/alternates` and copies no objects at
+/// all, so like a graft it pays for the working tree only.
+pub struct SharedCloneMethod {
+    fixture: PathBuf,
+    cell: PathBuf,
+}
+
+impl SharedCloneMethod {
+    /// Shared clones of `fixture` under `cell`.
+    #[must_use]
+    pub fn new(fixture: &Path, cell: &Path) -> Self {
+        Self {
+            fixture: fixture.to_owned(),
+            cell: cell.to_owned(),
+        }
+    }
+}
+
+impl Method for SharedCloneMethod {
+    fn create(&mut self, i: usize) -> anyhow::Result<PathBuf> {
+        let path = self.cell.join(format!("agent{i}"));
+        run(
+            crate::command("git", &self.cell)
+                .args(["clone", "--quiet", "--shared"])
+                .arg(&self.fixture)
+                .arg(&path),
+            "git clone --shared",
+        )?;
+        Ok(path)
+    }
+
+    fn create_peak(&mut self, i: usize) -> anyhow::Result<(PathBuf, Option<u64>)> {
+        let path = self.cell.join(format!("agent{i}"));
+        let peak = crate::metrics::peak(
+            crate::command("git", &self.cell)
+                .args(["clone", "--quiet", "--shared"])
+                .arg(&self.fixture)
+                .arg(&path),
+        )?;
+        Ok((path, peak.rss_bytes))
+    }
+
+    fn prune_peak(&mut self, i: usize, path: &Path) -> anyhow::Result<Option<u64>> {
+        // Removing a clone is `rm -rf`, whose RSS is not the method's; no
+        // measurement to report.
+        self.prune(i, path)?;
+        Ok(None)
+    }
+
+    fn needs_install(&self) -> bool {
+        true
+    }
+
+    fn prune(&mut self, _i: usize, path: &Path) -> anyhow::Result<()> {
+        std::fs::remove_dir_all(path).with_context(|| format!("removing {}", path.display()))
+    }
+
+    fn finish(&mut self) -> anyhow::Result<()> {
         Ok(())
     }
 }

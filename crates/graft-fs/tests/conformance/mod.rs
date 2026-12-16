@@ -7,6 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use graft_core::{CommitId, GraftId, GraftName};
 use graft_fs::{FsBackend, GraftSpec};
@@ -105,6 +106,56 @@ fn s(path: &str, kind: ChangeKind) -> (String, ChangeKind) {
     (path.to_owned(), kind)
 }
 
+/// How long a backend's delta may lag the tree it serves.
+///
+/// NFS version 3 has no close for the server to journal at, so the NFS
+/// adapter journals a file once it goes idle, and `write(2)` returning only
+/// means the bytes are in the client's page cache. A virtual backend's delta
+/// therefore lags the filesystem by a moment; it never loses what it
+/// accepted. Counting the delta without allowing for that read a write that
+/// had not landed yet as a missing change (GRAF-32).
+const SETTLE: Duration = Duration::from_secs(10);
+
+fn sorted(mut changes: Vec<(String, ChangeKind)>) -> Vec<(String, ChangeKind)> {
+    changes.sort_by(|a, b| a.0.cmp(&b.0));
+    changes
+}
+
+/// The delta's changes once they are `want`, or what they are after
+/// [`SETTLE`].
+///
+/// Waiting cannot hide a lost change: one that never arrives leaves the two
+/// lists different, and [`assert_changes`] names it.
+fn settled(
+    g: &Graft<'_>,
+    base: &CommitId,
+    want: &[(String, ChangeKind)],
+) -> Vec<(String, ChangeKind)> {
+    let deadline = Instant::now() + SETTLE;
+    loop {
+        let got = sorted(changes(g, base));
+        if got == want || Instant::now() >= deadline {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Asserts the delta holds exactly `want`, giving it [`SETTLE`] to catch up.
+fn assert_changes(g: &Graft<'_>, base: &CommitId, want: &[(String, ChangeKind)]) {
+    let want = sorted(want.to_vec());
+    let got = settled(g, base, &want);
+    if got != want {
+        let missing: Vec<_> = want.iter().filter(|c| !got.contains(c)).collect();
+        let unexpected: Vec<_> = got.iter().filter(|c| !want.contains(c)).collect();
+        panic!(
+            "the delta has {} changes, not {}: missing {missing:?}, unexpected {unexpected:?}",
+            got.len(),
+            want.len()
+        );
+    }
+}
+
 /// Runs every check against `backend`.
 #[allow(dead_code)] // Not every test binary that includes this module runs it.
 pub fn run(backend: &dyn FsBackend, fixture: &Fixture) {
@@ -147,12 +198,13 @@ fn create_and_write(backend: &dyn FsBackend, f: &Fixture) {
         std::fs::read_to_string(f.dir.path().join("README.md")).unwrap(),
         "hello\n"
     );
-    assert_eq!(
-        changes(&g, &f.base),
-        [
+    assert_changes(
+        &g,
+        &f.base,
+        &[
             s("README.md", ChangeKind::Modified),
-            s("src/new.rs", ChangeKind::Added)
-        ]
+            s("src/new.rs", ChangeKind::Added),
+        ],
     );
     backend.prune(&g.name, g.id).unwrap();
 }
@@ -162,13 +214,14 @@ fn rename_and_unlink(backend: &dyn FsBackend, f: &Fixture) {
     std::fs::rename(g.path.join("src/lib.rs"), g.path.join("src/moved.rs")).unwrap();
     std::fs::remove_file(g.path.join("README.md")).unwrap();
     assert!(f.dir.path().join("README.md").exists());
-    assert_eq!(
-        changes(&g, &f.base),
-        [
+    assert_changes(
+        &g,
+        &f.base,
+        &[
             s("README.md", ChangeKind::Deleted),
             s("src/lib.rs", ChangeKind::Deleted),
             s("src/moved.rs", ChangeKind::Added),
-        ]
+        ],
     );
     backend.prune(&g.name, g.id).unwrap();
 }
@@ -182,7 +235,7 @@ fn symlinks(backend: &dyn FsBackend, f: &Fixture) {
             std::fs::read_to_string(g.path.join("link")).unwrap(),
             "hello\n"
         );
-        assert_eq!(changes(&g, &f.base), [s("link", ChangeKind::Added)]);
+        assert_changes(&g, &f.base, &[s("link", ChangeKind::Added)]);
         backend.prune(&g.name, g.id).unwrap();
     }
     let _ = (backend, f);
@@ -204,7 +257,7 @@ fn permissions(backend: &dyn FsBackend, f: &Fixture) {
             .permissions()
             .mode();
         assert_eq!(root_mode & 0o111, 0, "chmod in a graft must not reach Root");
-        assert_eq!(changes(&g, &f.base), [s("README.md", ChangeKind::Modified)]);
+        assert_changes(&g, &f.base, &[s("README.md", ChangeKind::Modified)]);
         backend.prune(&g.name, g.id).unwrap();
     }
     let _ = (backend, f);
@@ -230,7 +283,7 @@ fn large_files(backend: &dyn FsBackend, f: &Fixture) {
         &root[LARGE_FILE_BYTES / 2..LARGE_FILE_BYTES / 2 + 5],
         b"graft"
     );
-    assert_eq!(changes(&g, &f.base), [s("large.bin", ChangeKind::Modified)]);
+    assert_changes(&g, &f.base, &[s("large.bin", ChangeKind::Modified)]);
     backend.prune(&g.name, g.id).unwrap();
 }
 
@@ -242,17 +295,36 @@ fn many_files(backend: &dyn FsBackend, f: &Fixture) {
         std::fs::write(dir.join(format!("f{i:04}.txt")), i.to_string()).unwrap();
     }
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2000);
-    assert_eq!(changes(&g, &f.base).len(), 2000);
+    let want: Vec<_> = (0..2000)
+        .map(|i| s(&format!("gen/f{i:04}.txt"), ChangeKind::Added))
+        .collect();
+    assert_changes(&g, &f.base, &want);
     backend.prune(&g.name, g.id).unwrap();
 }
 
 fn concurrent_writers(backend: &dyn FsBackend, f: &Fixture) {
-    let g = create(backend, f, "concurrent");
+    concurrent_writers_with(backend, f, "concurrent", 8, 50);
+}
+
+/// `threads` writers making `files` files each while every one of them also
+/// rewrites one shared file, then every file read back and every path the
+/// delta holds compared with what was written.
+///
+/// The delta is given [`SETTLE`] to catch up with the writes, so the check
+/// does not depend on when a virtual backend's journal catches up (GRAF-32).
+pub fn concurrent_writers_with(
+    backend: &dyn FsBackend,
+    f: &Fixture,
+    name: &str,
+    threads: usize,
+    files: usize,
+) {
+    let g = create(backend, f, name);
     std::thread::scope(|scope| {
-        for t in 0..8 {
+        for t in 0..threads {
             let path = g.path.clone();
             scope.spawn(move || {
-                for i in 0..50 {
+                for i in 0..files {
                     std::fs::write(path.join(format!("t{t}-{i}.txt")), format!("{t}:{i}")).unwrap();
                 }
                 // Everyone also rewrites one shared file.
@@ -260,15 +332,19 @@ fn concurrent_writers(backend: &dyn FsBackend, f: &Fixture) {
             });
         }
     });
-    for t in 0..8 {
-        for i in 0..50 {
+    for t in 0..threads {
+        for i in 0..files {
             let got = std::fs::read_to_string(g.path.join(format!("t{t}-{i}.txt"))).unwrap();
             assert_eq!(got, format!("{t}:{i}"));
         }
     }
     let readme = std::fs::read_to_string(g.path.join("README.md")).unwrap();
     assert!(readme.starts_with("writer "), "{readme}");
-    assert_eq!(changes(&g, &f.base).len(), 8 * 50 + 1);
+    let mut want: Vec<_> = (0..threads)
+        .flat_map(|t| (0..files).map(move |i| s(&format!("t{t}-{i}.txt"), ChangeKind::Added)))
+        .collect();
+    want.push(s("README.md", ChangeKind::Modified));
+    assert_changes(&g, &f.base, &want);
     backend.prune(&g.name, g.id).unwrap();
 }
 
@@ -282,8 +358,8 @@ fn independent_grafts(backend: &dyn FsBackend, f: &Fixture) {
         "hello\n"
     );
     assert!(!a.path.join("only-b.txt").exists());
-    assert_eq!(changes(&a, &f.base), [s("README.md", ChangeKind::Modified)]);
-    assert_eq!(changes(&b, &f.base), [s("only-b.txt", ChangeKind::Added)]);
+    assert_changes(&a, &f.base, &[s("README.md", ChangeKind::Modified)]);
+    assert_changes(&b, &f.base, &[s("only-b.txt", ChangeKind::Added)]);
     backend.prune(&a.name, a.id).unwrap();
     assert!(
         b.path.join("only-b.txt").exists(),

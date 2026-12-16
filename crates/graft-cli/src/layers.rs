@@ -23,6 +23,29 @@ use crate::copy_warning::Gate;
 use crate::timing::{time, time_layer};
 use crate::{Environment, Output};
 
+/// How the commands in `graft.toml` run: under the repository's shell,
+/// with a scratch home of their own under the Root's `tmp/` (ADR 0055).
+pub(crate) struct Commands {
+    shell: crate::shell::Shell,
+    scratch: PathBuf,
+}
+
+impl Commands {
+    /// `[shell] program` of `graft.toml` at `base`, and `root_dir/tmp`
+    /// for the scratch homes.
+    pub(crate) fn new(repo: &Repo, base: &CommitId, root_dir: &Path) -> anyhow::Result<Self> {
+        Ok(Self {
+            shell: crate::shell::for_graft(repo, base)?,
+            scratch: root_dir.join("tmp"),
+        })
+    }
+
+    /// The shell an approved command runs under.
+    pub(crate) fn shell(&self) -> &crate::shell::Shell {
+        &self.shell
+    }
+}
+
 /// Whether any planned layer still has to be built.
 pub(crate) fn needs_build(planned: &[Planned], cache: &LayerCache) -> bool {
     planned.iter().any(|p| !cache.is_ready(&p.key))
@@ -60,22 +83,37 @@ fn text_at(repo: &Repo, base: &CommitId) -> anyhow::Result<String> {
         .unwrap_or_default())
 }
 
-fn describe(spec: &LayerSpec) -> String {
+fn describe(spec: &LayerSpec, shell: &crate::shell::Shell) -> String {
     let mut s = format!("{}: build `{}`", spec.path.display(), spec.build);
     if let Some(t) = &spec.toolchain {
         let _ = write!(s, ", toolchain `{t}`");
     }
+    s.push_str(&shell.note());
     s
 }
 
-fn hash_of(spec: &LayerSpec) -> CommandHash {
-    command_hash(&spec.path, &spec.build, spec.toolchain.as_deref())
+fn hash_of(spec: &LayerSpec, shell: &crate::shell::Shell) -> CommandHash {
+    command_hash(
+        &spec.path,
+        &spec.build,
+        spec.toolchain.as_deref(),
+        shell.configured(),
+    )
 }
 
-fn run_toolchain(repo: &Repo, command: &str) -> anyhow::Result<Vec<u8>> {
-    let out = Command::new("sh")
+/// `command` in Root's top level, under the repository's shell and with a
+/// scratch home of its own (ADR 0055).
+fn run_toolchain(
+    repo: &Repo,
+    command: &str,
+    shell: &crate::shell::Shell,
+    scratch: &Path,
+) -> anyhow::Result<Vec<u8>> {
+    let home = crate::run::ScratchHome::create(scratch)?;
+    let out = Command::new(shell.program())
         .args(["-c", command])
         .current_dir(repo.workdir())
+        .envs(home.env())
         .stdin(Stdio::null())
         .stderr(Stdio::inherit())
         .output()
@@ -89,6 +127,7 @@ fn run_toolchain(repo: &Repo, command: &str) -> anyhow::Result<Vec<u8>> {
 /// Works out each layer's key for a graft of `base`, refusing before
 /// anything is created if a command would have to run without approval.
 /// A path explicitly cloned from Root replaces a layer at the same path.
+#[allow(clippy::too_many_arguments)] // the graft's base and its filters, from two call sites
 pub(crate) fn plan(
     repo: &Repo,
     store: &Store,
@@ -97,7 +136,9 @@ pub(crate) fn plan(
     from: Option<&str>,
     only: Option<&[PathBuf]>,
     cloned: &[PathBuf],
+    commands: &Commands,
 ) -> anyhow::Result<Vec<Planned>> {
+    let shell = commands.shell();
     let Some(mut specs) = layers_at(repo, base)? else {
         return Ok(Vec::new());
     };
@@ -118,7 +159,7 @@ pub(crate) fn plan(
         }
     }
     // Approval is checked first, so an untrusted toolchain command never runs.
-    let trusted = |spec: &LayerSpec| store.is_trusted(&hash_of(spec));
+    let trusted = |spec: &LayerSpec| store.is_trusted(&hash_of(spec, shell));
     let mut untrusted = Vec::new();
     for spec in &specs {
         if repo.tree_has(base, &spec.path)? {
@@ -151,7 +192,7 @@ pub(crate) fn plan(
             files.push((input.clone(), contents));
         }
         let toolchain_output = match &spec.toolchain {
-            Some(t) => run_toolchain(repo, t)?,
+            Some(t) => run_toolchain(repo, t, shell, &commands.scratch)?,
             None => Vec::new(),
         };
         let key = layer_key(&KeyInputs {
@@ -176,7 +217,7 @@ pub(crate) fn plan(
             "graft.toml declares layer commands that have not been approved, so nothing was created:\n",
         );
         for spec in untrusted {
-            let _ = writeln!(msg, "  {}", describe(spec));
+            let _ = writeln!(msg, "  {}", describe(spec, shell));
         }
         let trust = match from {
             Some(rev) => format!("graft trust --from {rev}"),
@@ -228,6 +269,7 @@ fn build_environment(command: &str) -> String {
 /// The last bytes of a failed build's output that are shown.
 const FAILED_TAIL: usize = 8000;
 
+#[allow(clippy::too_many_arguments)] // the layer, the graft and how to run it
 fn build(
     spec: &LayerSpec,
     key: &LayerKey,
@@ -236,6 +278,8 @@ fn build(
     name: &GraftName,
     id: GraftId,
     output: BuildOutput,
+    shell: &crate::shell::Shell,
+    scratch: &Path,
 ) -> anyhow::Result<()> {
     let target = graft_dir.join(&spec.path);
     if std::fs::symlink_metadata(&target).is_ok() {
@@ -245,9 +289,16 @@ fn build(
             target.display()
         );
     }
-    let mut cmd = Command::new("sh");
+    // A home and temp directory of its own, outside the graft: a build
+    // that writes a cache, a log or `user://` data under `$HOME` or
+    // `$TMPDIR` works without polluting or racing on the operator's home
+    // (ADR 0055). The operator's home stays reachable read-only through
+    // `GRAFT_SANDBOX_REAL_HOME`.
+    let home = crate::run::ScratchHome::create(scratch)?;
+    let mut cmd = Command::new(shell.program());
     cmd.args(["-c", &spec.build])
         .current_dir(graft_dir)
+        .envs(home.env())
         .env("GRAFT_NAME", name.as_str())
         .env("GRAFT_ID", id.to_string())
         .env("GRAFT_LAYER", &spec.path)
@@ -283,6 +334,12 @@ fn build(
     if !status.success() {
         // A failed build leaves nothing behind; its output is in the error.
         let _ = std::fs::remove_file(&log_path);
+        let hint = crate::shell::syntax_hint(
+            shell,
+            "build",
+            "[shell] program",
+            &String::from_utf8_lossy(log.as_deref().unwrap_or_default()),
+        );
         let shown = log.map_or_else(String::new, |text| {
             let tail = String::from_utf8_lossy(&text[text.len().saturating_sub(FAILED_TAIL)..])
                 .into_owned();
@@ -296,9 +353,10 @@ fn build(
         return Err(crate::agent::coded(
             "layer_build_failed",
             format!(
-                "layer {}: build `{}` failed ({status}){shown}\n{env_line}",
+                "layer {}: build `{}` failed ({status}) under `{}`{shown}{hint}\n{env_line}",
                 spec.path.display(),
-                spec.build
+                spec.build,
+                shell.program().display()
             ),
             Some(format!(
                 "nothing was created; fix the build command or its toolchain \
@@ -337,6 +395,7 @@ pub(crate) fn apply(
     id: GraftId,
     materialize: Option<&Gate>,
     output: BuildOutput,
+    commands: &Commands,
 ) -> anyhow::Result<Vec<Applied>> {
     let mut applied = Vec::with_capacity(planned.len());
     for p in planned {
@@ -345,7 +404,17 @@ pub(crate) fn apply(
         let mut built = false;
         if !cache.is_ready(&p.key) {
             time_layer("build layer", layer, || {
-                build(&p.spec, &p.key, cache, graft_dir, name, id, output)
+                build(
+                    &p.spec,
+                    &p.key,
+                    cache,
+                    graft_dir,
+                    name,
+                    id,
+                    output,
+                    commands.shell(),
+                    &commands.scratch,
+                )
             })?;
             time_layer("install layer", layer, || {
                 cache.install(&p.key, &graft_dir.join(&p.spec.path), &lock)
@@ -466,9 +535,10 @@ pub(crate) fn trust(args: &TrustArgs, env: &Environment) -> anyhow::Result<Outpu
             "{BLUEPRINT_FILE} at {rev} declares nothing to approve.\n"
         )));
     }
+    let shell = crate::shell::for_graft(&located.repo, &base)?;
     let mut out = String::new();
     for spec in crate::blueprints::blueprints_at(&located.repo, &base)?.values() {
-        for (hash, what) in crate::blueprints::approvals(spec) {
+        for (hash, what) in crate::blueprints::approvals(spec, &shell) {
             if located.store.is_trusted(&hash)? {
                 let _ = writeln!(out, "Already approved {what}");
             } else {
@@ -508,8 +578,8 @@ pub(crate) fn trust(args: &TrustArgs, env: &Environment) -> anyhow::Result<Outpu
         }
     }
     for spec in &specs {
-        let hash = hash_of(spec);
-        let what = describe(spec);
+        let hash = hash_of(spec, &shell);
+        let what = describe(spec, &shell);
         if located.store.is_trusted(&hash)? {
             let _ = writeln!(out, "Already approved {what}");
         } else {

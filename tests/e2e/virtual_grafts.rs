@@ -713,6 +713,45 @@ mod fuse {
         run(h, r, &["prune", "v"]);
     }
 
+    /// A write that has not been flushed yet lives in the mount and not in
+    /// the delta: on NFS the bytes are in the client's page cache, on FUSE
+    /// they are in graftd's staging file of a file still open. Landing must
+    /// carry them all the same (ADR 0068).
+    #[test]
+    fn a_write_in_an_open_file_is_landed() {
+        require_fuse();
+        let home = tempfile::tempdir().unwrap();
+        let _daemon = Daemon(home.path());
+        let repo = crate::git_repo();
+        let (h, r) = (home.path(), repo.path());
+        crate::git(r, &["config", "user.name", "Graft Test"]);
+        crate::git(r, &["config", "user.email", "test@graft.invalid"]);
+        crate::git(r, &["branch", "land"]);
+        init(h, r);
+        let v = new_fuse(h, r, "v");
+        // Written and left open: no close has made the file's bytes visible
+        // to the delta.
+        let mut open = std::fs::File::create(v.join("pending.txt")).unwrap();
+        std::io::Write::write_all(&mut open, b"still open\n").unwrap();
+        let report = run(h, r, &["integrate", "v", "--onto", "land"]);
+        assert!(report.contains("landed   v → land"), "{report}");
+        drop(open);
+        let show = |spec: &str| {
+            let o = Command::new("git")
+                .args(["show", spec])
+                .current_dir(r)
+                .output()
+                .unwrap();
+            String::from_utf8(o.stdout).unwrap()
+        };
+        assert_eq!(
+            show("land:pending.txt"),
+            "still open\n",
+            "landing dropped a write the client had not flushed"
+        );
+        run(h, r, &["prune", "v"]);
+    }
+
     /// AGENTS.md Phase 13: a live virtual graft sees Root's new head after
     /// `graft rebase`, keeping its own changes; replay stays exact.
     #[test]
@@ -1277,5 +1316,77 @@ mod fuse {
             );
             eprintln!("tsc not installed; skipped the tsc comparison");
         }
+    }
+
+    /// A landed virtual graft's delta is the only copy of what was written
+    /// into it after it landed, so prune names that work and refuses; one
+    /// holding only what landed prunes with no flag (GRAF-29, ADR 0060).
+    #[test]
+    fn prune_refuses_writes_made_to_a_landed_graft() {
+        require_fuse();
+        let home = tempfile::tempdir().unwrap();
+        let _daemon = Daemon(home.path());
+        let repo = crate::git_repo();
+        // A landing that needs a commit in Root runs git without our env.
+        git_ok(repo.path(), &["config", "user.name", "Graft Test"]);
+        git_ok(repo.path(), &["config", "user.email", "test@graft.invalid"]);
+        init(home.path(), repo.path());
+
+        // Only what landed is in its delta: nothing to ask about.
+        let path = new_fuse(home.path(), repo.path(), "clean");
+        std::fs::write(path.join("clean.txt"), "clean\n").unwrap();
+        git_ok(&path, &["add", "-A"]);
+        git_ok(&path, &["commit", "-qm", "landed"]);
+        run(
+            home.path(),
+            repo.path(),
+            &["integrate", "clean", "--onto", "land", "--create-branch"],
+        );
+        graft_d(home.path())
+            .current_dir(repo.path())
+            .args(["prune", "clean"])
+            .assert()
+            .success();
+
+        let path = new_fuse(home.path(), repo.path(), "v");
+        std::fs::write(path.join("v.txt"), "landed v\n").unwrap();
+        git_ok(&path, &["add", "-A"]);
+        git_ok(&path, &["commit", "-qm", "landed v"]);
+        run(
+            home.path(),
+            repo.path(),
+            &["integrate", "v", "--onto", "land"],
+        );
+
+        // `graft path` refuses a landed graft, so writes go through the mount
+        // it still holds, as a process left running inside it would.
+        std::fs::write(path.join("v.txt"), "landed v\nlater\n").unwrap();
+        let out = graft_d(home.path())
+            .current_dir(repo.path())
+            .args(["prune", "v"])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "prune discarded a landed graft's writes"
+        );
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("has landed") && err.contains("changes since it landed at"),
+            "{err}"
+        );
+        assert!(err.contains("--discard"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(path.join("v.txt")).unwrap(),
+            "landed v\nlater\n",
+            "a refused prune touched the graft"
+        );
+
+        graft_d(home.path())
+            .current_dir(repo.path())
+            .args(["prune", "v", "--force"])
+            .assert()
+            .success();
+        assert!(!path.exists());
     }
 }

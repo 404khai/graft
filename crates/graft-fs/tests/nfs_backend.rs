@@ -63,6 +63,32 @@ fn passes_the_conformance_suite() {
     );
 }
 
+/// The writers check, repeated with different shapes in one job.
+///
+/// The lost write it covers showed up in roughly one run in five, so a single
+/// run per push was a coin toss, not a test (ADR 0067). Each round writes,
+/// reads back and counts from scratch; a round that fails fails the test, and
+/// nothing is retried. The time budget only cuts the number of rounds short —
+/// it never turns a failure into a pass.
+#[test]
+fn concurrent_writers_hold_over_repetition() {
+    require_nfs();
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new_in(tmp.path());
+    let backend = backend_in(tmp.path());
+    let shapes = [(8, 50), (16, 25), (8, 50), (4, 100), (12, 34), (24, 17)];
+    let deadline = Instant::now() + std::time::Duration::from_secs(240);
+    for (round, (threads, files)) in shapes.iter().enumerate() {
+        if Instant::now() > deadline {
+            eprintln!("ran {round} of {} rounds: out of time", shapes.len());
+            return;
+        }
+        eprintln!("round {round}: {threads} threads, {files} files each");
+        let name = format!("conc-{round}");
+        conformance::concurrent_writers_with(&backend, &fixture, &name, *threads, *files);
+    }
+}
+
 /// `git status` inside a graft agrees with what the delta says changed.
 #[test]
 fn git_status_matches_graft_status() {
