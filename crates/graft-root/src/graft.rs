@@ -1350,6 +1350,40 @@ impl GraftRepo {
         Ok(count)
     }
 
+    /// Every path whose working-tree state differs from HEAD: modified,
+    /// deleted and untracked (non-ignored) files, compared by stat data and
+    /// hashed only where it differs.
+    ///
+    /// This is the same comparison `git add -A` makes, minus its racy-git
+    /// conservatism: git rehashes every entry whose mtime falls in the same
+    /// whole second as the index it just wrote, which is every file of a
+    /// checkout that was written a moment ago.
+    ///
+    /// # Errors
+    ///
+    /// Git and I/O errors.
+    pub fn changed_paths(&self) -> Result<Vec<PathBuf>> {
+        let index = self
+            .repo
+            .index_or_empty()
+            .map_err(|e| git_err("reading the graft index")(boxed(e)))?;
+        let mut paths = Vec::new();
+        for path in self.status_paths(None)? {
+            let rela = rel_to_path(path.as_bstr())?;
+            // The status also lists what the index already holds against
+            // HEAD. A path that is in neither the index nor the working tree
+            // is such an entry, already staged, and staging it again would
+            // fail on a pathspec that matches nothing.
+            if std::fs::symlink_metadata(self.workdir.join(&rela)).is_ok()
+                || index.entry_by_path(path.as_bstr()).is_some()
+            {
+                paths.push(rela);
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
     /// Every path that differs between `base` and the working tree,
     /// whether committed in the graft or not. Ignored files are excluded.
     ///

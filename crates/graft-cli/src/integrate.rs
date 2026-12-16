@@ -762,8 +762,46 @@ fn commit_pending(
 
 /// Stages everything in `dir` and says whether the index now differs from
 /// `HEAD`.
+///
+/// What changed is found by the same comparison `graft status` uses, which
+/// looks at stat data and hashes only files whose metadata differs. `git add
+/// -A` performs the same comparison but with racy-git conservatism: every
+/// entry whose modification time falls in the whole second the index was
+/// written in is rehashed, and a checkout that was just created has all of
+/// its files in that second. On a 10 000-file tree that is 400-650 ms of
+/// hashing per landing; here it is the handful of files that differ.
 fn stage_changes(dir: &Path) -> anyhow::Result<bool> {
-    git(dir, &["add", "-A"])?;
+    let changed = GraftRepo::open(dir)?.changed_paths()?;
+    if !changed.is_empty() {
+        let mut input = Vec::with_capacity(changed.len() * 32);
+        for path in &changed {
+            input.extend_from_slice(path.as_os_str().as_bytes());
+            input.push(0);
+        }
+        // `--literal-pathspecs`: a file named `*.txt` is one file.
+        time("integrate: add", || {
+            git_with_input(
+                dir,
+                &[
+                    "--literal-pathspecs".as_ref(),
+                    "add".as_ref(),
+                    "-A".as_ref(),
+                    "--pathspec-from-file=-".as_ref(),
+                    "--pathspec-file-nul".as_ref(),
+                ],
+                &input,
+            )
+        })
+        .with_context(|| {
+            let shown: Vec<_> = changed.iter().take(5).collect();
+            format!(
+                "staging {} changed path{}: {shown:?}{}",
+                changed.len(),
+                if changed.len() == 1 { "" } else { "s" },
+                if changed.len() > 5 { ", ..." } else { "" }
+            )
+        })?;
+    }
     let out = Command::new("git")
         .arg("-C")
         .arg(dir)

@@ -18,6 +18,8 @@ worth reading before its numbers.
 | `linux-x86_64-xfs-2026-12-16/` | Landing path on XFS with the landing bay (ADR 0063): before/after in `integrate.md` | integrate optimisation (KHA-5) |
 | `linux-x86_64-ext4-2026-12-16/` | The same on ext4 | integrate optimisation (KHA-5) |
 | `linux-x86_64-xfs-2026-12-16-before/` | The landing path on `main` e7aadca on the same machine, for the before/after table in the two directories above | integrate optimisation (KHA-5) |
+| `linux-x86_64-xfs-2026-12-16-stat-before/` | The landing path on `main` 06addb6 (bay, still `git add -A`) on XFS | staging without the racy rehash (ADR 0064) |
+| `linux-x86_64-xfs-2026-12-16-stat-after/` | The same with the stat pass; the interleaved before/after is in its `stat-pass.md` | staging without the racy rehash (ADR 0064) |
 | `linux-x86_64-ext4-2026-12-16-before/` | The same on ext4 | integrate optimisation (KHA-5) |
 | `linux-x86_64-xfs/` | Create matrix, reflink and FUSE | Phase 8 baseline, run 42113580319 |
 | `macos-arm64-apfs-small-medium/` | Create matrix, small and medium, reflink and NFS | Phase 8 baseline, run 42113580319 |
