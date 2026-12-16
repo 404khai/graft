@@ -126,6 +126,40 @@ impl ObjectStore {
         }
     }
 
+    /// Root's working tree: the checkout its object store belongs to.
+    #[must_use]
+    pub fn workdir(&self) -> &std::path::Path {
+        &self.workdir
+    }
+
+    /// The git blob id of the file at `path` as it is on disk, with no
+    /// filter applied: equal to a tree entry's id exactly when the file
+    /// still holds that entry's content.
+    ///
+    /// # Errors
+    ///
+    /// If the file cannot be read.
+    pub fn hash_file(&self, path: &std::path::Path) -> Result<ObjectHash> {
+        let mut file = std::fs::File::open(path)
+            .map_err(|e| git_err("reading a working-tree file")(boxed(e)))?;
+        let len = file
+            .metadata()
+            .map_err(|e| git_err("reading a working-tree file")(boxed(e)))?
+            .len();
+        let kind = self.local().object_hash();
+        let mut progress = gix::utils::progress::Discard;
+        let id = gix::objs::compute_stream_hash(
+            kind,
+            gix::objs::Kind::Blob,
+            &mut file,
+            len,
+            &mut progress,
+            &std::sync::atomic::AtomicBool::new(false),
+        )
+        .map_err(|e| git_err("hashing a working-tree file")(boxed(e)))?;
+        Ok(ObjectHash(id))
+    }
+
     /// Root, opened for this thread.
     #[must_use]
     pub fn root(&self) -> Repo {

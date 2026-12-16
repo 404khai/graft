@@ -135,6 +135,62 @@ pub struct DirEntry {
     pub name: OsString,
 }
 
+/// A directory's entries, snapshotted when it is opened, with the node
+/// each resolved to. Attributes are filled in on demand: a `readdirplus`
+/// reply needs them for the entries it carries, while a plain `readdir` (or
+/// a walk that only wants names) pays nothing for them.
+pub(crate) struct DirListing {
+    pub(crate) dir: RelPath,
+    entries: Vec<(DirEntry, Option<Node>)>,
+    attrs: Mutex<Vec<Option<Attr>>>,
+}
+
+impl std::fmt::Debug for DirListing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DirListing")
+            .field("dir", &self.dir)
+            .field("entries", &self.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DirListing {
+    fn new(dir: RelPath, entries: Vec<(DirEntry, Option<Node>)>) -> Self {
+        let blank = vec![None; entries.len()];
+        Self {
+            dir,
+            entries,
+            attrs: Mutex::new(blank),
+        }
+    }
+
+    pub(crate) fn entries(&self) -> impl Iterator<Item = &DirEntry> {
+        self.entries.iter().map(|(entry, _)| entry)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(crate) fn get(&self, i: usize) -> Option<&DirEntry> {
+        self.entries.get(i).map(|(entry, _)| entry)
+    }
+
+    fn cached_attr(&self, i: usize) -> Option<Attr> {
+        lock(&self.attrs).get(i).copied().flatten()
+    }
+
+    fn set_attr(&self, i: usize, attr: Attr) {
+        if let Some(slot) = lock(&self.attrs).get_mut(i) {
+            *slot = Some(attr);
+        }
+    }
+
+    fn node(&self, i: usize) -> Option<&Node> {
+        self.entries.get(i).and_then(|(_, node)| node.as_ref())
+    }
+}
+
 /// A layer to overlay: `source` (a directory in the layer cache) appears at
 /// `path` (relative) in the graft.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,7 +281,7 @@ pub(crate) enum Src {
     /// A staging file.
     Staged(Arc<StagedFile>),
     /// A directory listing, snapshotted when opened.
-    Dir(Vec<DirEntry>),
+    Dir(Arc<DirListing>),
 }
 
 #[derive(Debug)]
@@ -764,6 +820,14 @@ impl GraftView {
             return self.real_attr(ino, &self.git_path(rel)?);
         }
         let node = self.resolve_node(path).ok_or(Errno::ENOENT)?;
+        self.attr_of_node(ino, path, &node)
+    }
+
+    /// Attributes of `node`, already resolved at `path`, whose inode is
+    /// `ino`. Split out of [`GraftView::attr_at`] so a directory listing
+    /// that has resolved every child need not resolve it again.
+    fn attr_of_node(&self, ino: Ino, path: &[u8], node: &Node) -> Result<Attr, Errno> {
+        let node = node.clone();
         let attr = |kind, size, perm: u32, mtime: Option<i64>| Attr {
             ino,
             kind,
@@ -882,9 +946,40 @@ impl GraftView {
     ///
     /// `ENOTDIR` if it is not a directory, plus read errors.
     pub fn readdir(&self, ino: Ino) -> Result<Vec<DirEntry>, Errno> {
+        let listing = self.list_dir(ino)?;
+        Ok(listing.entries().cloned().collect())
+    }
+
+    /// The entries of directory `ino` with their attributes, for
+    /// `readdirplus`: the kernel gets a name's type, inode and `stat` in one
+    /// reply, instead of a `lookup` and a `getattr` round trip per entry.
+    /// Each child is resolved once, and attributes come from that node, so
+    /// this is cheaper even than [`GraftView::readdir`] followed by a
+    /// `getattr` each.
+    ///
+    /// # Errors
+    ///
+    /// As for [`GraftView::readdir`].
+    pub fn readdir_plus(&self, ino: Ino) -> Result<Vec<(DirEntry, Attr)>, Errno> {
+        let listing = self.list_dir(ino)?;
+        let mut out = Vec::with_capacity(listing.len());
+        for i in 0..listing.len() {
+            out.push((Self::entry_at(&listing, i)?, self.attr_of(&listing, i)?));
+        }
+        Ok(out)
+    }
+
+    /// The listing a directory handle serves.
+    pub(crate) fn list_dir(&self, ino: Ino) -> Result<Arc<DirListing>, Errno> {
         let dir = self.path_of(ino)?;
         if let Some(rel) = self.git_rel(&dir) {
-            return self.real_readdir(&dir, &self.git_path(rel)?);
+            let real = self.git_path(rel)?;
+            let mut entries = Vec::new();
+            for entry in self.real_readdir(&dir, &real)? {
+                entries.push((entry, None));
+            }
+            let listing = DirListing::new(dir, entries);
+            return Ok(Arc::new(listing));
         }
         let names = {
             let delta = self.delta.read().unwrap_or_else(PoisonError::into_inner);
@@ -895,39 +990,67 @@ impl GraftView {
             }
             delta.children(&dir, &self.lower)
         };
-        let mut out = Vec::with_capacity(names.len() + 1);
+        let mut entries = Vec::with_capacity(names.len() + 1);
         if dir.is_empty()
             && let Some(git) = &self.git
         {
             let ino = lock(&self.inodes).ino_for(b".git");
-            out.push(DirEntry {
-                ino,
-                kind: if git.link {
-                    NodeKind::File
-                } else {
-                    NodeKind::Directory
+            let kind = if git.link {
+                NodeKind::File
+            } else {
+                NodeKind::Directory
+            };
+            entries.push((
+                DirEntry {
+                    ino,
+                    kind,
+                    name: OsString::from(".git"),
                 },
-                name: OsString::from(".git"),
-            });
+                None,
+            ));
         }
         for name in names {
             let path = join(&dir, &name);
             let Some(node) = self.resolve_node(&path) else {
                 continue;
             };
+            let kind = match node {
+                Node::Dir { .. } => NodeKind::Directory,
+                Node::File { .. } => NodeKind::File,
+                Node::Symlink { .. } => NodeKind::Symlink,
+            };
             let ino = lock(&self.inodes).ino_for(&path);
-            out.push(DirEntry {
-                ino,
-                kind: match node {
-                    Node::Dir { .. } => NodeKind::Directory,
-                    Node::File { .. } => NodeKind::File,
-                    Node::Symlink { .. } => NodeKind::Symlink,
+            entries.push((
+                DirEntry {
+                    ino,
+                    kind,
+                    name: os(&name),
                 },
-                name: os(&name),
-            });
+                Some(node),
+            ));
         }
-        out.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(out)
+        entries.sort_by(|(a, _), (b, _)| a.name.cmp(&b.name));
+        Ok(Arc::new(DirListing::new(dir, entries)))
+    }
+
+    /// Entry `i` of a listing.
+    pub(crate) fn entry_at(listing: &DirListing, i: usize) -> Result<DirEntry, Errno> {
+        listing.get(i).cloned().ok_or(Errno::ENOENT)
+    }
+
+    /// Attributes of entry `i` of a listing, computed once and kept.
+    pub(crate) fn attr_of(&self, listing: &DirListing, i: usize) -> Result<Attr, Errno> {
+        if let Some(attr) = listing.cached_attr(i) {
+            return Ok(attr);
+        }
+        let entry = Self::entry_at(listing, i)?;
+        let path = child(&listing.dir, &entry.name);
+        let attr = match listing.node(i) {
+            Some(node) => self.attr_of_node(entry.ino, &path, node)?,
+            None => self.attr_at(entry.ino, &path)?,
+        };
+        listing.set_attr(i, attr);
+        Ok(attr)
     }
 
     fn real_readdir(&self, dir: &[u8], real: &Path) -> Result<Vec<DirEntry>, Errno> {

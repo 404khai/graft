@@ -17,6 +17,9 @@ pub enum FsOp {
     Getattr,
     Setattr,
     Readdir,
+    ReaddirPlus,
+    Getxattr,
+    Listxattr,
     Open,
     Read,
     Write,
@@ -34,11 +37,14 @@ pub enum FsOp {
 
 impl FsOp {
     /// Every operation, in display order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 20] = [
         Self::Lookup,
         Self::Getattr,
         Self::Setattr,
         Self::Readdir,
+        Self::ReaddirPlus,
+        Self::Getxattr,
+        Self::Listxattr,
         Self::Open,
         Self::Read,
         Self::Write,
@@ -62,6 +68,9 @@ impl FsOp {
             Self::Getattr => "getattr",
             Self::Setattr => "setattr",
             Self::Readdir => "readdir",
+            Self::ReaddirPlus => "readdirplus",
+            Self::Getxattr => "getxattr",
+            Self::Listxattr => "listxattr",
             Self::Open => "open",
             Self::Read => "read",
             Self::Write => "write",
@@ -151,6 +160,18 @@ pub async fn timed_async<T, E>(
     let r = fut.await;
     record(op, start.elapsed(), r.is_err());
     r
+}
+
+static BACKED: AtomicU64 = AtomicU64::new(0);
+static BACKING_CHECKS: AtomicU64 = AtomicU64::new(0);
+
+/// Counts one working-tree file hashed against a lower blob, and whether it
+/// matched (ADR 0059).
+pub(crate) fn backing(matched: bool) {
+    BACKING_CHECKS.fetch_add(1, Ordering::Relaxed);
+    if matched {
+        BACKED.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Counts a content cache lookup.

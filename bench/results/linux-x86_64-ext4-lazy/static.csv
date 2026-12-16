@@ -1,0 +1,4 @@
+method,create_ms,disk_bytes,inodes,seq_mib_s,rand_mib_s,walk_ms
+copy,801.1,594264064,100913,320.6,626.2,28.5
+fuse,25.0,427077120,100974,39.4,72.7,204.3
+worktree,1385.0,141029376,20229,486.7,632.7,13.8
