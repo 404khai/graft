@@ -11,7 +11,7 @@ use anyhow::{Context, bail};
 use graft_core::{BackendKind, CommitId, GraftHome, GraftName, GraftState};
 use graft_daemon::Client;
 use graft_fs::{FsBackend, GraftSpec, ReflinkBackend, human_bytes};
-use graft_root::graft::{EffectiveBase, GraftRepo, diff_stat, unified_diff};
+use graft_root::graft::{CheckoutStats, EffectiveBase, GraftRepo, diff_stat, unified_diff};
 use graft_root::layer::LayerCache;
 use graft_root::worktree::{BranchOutcome, BranchPolicy, Layout};
 use graft_store::registry::{Located, locate};
@@ -753,11 +753,7 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
         report.path.display(),
         base.short(7)
     );
-    let _ = writeln!(
-        out.stdout,
-        "  {} files reflinked, {} copied, {} written from git objects",
-        report.clone.reflinked, report.clone.copied, c.written
-    );
+    report_checkout(&report.clone, c, &mut out);
     report_layers(&applied, &mut out);
     report_cloned(&cloned, &mut out);
     out.warnings.extend(choice.warning(name));
@@ -765,8 +761,42 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
     Ok(out.json_if(args.json, || {
         let mut v = created_json(name, &report.path, &choice, BackendKind::Reflink, &applied);
         add_tree_json(&mut v, &report.clone, &cloned);
+        add_checkout_json(&mut v, &report.checkout);
         v
     }))
+}
+
+/// The lines saying how a new graft's tree was produced and how big it is.
+fn report_checkout(clone: &graft_fs::CloneReport, stats: &CheckoutStats, out: &mut Output) {
+    let _ = writeln!(
+        out.stdout,
+        "  {} files reflinked, {} copied, {} written from git objects",
+        clone.reflinked, clone.copied, stats.written
+    );
+    let _ = writeln!(
+        out.stdout,
+        "  working tree: {}, {}",
+        tree_files(stats),
+        human_bytes(stats.bytes)
+    );
+}
+
+/// `stats`' file count as people read it: the regular files, plus the
+/// symbolic links when there are any (they have no size of their own worth
+/// counting).
+fn tree_files(stats: &CheckoutStats) -> String {
+    let files = stats.cloned + stats.written;
+    let count = |n: u64, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let mut text = count(files, "file");
+    if stats.symlinks > 0 {
+        text.push_str(" and ");
+        text.push_str(&count(stats.symlinks, "symbolic link"));
+    }
+    if stats.submodules > 0 {
+        text.push_str(" and ");
+        text.push_str(&count(stats.submodules, "submodule"));
+    }
+    text
 }
 
 /// One warning for the paths a case-insensitive filesystem could not hold.
@@ -792,6 +822,7 @@ struct Cloned {
     path: std::path::PathBuf,
     reflinked: u64,
     copied: u64,
+    bytes: u64,
 }
 
 /// One line per cloned directory. A copied one was warned about as the
@@ -800,10 +831,11 @@ fn report_cloned(cloned: &[Cloned], out: &mut Output) {
     for c in cloned {
         let _ = writeln!(
             out.stdout,
-            "  {} cloned from Root: {} files reflinked, {} copied",
+            "  {} cloned from Root: {} files reflinked, {} copied ({})",
             c.path.display(),
             c.reflinked,
-            c.copied
+            c.copied,
+            human_bytes(c.bytes)
         );
     }
 }
@@ -816,10 +848,27 @@ fn add_tree_json(v: &mut serde_json::Value, clone: &graft_fs::CloneReport, clone
     v["cloned"] = cloned_json(cloned);
 }
 
+/// Adds the size of the tree `graft new` checked out to its JSON object.
+fn add_checkout_json(v: &mut serde_json::Value, stats: &CheckoutStats) {
+    v["tree"] = serde_json::json!({
+        "files": stats.cloned + stats.written,
+        "symlinks": stats.symlinks,
+        "submodules": stats.submodules,
+        "bytes": stats.bytes,
+    });
+}
+
 fn cloned_json(cloned: &[Cloned]) -> serde_json::Value {
     cloned
         .iter()
-        .map(|c| serde_json::json!({"path": c.path, "reflinked": c.reflinked, "copied": c.copied}))
+        .map(|c| {
+            serde_json::json!({
+                "path": c.path,
+                "reflinked": c.reflinked,
+                "copied": c.copied,
+                "bytes": c.bytes,
+            })
+        })
         .collect()
 }
 
@@ -906,6 +955,7 @@ fn clone_ignored(
             path: p.clone(),
             reflinked: r.reflinked,
             copied: r.copied,
+            bytes: r.bytes,
         });
     }
     Ok(out)

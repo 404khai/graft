@@ -18,6 +18,7 @@ use graft_store::{GraftRecord, Integration};
 use crate::agent::Coded;
 use crate::grafts::{Ctx, find, open, parse_name};
 use crate::integrate::{self, CheckoutState, IntegrateArgs};
+use crate::landing::Landing;
 use crate::{Environment, Output};
 
 /// Arguments for `graft land`.
@@ -52,8 +53,9 @@ pub(crate) struct LandArgs {
     /// Do every step but the landing, the commit and the push.
     #[arg(long)]
     dry_run: bool,
-    /// Print JSON: `{branch, upstream, code, commit, committed, pushed,
-    /// results, steps}`.
+    /// Print JSON: `{branch, upstream, code, commit, committed, landing,
+    /// pushed, results, steps}`, where `landing` is `{paths, added,
+    /// modified, deleted, changes: [{path, status}]}`.
     #[arg(long)]
     json: bool,
 }
@@ -126,6 +128,13 @@ pub(crate) fn land(
     } else {
         integrate::branch_head(&ctx, &branch)?
     };
+    // What the landing wrote on the branch: the same set `graft integrate`
+    // reports per graft, measured across the whole landing (ADR 0080).
+    let landing = if args.dry_run {
+        Landing::default()
+    } else {
+        Landing::between(&root, before.as_str(), after.as_str())?
+    };
     let mut committed: Option<String> = None;
     let mut pushed = false;
     if !stop && !args.dry_run {
@@ -155,6 +164,9 @@ pub(crate) fn land(
     if let Some(reason) = &integrated.failed {
         steps.push(format!("stopped: {reason}"));
     }
+    if !landing.is_empty() {
+        steps.push(format!("landing: {}", landing.summary()));
+    }
     let summary = summary(args, &branch, upstream.as_ref(), &after, stop);
     if args.json {
         out.json = Some(serde_json::json!({
@@ -163,6 +175,7 @@ pub(crate) fn land(
             "code": code,
             "commit": if stop { serde_json::Value::Null } else { after.as_str().into() },
             "committed": committed,
+            "landing": landing.json(),
             "pushed": pushed,
             "results": integrated.results,
             "steps": steps,
@@ -307,6 +320,7 @@ fn report_entry(entry: &serde_json::Value, branch: &str, args: &LandArgs, step: 
         "code": what,
         "commit": entry["commit"],
         "commits": entry["commits"],
+        "landing": entry["landing"],
     }));
 }
 
@@ -375,7 +389,11 @@ fn commit_step(
     args: &LandArgs,
     live: &[GraftRecord],
 ) -> anyhow::Result<Step> {
-    let paths = integrate::changed_in_root(root, before, after)?;
+    let paths: Vec<PathBuf> = Landing::between(root, before.as_str(), after.as_str())?
+        .changes()
+        .iter()
+        .map(|c| c.path.clone())
+        .collect();
     if paths.is_empty() {
         return Ok(Step::Done(
             "commit: nothing new on the branch to commit".to_owned(),
