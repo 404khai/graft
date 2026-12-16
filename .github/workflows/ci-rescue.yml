@@ -1,18 +1,27 @@
 name: CI rescue
 
-# Hosted macOS runners are capacity constrained: GitHub sometimes gives up on
-# a queued macOS job ("The job was not acquired by Runner of type hosted even
-# after multiple attempts") without running a step of it, which fails a
-# required check and blocks the pull request until someone reruns it by hand
-# (one PR needed six attempts). This reruns the failed jobs of such a run by
-# itself, once capacity is back, and never touches a run that failed for a
-# real reason. The decision lives in scripts/ci-rescue-macos.sh and is covered
-# by scripts/test-ci-rescue-macos.sh in CI's `ci scripts` job.
+# Hosted macOS runners are capacity constrained in two ways. GitHub sometimes
+# gives up on a queued macOS job ("The job was not acquired by Runner of type
+# hosted even after multiple attempts") without running a step of it, which
+# fails a required check and blocks the pull request until someone reruns it by
+# hand (one PR needed six attempts). And it sometimes keeps a run waiting for
+# hours with nothing but its macOS jobs left queued, which blocks the merge
+# just as firmly by never finishing. This reruns the failed jobs of a run that
+# died for want of a runner, and cancels and requeues a run whose macOS jobs
+# never started, and never touches a run that failed for a real reason or that
+# the repository has moved past. The decision lives in
+# scripts/ci-rescue-macos.sh and is covered by scripts/test-ci-rescue-macos.sh
+# in CI's `ci scripts` job.
 
 on:
   workflow_run:
     workflows: [CI]
     types: [completed]
+  schedule:
+    # Catches a run that is still open with its macOS jobs queued. GitHub does
+    # not run a scheduled workflow on a busy repository on the exact minute,
+    # so the queue allowance in the script is what bounds the wait, not this.
+    - cron: '*/15 * * * *'
   workflow_dispatch:
     inputs:
       run_id:
@@ -22,6 +31,10 @@ on:
         description: Report what would happen without rerunning anything
         type: boolean
         default: false
+      sweep:
+        description: Sweep every CI run still waiting on a runner instead of one run
+        type: boolean
+        default: false
 
 permissions:
   actions: write
@@ -29,12 +42,12 @@ permissions:
   pull-requests: read
 
 concurrency:
-  group: ci-rescue-${{ github.event.workflow_run.id || inputs.run_id }}
+  group: ci-rescue-${{ github.event.workflow_run.id || inputs.run_id || 'sweep' }}
   cancel-in-progress: false
 
 jobs:
   rescue:
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'failure'
+    if: (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'failure') || (github.event_name == 'workflow_dispatch' && inputs.sweep != true)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -49,4 +62,21 @@ jobs:
             bash scripts/ci-rescue-macos.sh "$RUN_ID" --dry-run
           else
             bash scripts/ci-rescue-macos.sh "$RUN_ID"
+          fi
+
+  unstick:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.sweep == true)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Requeue CI runs whose macOS jobs have been queued too long
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          if [ "${DRY_RUN:-false}" = "true" ]; then
+            bash scripts/ci-rescue-macos.sh --sweep --dry-run
+          else
+            bash scripts/ci-rescue-macos.sh --sweep
           fi

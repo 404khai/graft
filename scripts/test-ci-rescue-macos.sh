@@ -32,6 +32,9 @@ for arg in "$@"; do
 done
 if [ "$method" = "POST" ]; then
     printf 'POST %s\n' "$path" >>"$STUB_LOG"
+    # A hook lets a fixture react to a POST (a cancel changes the run's status),
+    # which is how the requeue that follows a cancel is covered.
+    if [ -n "${STUB_HOOK:-}" ] && [ -x "$STUB_HOOK" ]; then "$STUB_HOOK" "$path"; fi
     exit 0
 fi
 name=$(printf '%s' "${path%%\?*}" | tr '/' '_')
@@ -76,7 +79,7 @@ run_case() { # run_case <name> <expected-exit> <expected-stdout-substring> [args
         printf 'FAIL %s: exit %s, wanted %s\n%s\n' "$name" "$code" "$expect" "$out"
         exit 1
     fi
-    if ! printf '%s' "$out" | grep -qF "$want"; then
+    if ! grep -qF "$want" <<<"$out"; then
         printf 'FAIL %s: output lacked %q\n%s\n' "$name" "$want" "$out"
         exit 1
     fi
@@ -133,5 +136,159 @@ healthy
 fixture repos_404khai_graft_actions_runs_4711 \
     '{"conclusion":"success","status":"completed","run_attempt":1,"created_at":"2026-12-16T00:00:00Z","event":"pull_request","head_branch":"feat/x","head_sha":"run-head","pull_requests":[{"number":7,"head":{"sha":"run-head"}}]}'
 run_case "ignores a successful run" 0 "not a failure" 4711
+
+
+# --- a run still open with its macOS jobs queued and never started ----------
+#
+# GitHub will not rerun one job of a live run ("The workflow run containing
+# this job is already running"), so the rescue cancels the run and reruns its
+# failed jobs, which requeues the never-started macOS jobs alone.
+
+minutes_ago() { date -u -d "-$1 min" +%Y-%m-%dT%H:%M:%SZ; }
+
+cat >"$work/on-cancel" <<'HOOK'
+#!/usr/bin/env bash
+# After a cancel the run is completed/cancelled and its queued jobs cancelled.
+set -euo pipefail
+q=$STUB_FIXTURES
+[ "${1##*/}" = "cancel" ] || exit 0
+f=$q/repos_404khai_graft_actions_runs_4800.json
+sed -e 's/"status":"in_progress"/"status":"completed"/' \
+    -e 's/"conclusion":null/"conclusion":"cancelled"/' "$f" >"$f.new"
+mv "$f.new" "$f"
+sed -e 's/"status":"queued"/"status":"completed","conclusion":"cancelled"/g' \
+    "$q/repos_404khai_graft_actions_runs_4800_jobs.json" >"$q/jobs.new"
+mv "$q/jobs.new" "$q/repos_404khai_graft_actions_runs_4800_jobs.json"
+HOOK
+chmod +x "$work/on-cancel"
+
+# A run waiting on macOS runners: every Linux job green, both macOS jobs
+# queued since the run started.
+queued() { # queued [--attempt N] [--queued-minutes N]
+    attempt=1 qmin=40
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --attempt) attempt=$2; shift ;;
+            --queued-minutes) qmin=$2; shift ;;
+        esac
+        shift
+    done
+    created=$(minutes_ago "$qmin")
+    fixture repos_404khai_graft_actions_runs_4800 \
+        "{\"conclusion\":null,\"status\":\"in_progress\",\"run_attempt\":$attempt,\"created_at\":\"$created\",\"event\":\"pull_request\",\"head_branch\":\"feat/y\",\"head_sha\":\"run-head\",\"pull_requests\":[{\"number\":7,\"head\":{\"sha\":\"run-head\"}}]}"
+    fixture repos_404khai_graft_actions_runs_4800_jobs \
+        "{\"jobs\":[{\"id\":950,\"name\":\"fmt\",\"status\":\"completed\",\"conclusion\":\"success\",\"created_at\":\"$created\",\"labels\":[\"ubuntu-latest\"]},{\"id\":951,\"name\":\"test (macos-latest)\",\"status\":\"queued\",\"conclusion\":null,\"created_at\":\"$created\",\"labels\":[\"macos-latest\"]},{\"id\":952,\"name\":\"nfs tests (macos)\",\"status\":\"queued\",\"conclusion\":null,\"created_at\":\"$created\",\"labels\":[\"macos-latest\"]}]}"
+    # The run list answers both "is there a newer CI run on this commit" and
+    # the sweep's "which CI runs are still waiting".
+    fixture repos_404khai_graft_actions_runs '{"workflow_runs":[{"id":4800,"name":"CI"}]}'
+    fixture repos_404khai_graft_pulls_7 '{"state":"open","head":{"sha":"run-head"}}'
+}
+
+# Runs the script with the cancel hook armed.
+run_stuck_case() { # run_stuck_case <name> <expected-stdout-substring> [args...]
+    name=$1 want=$2
+    shift 2
+    : >"$work/log"
+    set +e
+    out=$(PATH="$work/bin:$PATH" STUB_LOG="$work/log" STUB_FIXTURES="$work/fixtures" \
+        STUB_HOOK="$work/on-cancel" CI_RESCUE_POLL_SECONDS=0 bash "$script" "$@" 2>&1)
+    code=$?
+    set -e
+    if [ "$code" -ne 0 ]; then
+        printf 'FAIL %s: exit %s\n%s\n' "$name" "$code" "$out"
+        exit 1
+    fi
+    if ! grep -qF "$want" <<<"$out"; then
+        printf 'FAIL %s: output lacked %q\n%s\n' "$name" "$want" "$out"
+        exit 1
+    fi
+    printf 'ok %s\n' "$name"
+}
+
+queued
+run_stuck_case "requeues a run whose macOS jobs never started" "requeued the macOS jobs of run 4800" 4800 --stuck
+grep -qx 'POST repos/404khai/graft/actions/runs/4800/cancel' "$work/log" ||
+    { echo "FAIL stuck queue: no POST to cancel"; exit 1; }
+grep -qx 'POST repos/404khai/graft/actions/runs/4800/rerun-failed-jobs' "$work/log" ||
+    { echo "FAIL stuck queue: no POST to rerun failed jobs"; exit 1; }
+
+queued
+run_stuck_case "dry run reports a stuck queue and cancels nothing" "would cancel and requeue run 4800" 4800 --stuck --dry-run
+if grep -q '^POST' "$work/log"; then echo "FAIL stuck dry run: sent a POST"; exit 1; fi
+
+# One macOS job started and the other is still queued: the started one must
+# never be stopped to rush the other.
+queued
+fixture repos_404khai_graft_actions_runs_4800_jobs \
+    "{\"jobs\":[{\"id\":951,\"name\":\"test (macos-latest)\",\"status\":\"in_progress\",\"conclusion\":null,\"created_at\":\"$(minutes_ago 40)\",\"labels\":[\"macos-latest\"]},{\"id\":952,\"name\":\"nfs tests (macos)\",\"status\":\"queued\",\"conclusion\":null,\"created_at\":\"$(minutes_ago 40)\",\"labels\":[\"macos-latest\"]}]}"
+run_stuck_case "leaves a run that has already started a macOS job alone" "has a job that is already running: test (macos-latest);" 4800 --stuck
+if grep -q '^POST' "$work/log"; then echo "FAIL started job: sent a POST"; exit 1; fi
+
+# A queued job younger than the threshold is left to GitHub.
+queued --queued-minutes 5
+run_stuck_case "leaves a short queue alone" "inside its 30m queue allowance: test (macos-latest)(5m);" 4800 --stuck
+if grep -q '^POST' "$work/log"; then echo "FAIL short queue: sent a POST"; exit 1; fi
+
+# The wait doubles per attempt: 40 minutes is inside the second attempt's hour.
+queued --attempt 2
+run_stuck_case "backs off after one requeue" "inside its 60m queue allowance:" 4800 --stuck
+if grep -q '^POST' "$work/log"; then echo "FAIL backoff: sent a POST"; exit 1; fi
+
+# Attempts are bounded.
+queued --attempt 3
+run_stuck_case "stops a stuck run at the attempt limit" "already attempted 3 times" 4800 --stuck
+if grep -q '^POST' "$work/log"; then echo "FAIL stuck attempt limit: sent a POST"; exit 1; fi
+
+# A newer push moved the pull request off the tested commit.
+queued
+fixture repos_404khai_graft_pulls_7 '{"state":"open","head":{"sha":"newer-head"}}'
+run_stuck_case "leaves a stuck run whose head moved" "moved on" 4800 --stuck
+if grep -q '^POST' "$work/log"; then echo "FAIL stuck head moved: sent a POST"; exit 1; fi
+
+# A newer CI run on the same commit owns it (a rerun, or a duplicate trigger).
+queued
+fixture repos_404khai_graft_actions_runs '{"workflow_runs":[{"id":4800,"name":"CI"},{"id":4801,"name":"CI"}]}'
+run_stuck_case "leaves a stuck run a newer run superseded" "was superseded by a newer CI run" 4800 --stuck
+if grep -q '^POST' "$work/log"; then echo "FAIL stuck superseded: sent a POST"; exit 1; fi
+
+# A Linux job queued for the same time is a different incident.
+queued
+fixture repos_404khai_graft_actions_runs_4800_jobs \
+    "{\"jobs\":[{\"id\":950,\"name\":\"fuse tests (linux)\",\"status\":\"queued\",\"conclusion\":null,\"created_at\":\"$(minutes_ago 40)\",\"labels\":[\"ubuntu-latest\"]},{\"id\":951,\"name\":\"test (macos-latest)\",\"status\":\"queued\",\"conclusion\":null,\"created_at\":\"$(minutes_ago 40)\",\"labels\":[\"macos-latest\"]}]}"
+run_stuck_case "leaves a run whose Linux job is stuck too" "has jobs waiting for another reason:" 4800 --stuck
+if grep -q '^POST' "$work/log"; then echo "FAIL linux stuck: sent a POST"; exit 1; fi
+
+# A job that failed on its own is never papered over by a requeue.
+queued
+fixture repos_404khai_graft_actions_runs_4800_jobs \
+    "{\"jobs\":[{\"id\":950,\"name\":\"test (ubuntu-latest)\",\"status\":\"completed\",\"conclusion\":\"failure\",\"created_at\":\"$(minutes_ago 40)\",\"labels\":[\"ubuntu-latest\"]},{\"id\":951,\"name\":\"test (macos-latest)\",\"status\":\"queued\",\"conclusion\":null,\"created_at\":\"$(minutes_ago 40)\",\"labels\":[\"macos-latest\"]}]}"
+run_stuck_case "does not requeue over a real failure" "has jobs waiting for another reason:" 4800 --stuck
+if grep -q '^POST' "$work/log"; then echo "FAIL real failure: sent a POST"; exit 1; fi
+
+# A finished run is not waiting for a runner; the completed-run path owns it.
+queued
+fixture repos_404khai_graft_actions_runs_4800 \
+    '{"conclusion":"success","status":"completed","run_attempt":1,"created_at":"2026-12-16T00:00:00Z","head_branch":"feat/y","head_sha":"run-head","pull_requests":[{"number":7,"head":{"sha":"run-head"}}]}'
+run_stuck_case "leaves a finished run to the rerun path" "not waiting for a runner" 4800 --stuck
+if grep -q '^POST' "$work/log"; then echo "FAIL finished run: sent a POST"; exit 1; fi
+
+# A run whose only queued macOS job never gates a merge is not worth a
+# requeue: nothing a pull request waits on is stuck.
+queued
+fixture repos_404khai_graft_actions_runs_4800_jobs \
+    "{\"jobs\":[{\"id\":950,\"name\":\"fmt\",\"status\":\"completed\",\"conclusion\":\"success\",\"created_at\":\"$(minutes_ago 40)\",\"labels\":[\"ubuntu-latest\"]},{\"id\":953,\"name\":\"Homebrew formula audit\",\"status\":\"queued\",\"conclusion\":null,\"created_at\":\"$(minutes_ago 40)\",\"labels\":[\"macos-latest\"]}]}"
+run_stuck_case "leaves a queue of non-gating macOS jobs alone" "has no gating macOS job queued" 4800 --stuck
+if grep -q '^POST' "$work/log"; then echo "FAIL non-gating queue: sent a POST"; exit 1; fi
+
+# The sweep finds the stuck run by itself and requeues it.
+queued
+run_stuck_case "sweeps waiting runs and requeues the stuck one" "acted on 1" --sweep
+grep -qx 'POST repos/404khai/graft/actions/runs/4800/rerun-failed-jobs' "$work/log" ||
+    { echo "FAIL sweep: no POST to rerun-failed-jobs"; exit 1; }
+
+# A sweep with nothing stuck is quiet.
+queued --queued-minutes 1
+run_stuck_case "sweeps and leaves a healthy queue alone" "acted on 0" --sweep
+if grep -q '^POST' "$work/log"; then echo "FAIL quiet sweep: sent a POST"; exit 1; fi
 
 echo "ci-rescue: all cases passed"

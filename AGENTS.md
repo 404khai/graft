@@ -195,6 +195,7 @@ graft/
   - every job sets `timeout-minutes`, so a hung test fails in minutes instead of holding a macOS runner for the six-hour default;
   - the two release-plumbing macOS jobs (formula audit, `install.sh` on APFS) never gate a merge, so they run on every push to `main` and on pull requests that touch `packaging/`, `scripts/install.sh` or the release workflows, freeing the pool for the checks that do gate a merge;
   - `.github/workflows/ci-rescue.yml` reruns a run whose only failures were unprovisioned runners, at most three attempts, and never a superseded run or one that failed on its own (`scripts/ci-rescue-macos.sh`). Do not rerun those by hand.
+  - the same workflow sweeps every 15 minutes for a run that is still open with its macOS jobs queued and never started. Once the wait reaches 30 minutes per attempt, and only when every other job of that run has finished (never while one is running), it cancels the run and reruns its failed jobs, which requeues the never-started macOS jobs and repeats no green Linux job. GitHub refuses to rerun one job of a live run, so this is the only lever that does not need a new push.
 
 ---
 
