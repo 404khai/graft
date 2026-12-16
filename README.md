@@ -496,14 +496,14 @@ What this shows, and what it does not:
   medium repos, and the first graft of a fixture is slower than a worktree
   because it builds the shared `node_modules` layer. Since 0.3.0 that is no
   longer true from the second agent on, or at 10,000 files and up (below).
-- Inside a workspace, reflink grafts match worktrees on builds and tests but
-  are 1–8% slower on some git and search commands; FUSE and NFS grafts are
-  1.5–6× slower on searches, walks and cold builds, and up to about 40×
-  slower writing 10,000 small files (11.08 s against 252 ms here), which
-  0.4.0's write path cut from 16.75 s to 5.46 s in its own alternating A/B
-  (#139; [the workload table and the A/B](bench/results/linux-x86_64-xfs-2026-12-16/workloads.md)).
-  The deferred performance phase targets
-  these.
+- Inside a workspace, reflink grafts match worktrees on builds and tests and
+  on most commands, but `git commit` costs about 1.3× (15–20 ms) and searches
+  and walks run 0–13% slower; FUSE and NFS grafts are 18–22× slower writing
+  10,000 small files and 1.9–7× slower on searches, walks and cold builds.
+  0.4.0's write path cut those writes from 16.75 s to 5.46 s in its own
+  alternating A/B
+  (#139; [the workload table](bench/results/linux-x86_64-xfs-2026-12-16/workloads.md)).
+  The deferred performance phase targets these.
 - macOS (APFS, on a runner VM that does not reproduce timings): on the large
   fixture an NFS graft creates in 49 ms against 24 s for a worktree and adds
   7.8 MiB against 5.5 GiB for four agents.
@@ -511,10 +511,10 @@ What this shows, and what it does not:
 Since 0.2.1, the head-to-head suite in `bench/` measures a graft against
 `git worktree add` on the same machine and volume
 ([`bench/results/linux-x86_64-xfs-2026-12-16/`](bench/results/linux-x86_64-xfs-2026-12-16/),
-[`-2026-12-15-large/`](bench/results/linux-x86_64-xfs-2026-12-15-large/)): a
-10,000-file tree creates in 297 ms against 781 ms and adds 5.5 MiB against
-84.4 MiB; at 100,000 files, 4.20 s against 7.24 s and 61.5 MiB against
-850.6 MiB. On ext4, where a graft copies, 100,000 files went from 4.3 s to
+[`-2026-12-16-large/`](bench/results/linux-x86_64-xfs-2026-12-16-large/)): a
+10,000-file tree creates in 262 ms against 764 ms and adds 6.0 MiB against
+84.9 MiB; at 100,000 files, 2.37 s against 7.36 s and 61.6 MiB against
+850.7 MiB. On ext4, where a graft copies, 100,000 files went from 4.3 s to
 2.4 s against 6.3 s for `git worktree add`
 ([`linux-x86_64-ext4-copy-path/`](bench/results/linux-x86_64-ext4-copy-path/)).
 Landing the 10,000-file tree with `graft integrate` went from 2.78 s to

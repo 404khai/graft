@@ -2,16 +2,16 @@
 
 | | |
 | --- | --- |
-| machine | cloud VM 4 vCPU / 16 GiB, ext4 loop volume (no reflinks: copy fallback) |
+| machine | 4 vCPU cloud, ext4 loop volume (no reflinks: copy fallback), main 3be53fc |
 | OS | Linux 6.1.158+ (x86_64) |
 | CPU | AMD EPYC, 4 threads |
 | filesystem | ext4, reflinks unsupported (dedicated volume) |
-| graft | graft 0.2.1 |
+| graft | graft 0.3.0 |
 | git | git version 2.56.1 |
 | node / npm | v24.22.3 / 11.19.1 |
 | runs | 3 per method, on a fresh Root clone and a fresh bare `origin` each time |
-| load average at start | 1.97, 1.87, 1.86 |
-| command | `/workspace/graft/target/release/graft-bench landing --graft /workspace/graft/target/release/graft --work /mnt/graft-bench/mnt/ext4/bench/bench --out /workspace/graft/bench/results/linux-x86_64-ext4-2026-12-16 --machine cloud VM 4 vCPU / 16 GiB, ext4 loop volume (no reflinks: copy fallback)` |
+| load average at start | 1.66, 1.71, 1.85 |
+| command | `/workspace/graft/target/release/graft-bench landing --graft /workspace/graft/target/release/graft --work /mnt/graft-bench/mnt/ext4/bench/bench --out /workspace/graft/bench/results/linux-x86_64-ext4-2026-12-16 --machine 4 vCPU cloud, ext4 loop volume (no reflinks: copy fallback), main 3be53fc` |
 
 The same change (one edited file and one new file) is made in each method's workspace.
 **land-branch-push** is `graft materialize --branch --push` against `git add`, `git commit` and
@@ -23,22 +23,22 @@ and merged `main` are compared by tree hash: the same change must produce the sa
 
 | operation | graft | worktree | clone-shared |
 | --- | ---: | ---: | ---: |
-| land-branch-push | 101 ms ±54% ⚠ | 172 ms ±36% ⚠ | 156 ms ±41% ⚠ |
-| merge-to-main | 929 ms ±25% ⚠ | 293 ms ±26% ⚠ | 247 ms ±34% ⚠ |
+| land-branch-push | 133 ms ±51% ⚠ | 217 ms ±20% ⚠ | 189 ms ±13% ⚠ |
+| merge-to-main | 835 ms ±24% ⚠ | 293 ms ±20% ⚠ | 312 ms ±14% ⚠ |
 
 ## rust
 
 | operation | graft | worktree | clone-shared |
 | --- | ---: | ---: | ---: |
-| land-branch-push | 122 ms ±47% ⚠ | 138 ms ±26% ⚠ | 115 ms ±36% ⚠ |
-| merge-to-main | 2.16 s ±9% | 1.94 s ±6% | 1.90 s ±3% |
+| land-branch-push | 84 ms ±49% | 154 ms ±53% ⚠ | 124 ms ±63% ⚠ |
+| merge-to-main | 2.24 s ±160% ⚠ | 1.84 s ±6% | 1.94 s ±3% |
 
 ## tree-10k
 
 | operation | graft | worktree | clone-shared |
 | --- | ---: | ---: | ---: |
-| land-branch-push | 169 ms ±4% | 477 ms ±24% ⚠ | 459 ms ±54% ⚠ |
-| merge-to-main | 992 ms ±37% ⚠ | 375 ms ±64% ⚠ | 446 ms ±52% ⚠ |
+| land-branch-push | 185 ms ±10% ⚠ | 534 ms ±32% ⚠ | 509 ms ±23% ⚠ |
+| merge-to-main | 1.04 s ±27% ⚠ | 211 ms ±100% ⚠ | 389 ms ±6% |
 
 ## Same change, same content
 
