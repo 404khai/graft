@@ -30,13 +30,18 @@ jobs:
   ci-scripts:
     # scripts/ci-rescue-macos.sh reruns a CI run whose macOS jobs were never
     # given a runner (ci-rescue.yml). The decision it makes is covered here.
+    # scripts/check-adrs.sh keeps docs/decisions/ numbers unique and contiguous
+    # and every citation pointing at a file, which two threads taking the next
+    # free number in the same afternoon is enough to break.
     name: ci scripts
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - run: shellcheck scripts/ci-rescue-macos.sh scripts/test-ci-rescue-macos.sh
+      - run: shellcheck scripts/ci-rescue-macos.sh scripts/test-ci-rescue-macos.sh scripts/check-adrs.sh scripts/test-check-adrs.sh
       - run: bash scripts/test-ci-rescue-macos.sh
+      - run: bash scripts/test-check-adrs.sh
+      - run: scripts/check-adrs.sh
 
   collector:
     # The telemetry collector Worker (telemetry/collector, ADR 0035). The
