@@ -1,5 +1,6 @@
-import type { ReactNode } from "react";
+import { Fragment, type ReactNode } from "react";
 import type { FloraKind } from "../components/Flora";
+import { CLI_COMMANDS, CLI_HELP } from "../generated/cli";
 import { BRAND_SECTIONS } from "./brand";
 
 export const GH = "https://github.com/404khai/graft";
@@ -87,6 +88,151 @@ graft prune auth          # refuses if work would be lost; --force to discard`}<
             <p>
               A graft is anonymous: it never takes a branch lock, so Root and every graft can have{" "}
               <code>main</code> checked out at once.
+            </p>
+          </>
+        ),
+      },
+    ],
+  },
+  {
+    id: "agent-loop",
+    title: "The agent loop",
+    group: "Get started",
+    summary: "From a running agent to a pull request: the five commands each step actually runs, with their flags.",
+    art: "branch",
+    sections: [
+      {
+        title: "Register the repository once",
+        body: (
+          <>
+            <p>
+              <code>graft init</code> registers the repository you are in as a <b>Root</b>, and is
+              safe to run again. Pass a path to register a repository you are not standing in. It
+              prints the Root id and suggests a <code>[radar] test</code> for the project type:{" "}
+              <code>--radar</code> detects one, <code>--radar=&lt;command&gt;</code> takes yours, and{" "}
+              <code>graft radar --check</code> runs it once the command is approved with{" "}
+              <code>graft trust</code>.
+            </p>
+            <Code>{`graft init
+graft init --radar        # also write a [radar] test to graft.toml`}</Code>
+          </>
+        ),
+      },
+      {
+        title: "Give the agent a workspace",
+        body: (
+          <>
+            <p>
+              One graft per agent, named for the work. <code>--from</code> starts it at another
+              revision, <code>--backend</code> picks the filesystem (<code>reflink</code> by default,{" "}
+              <code>fuse</code> on Linux, <code>nfs</code> on macOS), <code>--blueprint</code>{" "}
+              provisions ports, services and env from <code>graft.toml</code>, and{" "}
+              <code>--clone-ignored</code> reflinks build outputs from Root so the agent starts with
+              them already there.
+            </p>
+            <Code>{`graft new auth                    # a workspace checked out at Root's HEAD
+graft new api --from main~3       # from another revision
+graft new docs --backend fuse     # virtual: constant-time create, served by graftd`}</Code>
+            <p>
+              Dependencies are not reinstalled per graft: a layer such as <code>node_modules</code> or{" "}
+              <code>target/</code> is built once per lockfile and shared by every graft.
+            </p>
+          </>
+        ),
+      },
+      {
+        title: "Run the agent in it",
+        body: (
+          <>
+            <p>
+              <code>graft run</code> confines the process to its own graft (Landlock on Linux,
+              Seatbelt on macOS), so a write outside it is refused and two agents cannot edit each
+              other's tree. With no command it starts your shell, confined.
+            </p>
+            <Code>{`graft new auth -- claude          # create the graft and start the agent in it
+graft run auth -- npm test        # one command, confined
+graft run auth                    # a confined shell, for a longer loop`}</Code>
+            <p>
+              <code>--write /abs/path</code> allows one more path for that run only;{" "}
+              <code>--dev-caches</code> allows the toolchain caches a compiler needs outside the graft
+              (<code>~/.cache</code> on Linux, clang and SwiftPM caches on macOS). Use{" "}
+              <code>graft exec</code> instead when you want the working directory and no confinement.
+            </p>
+          </>
+        ),
+      },
+      {
+        title: "See what it did, without entering it",
+        body: (
+          <>
+            <Code>{`graft status auth        # changed files against the base commit
+graft diff auth          # as a unified diff; --stat for a summary
+graft log auth           # every write, rename and delete, in order
+graft radar              # overlapping work across every live graft`}</Code>
+            <p>
+              All four read Graft's own journal, so none of them walks the working tree or needs the
+              graft mounted in your shell.
+            </p>
+          </>
+        ),
+      },
+      {
+        title: "Turn it into a pull request",
+        body: (
+          <>
+            <p>
+              Two paths for two kinds of change. <b>land</b> integrates the graft onto the branch Root
+              has checked out, commits it there and pushes that branch:
+            </p>
+            <Code>{`graft land auth                     # integrate, commit, push
+graft land auth api --no-push       # stop before the network
+graft land auth -m "feat: auth" --dry-run`}</Code>
+            <p>
+              It needs an upstream branch to push to; with none nothing is landed and the message says
+              how to set one. <code>--onto &lt;branch&gt;</code> chooses the branch, which must be the one
+              Root has checked out, and <code>--prune</code> removes each graft once it has landed.
+            </p>
+            <p>
+              <b>materialize</b> writes the graft's files as a branch of their own and pushes it, which
+              is what you want when the pull request is not Root's current branch:
+            </p>
+            <Code>{`graft materialize auth --branch feat/auth --push
+graft materialize auth --branch feat/auth --append --push   # next round, same branch`}</Code>
+            <p>
+              Both write ordinary commits, so CI, code review and GitHub keep working unchanged; the
+              benchmark suite checks that each path produces the same tree from the same change.
+            </p>
+          </>
+        ),
+      },
+      {
+        title: "Clean up, or open a review round",
+        body: (
+          <>
+            <Code>{`graft prune auth          # remove the graft; refuses if work would be lost
+graft prune auth --wait   # delete before returning, not in the background
+graft reopen auth         # a landed graft, live again on the branch it landed on`}</Code>
+            <p>
+              Prune refuses when the graft holds changes in no commit or commits Root does not have;{" "}
+              <code>--discard</code> (also <code>--force</code>) throws that work away.{" "}
+              <code>graft reopen</code> is the way back from a landed graft: the next round lands as a
+              new commit on top of what already landed.
+            </p>
+          </>
+        ),
+      },
+      {
+        title: "Keep going",
+        body: (
+          <>
+            <p>
+              The flags above are the ones you reach for, not all of them: the{" "}
+              <a href="/docs/reference">command reference</a> has every command and flag, generated from{" "}
+              <code>graft --help</code>, and <code>graft &lt;command&gt; --help</code> prints the same
+              text. To drive this loop from an agent rather than a shell, see{" "}
+              <a href="/docs/mcp">MCP</a>. To reproduce the numbers on this site, run{" "}
+              <a href={`${GH}/blob/main/bench/run.sh`}>bench/run.sh</a>; the method is in{" "}
+              <a href={`${GH}/blob/main/bench/README.md`}>bench/README.md</a>.
             </p>
           </>
         ),
@@ -210,6 +356,77 @@ graft rewind auth before-refactor     # go back; prints how to undo it`}</Code>
               ))}
             </tbody>
           </table>
+        ),
+      },
+      {
+        title: "Every command and flag",
+        body: (
+          <p>
+            These are the commands you reach for, not all of them. The{" "}
+            <a href="/docs/reference">command reference</a> lists all of them with the flags the
+            binary accepts, generated from <code>graft --help</code>; the step-by-step path from a
+            running agent to a pull request is on <a href="/docs/agent-loop">the agent loop</a>.
+          </p>
+        ),
+      },
+    ],
+  },
+  {
+    id: "reference",
+    title: "Command reference",
+    group: "Reference",
+    summary: "Every graft command and flag, generated from the binary's own --help so it cannot drift.",
+    art: "branch",
+    sections: [
+      {
+        title: "How this page is made",
+        body: (
+          <>
+            <p>
+              Everything below is the output of <code>graft --help</code> and{" "}
+              <code>graft &lt;command&gt; --help</code>, captured from the build on main by{" "}
+              <a href={`${GH}/blob/main/web/scripts/build-cli-reference.mjs`}>
+                web/scripts/build-cli-reference.mjs
+              </a>
+              . CI regenerates it and fails when the committed copy differs, so a new flag cannot go
+              missing here. After changing a command, run <code>npm run cli</code> in <code>web/</code>.
+            </p>
+            <pre className="doc-code doc-help">
+              <code>{CLI_HELP}</code>
+            </pre>
+          </>
+        ),
+      },
+      {
+        title: "Commands",
+        body: (
+          <>
+            <table className="doc-table">
+              <tbody>
+                {CLI_COMMANDS.map((c) => (
+                  <tr key={c.name}>
+                    <td>
+                      <a href={`#cli-${c.name}`}>
+                        <code>graft {c.name}</code>
+                      </a>
+                    </td>
+                    <td>{c.about}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+            {CLI_COMMANDS.map((c) => (
+              <Fragment key={c.name}>
+                <h3 id={`cli-${c.name}`}>
+                  graft {c.name}
+                </h3>
+                <p>{c.about}</p>
+                <pre className="doc-code doc-help">
+                  <code>{c.help}</code>
+                </pre>
+              </Fragment>
+            ))}
+          </>
         ),
       },
     ],
