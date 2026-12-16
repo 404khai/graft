@@ -65,7 +65,14 @@ jobs:
     permissions:
       contents: write
     steps:
+      # fetch-depth 0 so the pushed tag is a real ref here: a shallow checkout
+      # leaves gh unable to resolve it, and it then creates the draft under a
+      # placeholder name instead of the tag.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Check the tag is the checked-out commit
+        run: test "$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")" = "$(git rev-parse HEAD)"
       - uses: actions/download-artifact@v7
         with:
           path: dist
@@ -78,6 +85,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag \
+          # --target names the tag's commit explicitly: a draft created without
+          # one can land under a placeholder name (untagged-…) instead of the
+          # tag, which is what happened on v0.3.0.
+          target=$(git rev-parse "refs/tags/$GITHUB_REF_NAME^{commit}")
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --target "$target" \
             --title "Graft $GITHUB_REF_NAME" \
             --notes-file "$RUNNER_TEMP/notes.md"
+      - name: Check the draft is the tag's own
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # A draft created under any other name cannot be published as this
+          # tag, so the job must not report success for one.
+          gh release view "$GITHUB_REF_NAME" --json tagName,isDraft \
+            --jq '"tag=\(.tagName) draft=\(.isDraft)"' > "$RUNNER_TEMP/draft"
+          cat "$RUNNER_TEMP/draft"
+          grep -Fx "tag=$GITHUB_REF_NAME draft=true" "$RUNNER_TEMP/draft"
