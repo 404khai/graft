@@ -159,3 +159,36 @@ it was measured on. On APFS `df -i` reports placeholders: inode columns read
 `bench/results/` holds one directory per machine and filesystem, plus one
 dated Markdown + JSON pair per run. See
 [`bench/results/README.md`](results/README.md).
+
+## What still loses to a worktree
+
+From `gate.md` for `linux-x86_64-xfs-2026-12-16` (regenerated with the
+not-like-for-like rule), read against each cell's own spread:
+
+**The default backend (`graft`, reflinks) has no remaining loss that is real.**
+It loses four cells, every one of them inside its own noise or made of process
+starts: `small` `prune x1` 72 ms against 68 ms (±20% against ±8%), `rust`
+`git-commit` 31 against 27 ms (±28% against ±69%), `rust` `rg` 10 against 8 ms,
+and `tree-10k` `git-commit` 53 against 45 ms. `git-commit` in a graft is git's
+own binary on the same files; `rg` at 10 ms against 8 ms is two process starts.
+Where it wins with room to spare: `create` 0.33-0.45× on every tree fixture,
+`disk added` 0.04-0.09×, `write-1gib` 0.59-0.64×, and `git-status`,
+`git-diff` and `ls -R` at or below parity.
+
+Two exceptions are worth stating plainly rather than burying:
+
+- **`graft-fuse`, the opt-in backend, is slower on everything that is not
+  creation.** `ready, first agent` on `rust` 4.08 s against 1.91 s (2.14×, a
+  full `cargo build` through the mount), `cargo-build-cold` 2.57×, `find`
+  2.65×, `rg` 3.65×, and `write-10k-small` at ~20× after the claims-admission
+  cache halved it (11.08 s → 5.46 s). That is the price of workspace creation
+  at 0.05× the time and 0.00× the disk, and it belongs to whoever uses it
+  knowingly.
+- **`merge-to-main` is not like-for-like.** `graft integrate` is a queue, a
+  history replay, a test gate and an incremental landing; the baseline is one
+  `git merge --no-ff`. On `tree-10k` that is 1.17 s against 411 ms, and the
+  comparison should not be read as parity.
+
+`gate.md` from a full run cannot be regenerated until the FUSE read-path
+failure in a sustained run is fixed (KHA-9); the numbers above come from the
+last complete run.
