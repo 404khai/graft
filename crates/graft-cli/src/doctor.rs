@@ -209,6 +209,7 @@ fn inspect(args: &Args, env: &Environment) -> (Report, bool) {
             "  reflink",
             describe_reflink(&reflink, repo_fs.as_ref()),
         );
+        report_deps(&mut out, &t.top);
     }
 
     match &env.home {
@@ -264,6 +265,15 @@ fn inspect(args: &Args, env: &Environment) -> (Report, bool) {
     };
     out.row("sandbox", "sandbox", sandbox);
     (out, healthy)
+}
+
+/// The dependency trees under `top`, each package manager's store and
+/// whether a graft there will keep the tree trusted (ADR 0075).
+fn report_deps(out: &mut Report, top: &Path) {
+    let trees = crate::deps::scan(top);
+    out.row("deps", "deps", crate::deps::describe(&trees, top));
+    out.fields
+        .insert("dependency_trees".to_owned(), crate::deps::json(&trees));
 }
 
 fn report_fs(out: &mut Report, key: &str, path: &Path) -> Option<FsType> {

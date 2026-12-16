@@ -11,6 +11,7 @@ mod base;
 mod blueprints;
 mod copy_warning;
 mod daemon;
+mod deps;
 mod diagnostics;
 mod doctor;
 mod exec;

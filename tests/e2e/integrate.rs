@@ -1114,6 +1114,45 @@ const GATE: &str = "[integrate]\ntest = \"sh check.sh\"\ntimeout_secs = 60\n";
 const CHECK: &str =
     "#!/bin/sh\n# The gate: fails if any graft left a file called broken.\ntest ! -e broken\n";
 
+/// A gate runs with a home of its own, so pnpm would resolve a store the
+/// tree's markers do not name and purge the cloned tree before the test
+/// (ADR 0075). The store the marker names is the one the gate gets.
+#[test]
+fn the_gate_runs_with_the_store_its_dependency_markers_name() {
+    let store = tempfile::tempdir().unwrap();
+    let toml = format!(
+        "[integrate]\ntest = 'test \"$npm_config_store_dir\" = \"{}\"'\nshell = \"sh\"\ntimeout_secs = 60\n",
+        store.path().display()
+    );
+    let marker = format!(
+        "layoutVersion: 5\npackageManager: pnpm@10.18.3\nstoreDir: {}\n",
+        store.path().display()
+    );
+    let f = Fixture::new(&toml, &[("web/node_modules/.modules.yaml", &marker)]);
+    let a = f.new_graft("a");
+    std::fs::write(a.join("change.txt"), "x\n").unwrap();
+    let report = f.ok(&["integrate", "a", "--onto", "land"]);
+    assert!(report.contains("landed   a → land"), "{report}");
+}
+
+/// A gate has no terminal either: when the store is not on this machine,
+/// pnpm is allowed the reinstall it would otherwise abort on.
+#[test]
+fn the_gate_lets_pnpm_reinstall_where_no_one_can_be_asked() {
+    let toml = "[integrate]\ntest = 'test \"$CI\" = \"1\"'\nshell = \"sh\"\ntimeout_secs = 60\n";
+    let f = Fixture::new(
+        toml,
+        &[(
+            "web/node_modules/.modules.yaml",
+            "storeDir: /nonexistent/pnpm/store/v10\n",
+        )],
+    );
+    let a = f.new_graft("a");
+    std::fs::write(a.join("change.txt"), "x\n").unwrap();
+    let report = f.ok(&["integrate", "a", "--onto", "land"]);
+    assert!(report.contains("landed   a → land"), "{report}");
+}
+
 #[test]
 fn non_overlapping_grafts_integrate_unattended() {
     let f = Fixture::new(

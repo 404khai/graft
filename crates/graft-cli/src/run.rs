@@ -6,6 +6,7 @@
 //! starts the command under `sandbox-exec`.
 
 use std::ffi::OsString;
+use std::io::IsTerminal as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
@@ -560,11 +561,15 @@ pub(crate) fn run_in(
         .filter(|d| d.starts_with(&policy.writable()[0]))
         .unwrap_or_else(|| policy.writable()[0].clone());
     let blueprint_env = crate::blueprints::environment(ctx, record, &graft_dir)?;
+    let deps = crate::deps::run_env(&graft_dir, std::io::stdin().is_terminal());
+    if let Some(note) = deps.note {
+        out.warnings.push(note);
+    }
     let (program, rest) = command
         .split_first()
         .context("graft run needs a command after --")?;
     let mut cmd = confined(&policy, program, rest)?;
-    cmd.current_dir(&cwd).envs(blueprint_env);
+    cmd.current_dir(&cwd).envs(deps.vars).envs(blueprint_env);
     if let Some(home) = scratch {
         // `HOME`, `XDG_*`, `TMPDIR` and the rest point into the scratch
         // area, and `GRAFT_SANDBOX_REAL_HOME` at the operator's home.
@@ -735,7 +740,12 @@ pub(crate) fn run_confined(
     let log = std::fs::File::create(&log_path)?;
     let command = ["-c", script].map(OsString::from);
     let mut cmd = confined(&policy, &shell.as_os_str().to_owned(), &command)?;
+    // The gate, a resolver run or a Radar check has a home of its own, so
+    // pnpm would look for its store under that home and find a different
+    // one than the tree's markers name (ADR 0075). Nobody can answer its
+    // purge prompt here either.
     cmd.current_dir(dir)
+        .envs(crate::deps::run_env(dir, false).vars)
         .envs(home.env())
         .envs(env.iter().copied())
         .stdin(Stdio::null())
