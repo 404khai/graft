@@ -399,6 +399,7 @@ fn the_change_time_stamp_moves_when_a_file_is_rewritten_in_place() {
     let file = dir.path().join("generated");
     std::fs::write(&file, "one\n").unwrap();
     let before = std::fs::metadata(&file).unwrap();
+    let birth = before.created().ok();
     let before = (before.ctime(), before.ctime_nsec());
     std::thread::sleep(std::time::Duration::from_millis(20));
     let restored = before_mtime(&file, "two\n");
@@ -409,6 +410,16 @@ fn the_change_time_stamp_moves_when_a_file_is_rewritten_in_place() {
         (after.ctime(), after.ctime_nsec()),
         before,
         "a rewritten file kept its change time, so staging cannot see it"
+    );
+    // The stamp has to be the change time and not the birth time: `gix` fills
+    // an index entry's `ctime` from `Metadata::created()`, which on APFS is the
+    // birth time and does not move here. A platform where `MetadataExt::ctime`
+    // answered with that same stamp would pass the assertion above by never
+    // moving it, and staging would go blind exactly as it did on macOS.
+    assert_eq!(
+        after.created().ok(),
+        birth,
+        "the stamp moved on a rewrite without being replaced, so it is not the birth time"
     );
 }
 

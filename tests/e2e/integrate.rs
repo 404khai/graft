@@ -143,40 +143,136 @@ fn integrate_replays_merge_trees_and_keeps_side_commits_reachable() {
 /// Staging what the gate wrote does not rely on modification times: a gate
 /// that rewrites a tracked file to the same length and puts its mtime back
 /// leaves only the content (and the ctime, which no process can set) saying
-/// it changed, and the landing must still carry it. `git add -A` finds that
-/// through its racy-git pass; the stat comparison Graft uses finds it
-/// because ctime differs.
+/// it changed, and the landing must still carry it.
+///
+/// Repeated, because the one write `git add` cannot see on its own is the one
+/// that lands in the same whole second as the index entry it recorded: git
+/// keeps an entry's change time in seconds, so inside that window the stat
+/// data matches and `add` leaves the file alone. Whether a round falls in the
+/// window depends on how the seconds fall, and on APFS 8 of 40 landings used
+/// to drop the edit (ADR 0069). 20 rounds put a regression at roughly a 1 in
+/// 100 chance of passing unseen.
 #[test]
 fn a_gate_edit_with_a_restored_mtime_still_lands() {
     // Same length as "one\n", so size cannot give it away either.
     let gate = "cp -p tracked reference && printf 'two\\n' > tracked && touch -r reference tracked && rm reference";
-    let f = Fixture::new("", &[("tracked", "one\n"), ("change", "old\n")]);
-    let dir = f.new_graft("history");
-    std::fs::write(dir.join("change"), "new\n").unwrap();
-    git(&dir, &["add", "-A"]);
-    git(&dir, &["commit", "-qm", "feat: the change to land"]);
-    let result: serde_json::Value = serde_json::from_str(&f.ok(&[
-        "integrate",
-        "history",
-        "--onto",
-        "land",
-        "--test",
-        gate,
-        "--json",
-    ]))
-    .unwrap();
-    assert_eq!(
-        result["results"][0]["commit_count"], 2,
-        "the gate's edit is one more commit: {result}"
-    );
-    assert_eq!(out(f.repo.path(), &["show", "land:tracked"]), "two\n");
-    assert_eq!(out(f.repo.path(), &["show", "land:change"]), "new\n");
-    assert_eq!(
-        std::fs::read_to_string(dir.join("change")).unwrap(),
-        "new\n",
-        "the graft's own file is untouched"
-    );
-    f.assert_root_clean();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+    for round in 1..=20 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "round {round}: the rounds before this one took over four minutes, so the \
+             loop cannot reach a rate that would catch the flake"
+        );
+        let f = Fixture::new("", &[("tracked", "one\n"), ("change", "old\n")]);
+        let dir = f.new_graft("history");
+        std::fs::write(dir.join("change"), "new\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "feat: the change to land"]);
+        let result: serde_json::Value = serde_json::from_str(&f.ok(&[
+            "integrate",
+            "history",
+            "--onto",
+            "land",
+            "--test",
+            gate,
+            "--json",
+        ]))
+        .unwrap();
+        assert_eq!(
+            result["results"][0]["commit_count"], 2,
+            "round {round}: the gate's edit is one more commit: {result}"
+        );
+        assert_eq!(
+            out(f.repo.path(), &["show", "land:tracked"]),
+            "two\n",
+            "round {round}"
+        );
+        assert_eq!(
+            out(f.repo.path(), &["show", "land:change"]),
+            "new\n",
+            "round {round}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("change")).unwrap(),
+            "new\n",
+            "round {round}: the graft's own file is untouched"
+        );
+        f.assert_root_clean();
+    }
+}
+
+/// The other shapes a gate's edit can take, which staging by stat (ADR 0064)
+/// took over from `git add -A --force` and must keep: a mode change, a
+/// tracked file replaced by a symlink, one replaced by a directory, a write
+/// only a clean filter makes visible, and a file never tracked before.
+#[test]
+fn a_gate_edit_of_any_shape_still_lands() {
+    for (gate, filtered, mode, path, expect) in [
+        ("chmod +x tracked", false, "100755", "land:tracked", "one\n"),
+        (
+            "rm tracked && ln -s change tracked",
+            false,
+            "120000",
+            "land:tracked",
+            "change",
+        ),
+        (
+            "rm tracked && mkdir tracked && printf 'inner\\n' > tracked/inner",
+            false,
+            "040000",
+            "land:tracked/inner",
+            "inner\n",
+        ),
+        (
+            "printf 'GENERATED\\n' > tracked",
+            true,
+            "100644",
+            "land:tracked",
+            "generated\n",
+        ),
+        (
+            "printf 'fresh\\n' > fresh",
+            false,
+            "100644",
+            "land:fresh",
+            "fresh\n",
+        ),
+        (
+            "cp -p tracked reference && printf 'two\\n' > tracked \
+             && touch -r reference tracked && git update-index --assume-unchanged tracked",
+            false,
+            "100644",
+            "land:tracked",
+            "two\n",
+        ),
+    ] {
+        let mut files = vec![("tracked", "one\n"), ("change", "old\n")];
+        if filtered {
+            files.push((".gitattributes", "tracked filter=caps\n"));
+        }
+        let f = Fixture::new("", &files);
+        git(
+            f.repo.path(),
+            &["config", "filter.caps.clean", "tr A-Z a-z"],
+        );
+        let dir = f.new_graft("history");
+        std::fs::write(dir.join("change"), "new\n").unwrap();
+        git(&dir, &["add", "-A"]);
+        git(&dir, &["commit", "-qm", "feat: the change to land"]);
+        f.ok(&["integrate", "history", "--onto", "land", "--test", gate]);
+        let landed = out(f.repo.path(), &["ls-tree", "land", "--", "tracked"]);
+        assert_eq!(
+            landed.split_whitespace().next(),
+            Some(mode),
+            "gate `{gate}` staged mode: {landed}"
+        );
+        assert_eq!(
+            out(f.repo.path(), &["show", path]),
+            expect,
+            "gate `{gate}` left {path}: {landed}"
+        );
+        f.assert_root_clean();
+    }
 }
 
 #[test]

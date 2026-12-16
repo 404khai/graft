@@ -796,6 +796,7 @@ fn stage_changes(dir: &Path, before_gate: &ChangeTimes) -> anyhow::Result<bool> 
             input.extend_from_slice(path.as_os_str().as_bytes());
             input.push(0);
         }
+        time("integrate: forget", || forget_cached_stats(dir, &changed))?;
         // `--literal-pathspecs`: a file named `*.txt` is one file.
         time("integrate: add", || {
             git_with_input(
@@ -835,6 +836,48 @@ fn stage_changes(dir: &Path, before_gate: &ChangeTimes) -> anyhow::Result<bool> 
             String::from_utf8_lossy(&out.stderr).trim()
         ),
     }
+}
+
+/// Drops the index's cached stat data for the changed paths that still exist,
+/// so that `git add` has nothing to compare and hashes them.
+///
+/// `git add` leaves a file alone when the stat data it recorded for the index
+/// entry matches the file, and that record keeps the inode change time in
+/// whole seconds: a write that lands in the same second the entry was recorded
+/// in, with its size and modification time unchanged, reads as clean to it
+/// (the racy-git window). Relying on `add` alone therefore loses exactly the
+/// write [`changed_paths_after`] was added to find — measured at 8 of 40
+/// landings on APFS before this, each one a gate edit the sweep had reported
+/// and `add` silently dropped (ADR 0069). With no entry to compare against,
+/// `add` hashes the file and stages whatever byte the file holds.
+///
+/// A deleted path keeps its entry: `add -A` needs it to record the deletion,
+/// and a path that no longer exists cannot be hidden by a stat match.
+///
+/// [`changed_paths_after`]: GraftRepo::changed_paths_after
+fn forget_cached_stats(dir: &Path, changed: &[PathBuf]) -> anyhow::Result<()> {
+    let mut present = Vec::with_capacity(changed.len() * 32);
+    for path in changed {
+        if std::fs::symlink_metadata(dir.join(path)).is_ok() {
+            present.extend_from_slice(path.as_os_str().as_bytes());
+            present.push(0);
+        }
+    }
+    if present.is_empty() {
+        return Ok(());
+    }
+    git_with_input(
+        dir,
+        &[
+            "update-index".as_ref(),
+            "--force-remove".as_ref(),
+            "-z".as_ref(),
+            "--stdin".as_ref(),
+        ],
+        &present,
+    )
+    .map(|_| ())
+    .context("forgetting the index's stat data for the changed paths")
 }
 
 /// One path of `git diff-tree --raw` output: modes, blob ids and status.
@@ -2022,12 +2065,14 @@ fn attempt(
     let mut scratch = Scratch::for_head(ctx, kept.take(), head)?;
     // What the target holds for each incoming path, read while the checkout
     // is exactly its head, before any of the graft's history goes in.
-    let before = baselines(&scratch.dir, &diffs)?;
+    let before = time("integrate: baselines", || baselines(&scratch.dir, &diffs))?;
     // Whether a resolver or test gate ran in the checkout: then it is
     // never reused.
     let mut ran = false;
     let result = (|scratch: &mut Scratch| -> anyhow::Result<Outcome> {
-        let merger = Merger::detect();
+        let merger = time("integrate: merger", || {
+            Ok::<_, anyhow::Error>(Merger::detect())
+        })?;
         let source = ctx.dir(record);
         let mut log = String::new();
         let prepared = match time("integrate: replay", || {
@@ -2067,7 +2112,7 @@ fn attempt(
                 return Ok(stop);
             }
         }
-        let lost = lost_paths(&before, &dir)?;
+        let lost = time("integrate: lost paths", || lost_paths(&before, &dir))?;
         if let Some(warning) = stale_warning(
             &lost,
             record.name.as_str(),
@@ -2184,7 +2229,9 @@ fn finish_tree(
     ran: &mut bool,
     log: &mut String,
 ) -> anyhow::Result<Option<Outcome>> {
-    drop_sidecars(dir, spec, diffs, log)?;
+    time("integrate: sidecars", || {
+        drop_sidecars(dir, spec, diffs, log)
+    })?;
     if spec.test.is_some() && !*ran {
         link_layers(ctx, head, dir)?;
         *ran = true;
@@ -2264,35 +2311,11 @@ fn publish(
 /// The paths of `dir`'s changes, staged or not, and with `untracked` its
 /// untracked files too.
 fn dirty_paths(dir: &Path, untracked: bool) -> anyhow::Result<Vec<PathBuf>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "status",
-            "--porcelain",
-            "-z",
-            if untracked {
-                "--untracked-files=all"
-            } else {
-                "--untracked-files=no"
-            },
-            "--no-renames",
-        ])
-        .output()
-        .context("running git status")?;
-    if !out.status.success() {
-        bail!(
-            "git status failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    // Porcelain -z: `XY <path>` records, NUL-terminated.
-    Ok(out
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|r| r.len() > 3)
-        .map(|r| PathBuf::from(OsStr::from_bytes(&r[3..])))
-        .collect())
+    // Answered from the index and stat data in process: `git status
+    // --porcelain` spawns a process and walks the same tree, which the
+    // landing pays on every call under `--update-checkout` whether the tree
+    // turns out clean or not.
+    Ok(graft_root::Repo::discover(dir)?.dirty_paths(untracked)?)
 }
 
 /// The paths landing `new` on `head` would write in Root: `dir` is a
@@ -2693,13 +2716,18 @@ fn process(
             None => Outcome::stop(IntegrationState::Failed, "the graft no longer exists"),
         };
         let mut outcome = outcome;
-        note_checkout(ctx, &entry, &mut outcome, out);
-        ctx.located.store.set_integration(
-            entry.id,
-            outcome.state,
-            &outcome.output,
-            outcome.commit.as_deref(),
-        )?;
+        time("integrate: note checkout", || {
+            note_checkout(ctx, &entry, &mut outcome, out);
+            Ok::<_, anyhow::Error>(())
+        })?;
+        time("integrate: record outcome", || {
+            ctx.located.store.set_integration(
+                entry.id,
+                outcome.state,
+                &outcome.output,
+                outcome.commit.as_deref(),
+            )
+        })?;
         ungated |= outcome.ungated;
         results.push(serde_json::json!({
             "graft": entry.graft_name.as_str(),
@@ -2780,7 +2808,7 @@ pub(crate) fn integrate(
     args: &IntegrateArgs,
     env: &Environment,
 ) -> anyhow::Result<(Output, std::process::ExitCode)> {
-    let mut ctx = open(env)?;
+    let mut ctx = time("integrate: open", || open(env))?;
     let target = target_branch(&ctx, args.onto.as_deref())?;
     start_of(&ctx, &target, args.create_branch)?;
     if let Some(t) = &args.task
@@ -2798,17 +2826,20 @@ pub(crate) fn integrate(
             );
         }
     }
-    for n in &args.names {
-        let name = parse_name(n)?;
-        let record = find(&ctx.located.store, &name)?;
-        ctx.located.store.enqueue(
-            record.id,
-            &name,
-            &target,
-            args.message.as_deref(),
-            args.dry_run,
-        )?;
-    }
+    time("integrate: enqueue", || -> anyhow::Result<()> {
+        for n in &args.names {
+            let name = parse_name(n)?;
+            let record = find(&ctx.located.store, &name)?;
+            ctx.located.store.enqueue(
+                record.id,
+                &name,
+                &target,
+                args.message.as_deref(),
+                args.dry_run,
+            )?;
+        }
+        Ok(())
+    })?;
     let mut out = Output::default();
     // Flag overlapping live grafts before anything lands (Radar, ADR 0016).
     // An overlap is a pair, so one live graft cannot have any, and finding
@@ -2822,7 +2853,9 @@ pub(crate) fn integrate(
         })?
     };
     out.warnings.extend(lines);
-    let ok = process(&mut ctx, args, &mut out, &overlaps)?;
+    let ok = time("integrate: process", || {
+        process(&mut ctx, args, &mut out, &overlaps)
+    })?;
     let code = if ok {
         std::process::ExitCode::SUCCESS
     } else {

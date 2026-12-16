@@ -601,7 +601,7 @@ pub fn summary(rows: &[WorkloadRow], header: &str) -> String {
     for fixture in fixtures {
         let _ = write!(
             out,
-            "\n## {fixture}\n\n| workload | {} |\n| --- |{}\\n",
+            "\n## {fixture}\n\n| workload | {} |\n| --- |{}\n",
             methods.join(" | "),
             " ---: |".repeat(methods.len())
         );
@@ -822,5 +822,16 @@ mod tests {
         let build = md.find("| build-cold |").unwrap();
         assert!(build < md.find("| test |").unwrap(), "{md}");
         assert!(md.contains("| build-cold | 2.00 s (±30%) | — |"), "{md}");
+    }
+
+    #[test]
+    fn tables_put_a_real_newline_after_the_separator() {
+        let rows = vec![
+            row(1, "graft", "git-status", 0.05),
+            row(1, "worktree", "git-status", 0.06),
+        ];
+        let md = summary(&rows, "# W\n");
+        assert!(!md.contains(r"\n"), "escaped newline in table: {md}");
+        assert!(md.contains("| --- | ---: | ---: |\n| git-status |"), "{md}");
     }
 }
