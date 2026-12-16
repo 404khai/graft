@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -247,6 +247,18 @@ fn rel_to_path(rela: &BStr) -> Result<PathBuf> {
     gix::path::from_bstr(rela)
         .map(std::borrow::Cow::into_owned)
         .map_err(|e| git_err("converting a tree path")(boxed(e)))
+}
+
+/// The inode change time of every tracked path, taken before something runs in
+/// a checkout so that what it wrote can be found afterwards.
+#[derive(Debug, Default)]
+pub struct ChangeTimes(HashMap<PathBuf, (u64, u32)>);
+
+/// The inode's last change time, which no process can set back.
+fn changed_at(meta: &std::fs::Metadata) -> (u64, u32) {
+    let secs = u64::try_from(meta.ctime()).unwrap_or_default();
+    let nsecs = u32::try_from(meta.ctime_nsec().max(0)).unwrap_or_default();
+    (secs, nsecs)
 }
 
 fn write_config(root: &Repo, git_dir: &Path) -> Result<()> {
@@ -1363,11 +1375,31 @@ impl GraftRepo {
     ///
     /// Git and I/O errors.
     pub fn changed_paths(&self) -> Result<Vec<PathBuf>> {
+        self.changed_paths_after(None)
+    }
+
+    /// [`GraftRepo::changed_paths`], plus every tracked path whose inode
+    /// changed since `before` was taken.
+    ///
+    /// The stat comparison above sees what the index recorded, and this crate
+    /// records an entry's `ctime` from the file's birth time: a process that
+    /// rewrites a file to the same length and puts its modification time back
+    /// leaves size, mtime and birth time as they were, so it reads as clean.
+    /// The form a gate's edit can take is exactly that (a generated file
+    /// rewritten in place with `touch -r`), and the inode's change time is the
+    /// one stamp no process can set, so a caller that knows writes it must not
+    /// miss happened after a point takes [`GraftRepo::change_times`] there and
+    /// passes it here. Nothing about the caller's clock enters the comparison.
+    ///
+    /// # Errors
+    ///
+    /// Git and I/O errors.
+    pub fn changed_paths_after(&self, before: Option<&ChangeTimes>) -> Result<Vec<PathBuf>> {
         let index = self
             .repo
             .index_or_empty()
             .map_err(|e| git_err("reading the graft index")(boxed(e)))?;
-        let mut paths = Vec::new();
+        let mut paths = HashSet::new();
         for path in self.status_paths(None)? {
             let rela = rel_to_path(path.as_bstr())?;
             // The status also lists what the index already holds against
@@ -1377,11 +1409,51 @@ impl GraftRepo {
             if std::fs::symlink_metadata(self.workdir.join(&rela)).is_ok()
                 || index.entry_by_path(path.as_bstr()).is_some()
             {
-                paths.push(rela);
+                paths.insert(rela);
             }
         }
+        if let Some(before) = before {
+            for (path, ()) in index.entries_with_paths_by_filter_map(|_, _| Some(())) {
+                let rela = rel_to_path(path)?;
+                if paths.contains(&rela) {
+                    continue;
+                }
+                // A tracked file that cannot be stat'd is a deletion, which
+                // the status above already reported.
+                let Ok(meta) = std::fs::symlink_metadata(self.workdir.join(&rela)) else {
+                    continue;
+                };
+                if before.0.get(&rela) != Some(&changed_at(&meta)) {
+                    paths.insert(rela);
+                }
+            }
+        }
+        let mut paths: Vec<PathBuf> = paths.into_iter().collect();
         paths.sort();
         Ok(paths)
+    }
+
+    /// The inode change time of every tracked path, for [`changed_paths_after`]
+    /// to compare against once something has run in the checkout.
+    ///
+    /// [`changed_paths_after`]: GraftRepo::changed_paths_after
+    ///
+    /// # Errors
+    ///
+    /// Git and I/O errors.
+    pub fn change_times(&self) -> Result<ChangeTimes> {
+        let index = self
+            .repo
+            .index_or_empty()
+            .map_err(|e| git_err("reading the graft index")(boxed(e)))?;
+        let mut times = HashMap::new();
+        for (path, ()) in index.entries_with_paths_by_filter_map(|_, _| Some(())) {
+            let rela = rel_to_path(path)?;
+            if let Ok(meta) = std::fs::symlink_metadata(self.workdir.join(&rela)) {
+                times.insert(rela, changed_at(&meta));
+            }
+        }
+        Ok(ChangeTimes(times))
     }
 
     /// Every path that differs between `base` and the working tree,
