@@ -1,4 +1,4 @@
-# 0057: A branch materialize writes objects, not a checkout
+# 0062: A branch materialize writes objects, not a checkout
 
 Status: accepted
 
