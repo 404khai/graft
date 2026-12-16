@@ -136,12 +136,24 @@ pub(crate) struct SandboxReport {
     pub(crate) denied: Vec<String>,
     /// The next step to suggest, if any.
     pub(crate) hint: Option<String>,
+    /// The log never showed whether the run's writes were refused, so the
+    /// empty list is unknown rather than none.
+    unread: bool,
 }
 
 impl SandboxReport {
     /// The lines `graft run` prints on stderr.
     fn note(&self) -> Vec<String> {
         let mut lines = Vec::new();
+        if self.unread && self.denied.is_empty() {
+            // Printed for every run, unlike `hint`, which an agent reads as
+            // advice: a reader of stderr must not take silence for "wrote
+            // what it asked for".
+            lines.push(
+                "the unified log did not show whether a write was refused during this run, so a refused write may be missing here"
+                    .to_owned(),
+            );
+        }
         if !self.denied.is_empty() {
             lines.push(format!(
                 "the sandbox refused {} write(s) outside the graft during this run: {}",
@@ -232,9 +244,8 @@ fn report_sandbox(
         ).to_owned())
     };
     if unreadable && !ended.status.success() {
-        // The log never showed a denial made after this failing run, so it
-        // may be lagging or dropping reports: silence would let the run's
-        // failure be read as the sandbox having refused nothing.
+        // A failing run whose log never caught up may have failed on a
+        // refused write this report cannot name.
         hint = Some(
             crate::agent::suggest(
                 "the unified log did not show whether a write was refused during this run, so a refused write may be missing from this report",
@@ -250,7 +261,11 @@ fn report_sandbox(
             None => swift.to_owned(),
         });
     }
-    SandboxReport { denied, hint }
+    SandboxReport {
+        denied,
+        hint,
+        unread: unreadable,
+    }
 }
 
 /// Whether `command` runs `SwiftPM`: `swift`, `swift-build` and the like,

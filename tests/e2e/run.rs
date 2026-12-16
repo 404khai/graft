@@ -135,9 +135,14 @@ fn a_failed_run_names_the_writes_the_sandbox_refused() {
         assert!(stderr.contains(&escape.display().to_string()), "{stderr}");
         assert!(stderr.contains("--write PATH"), "{stderr}");
     } else {
-        // Only a log that holds *this run's* denial makes the missing list
+        // Graft either names the denial or says the log never showed it. Only
+        // a run whose log holds *this run's* denial makes the silence
         // Graft's fault: macOS drops kernel sandbox reports when it is
         // overloaded, and a probe elsewhere says nothing about this one.
+        assert!(
+            !stderr.contains(LOG_UNKNOWN),
+            "graft run named no denial and could not read the log, which is honest: {stderr}"
+        );
         let (held, asked) = logged_denial(&escape);
         assert!(
             !held,
@@ -156,6 +161,11 @@ fn a_failed_run_names_the_writes_the_sandbox_refused() {
         .code(3)
         .stderr(predicate::str::contains("sandbox").not());
 }
+
+/// What `graft run` prints when the log never showed whether a write was
+/// refused: honest, so nothing to check against the log.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+const LOG_UNKNOWN: &str = "did not show whether a write was refused";
 
 /// Whether the unified log holds the sandbox denial for `path`, asked until
 /// it shows up, with the queries and their matches as evidence.
@@ -215,6 +225,10 @@ fn a_successful_run_warns_about_refused_writes() {
     assert!(!escape.exists());
     let stderr = String::from_utf8_lossy(&out.get_output().stderr);
     if !stderr.contains("the sandbox refused") {
+        assert!(
+            !stderr.contains(LOG_UNKNOWN),
+            "graft run named no denial and could not read the log, which is honest: {stderr}"
+        );
         let (held, asked) = logged_denial(&escape);
         assert!(
             !held,

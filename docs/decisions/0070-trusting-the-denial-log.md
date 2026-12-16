@@ -53,10 +53,11 @@ C, with a bound and with honest uncertainty.
 - A `log show` that fails is retried rather than ending the search: a busy log
   store is exactly when a retry is needed.
 - The wait is bounded at 10 s, and at 3 s where the probe itself could not be
-  made. A *failing* run whose log never shows the probe, or never answers, is
-  reported as unknown — a warning on stderr, `sandbox.hint` over MCP — never
-  as an empty list. A successful run stays quiet, as it is today, since a
-  refusal it survived changes nothing for the reader.
+  made. A run whose log never shows the probe, or never answers, prints that
+  the log did not show whether a write was refused, rather than leaving an
+  empty list to be read as none. Over MCP the same words fill `sandbox.hint`
+  for a run that failed, where an unnameable refusal would explain the
+  failure; a successful run keeps `sandbox`'s shape unchanged.
 - Denials are matched on the run's tag only: the log holds other processes'
   denials and Graft's own `log show` invocations, which quote the tag in their
   arguments.
@@ -70,7 +71,8 @@ C, with a bound and with honest uncertainty.
   lags by seconds, without a fixed cost for the runs that refused nothing:
   those pay only until the probe lands.
 - Every macOS `graft run` now leaves one extra sandbox report in the log.
-- A machine whose unified log stops recording denials makes `graft run` warn
-  instead of silently reporting nothing; the report says what it knows.
-- A denial stored more than 10 s after the run is still missed, and reported
-  as unknown rather than as absent.
+- A machine whose unified log stops recording denials makes `graft run` say
+  so instead of silently reporting nothing; the report says what it knows.
+- A denial stored more than 10 s after the run, or out of order with the
+  probe's, is still missed: the report says it could not see, not that none
+  was refused.
