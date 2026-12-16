@@ -59,7 +59,7 @@ reserved, for `PORT="$(graft ports --free)"`. The reading is honest about
 itself: another user's process is invisible, the Linux reading counts the
 listening sockets it saw but could not attribute while `lsof` cannot tell,
 `--json` carries the same, and a reading that cannot look says nothing was
-checked instead of reporting no port held (ADR 0075, Astrix field report).
+checked instead of reporting no port held (ADR 0083, Astrix field report).
 Tests: `a_listening_process_in_a_graft_is_named_with_its_graft`,
 `a_process_outside_every_graft_is_listed_as_outside`,
 `free_names_a_port_nothing_holds_and_skips_one_that_is_bound`,

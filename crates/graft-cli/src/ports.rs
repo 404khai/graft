@@ -6,7 +6,7 @@
 //! Three agents starting `vite` in three grafts get 5173, 5174 and 5175 with no
 //! word about who owns what; the port a process fell back to is invisible to
 //! `graft ls`, `graft radar` and `git status`. This command answers "is this
-//! port mine?" from graft's own output (ADR 0075).
+//! port mine?" from graft's own output (ADR 0083).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
