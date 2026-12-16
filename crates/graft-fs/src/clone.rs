@@ -16,6 +16,8 @@ pub struct CloneReport {
     pub reflinked: u64,
     /// Files created as full copies.
     pub copied: u64,
+    /// Bytes of the files cloned, as the plan that walked them sized them.
+    pub bytes: u64,
     /// Why copies were used instead of reflinks, if they were.
     pub fallback: Option<String>,
 }
@@ -133,6 +135,11 @@ impl ReflinkCloner {
         CloneReport {
             reflinked: self.reflinked.load(Ordering::Relaxed),
             copied: self.copied.load(Ordering::Relaxed),
+            bytes: self
+                .planned
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .map_or(0, |(_, bytes)| bytes),
             fallback: self
                 .fallback
                 .lock()

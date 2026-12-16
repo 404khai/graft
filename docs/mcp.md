@@ -238,7 +238,7 @@ Overlaps between live grafts, as JSON {overlaps, work, notes}: overlaps are the 
 
 ### `graft_integrate`
 
-Merge grafts onto a branch of Root through the integrate queue, preserving ordered commits, messages and authors by default; squash: true opts into one combined commit. Uncommitted changes become one final commit. Structural merge and the [integrate] test gate run before any Root ref moves. Requires confirm: true unless dry_run. Returns JSON {results: [{graft, target, state, code, commit, commits, commit_count, output}], gated, radar}; commit is the final commit, commits lists every landed (or dry-run candidate) hash. Radar reports overlaps without blocking. Failed requests are tool errors with the first failed request's code and results in output. (destructive)
+Merge grafts onto a branch of Root through the integrate queue, preserving ordered commits, messages and authors by default; squash: true opts into one combined commit. Uncommitted changes become one final commit. Structural merge and the [integrate] test gate run before any Root ref moves. Requires confirm: true unless dry_run. Returns JSON {results: [{graft, target, state, code, commit, commits, commit_count, landing, output}], gated, radar}; commit is the final commit, commits lists every landed (or dry-run candidate) hash, and landing is what it wrote ({paths, added, modified, deleted, changes: [{path, status}]}), null for a request that landed nothing. Radar reports overlaps without blocking. Failed requests are tool errors with the first failed request's code and results in output. (destructive)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |

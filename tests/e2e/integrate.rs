@@ -2946,3 +2946,50 @@ fn prune_of_a_landed_graft_whose_queue_request_is_gone() {
     let err = f.fails(&["prune", "dirty"]);
     assert!(err.contains("has landed") && err.contains("b.txt"), "{err}");
 }
+
+#[test]
+fn integrate_reports_the_paths_the_landing_wrote() {
+    let f = Fixture::new("", &[("kept.txt", "kept\n"), ("gone.txt", "gone\n")]);
+    let dir = f.new_graft("edits");
+    std::fs::write(dir.join("kept.txt"), "edited\n").unwrap();
+    std::fs::remove_file(dir.join("gone.txt")).unwrap();
+    std::fs::write(dir.join("added.txt"), "added\n").unwrap();
+    let before = f.rev("land");
+    let report = f.ok(&["integrate", "edits", "--onto", "land"]);
+    assert!(
+        report.contains("landing: 3 paths (1 added, 1 modified, 1 deleted)\n"),
+        "{report}"
+    );
+    // The same set git names between the branch before and after.
+    let after = f.rev("land");
+    let mut written: Vec<(String, String)> = out(
+        f.repo.path(),
+        &["diff", "--name-status", "--no-renames", &before, &after],
+    )
+    .lines()
+    .map(|line| {
+        let (status, path) = line.split_once('\t').unwrap();
+        (path.to_owned(), status.to_owned())
+    })
+    .collect();
+    written.sort();
+    assert_eq!(
+        written,
+        vec![
+            ("added.txt".to_owned(), "A".to_owned()),
+            ("gone.txt".to_owned(), "D".to_owned()),
+            ("kept.txt".to_owned(), "M".to_owned()),
+        ]
+    );
+
+    // And in the JSON, per graft.
+    let dir = f.new_graft("more");
+    std::fs::write(dir.join("more.txt"), "more\n").unwrap();
+    let json: serde_json::Value =
+        serde_json::from_str(&f.ok(&["integrate", "more", "--onto", "land", "--json"])).unwrap();
+    assert_eq!(json["results"][0]["landing"]["paths"], 1, "{json}");
+    assert_eq!(
+        json["results"][0]["landing"]["changes"][0]["path"], "more.txt",
+        "{json}"
+    );
+}

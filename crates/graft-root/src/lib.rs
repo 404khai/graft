@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use graft_core::{CommitId, RootId};
@@ -205,6 +206,40 @@ pub struct TreeEdit {
     pub content: Option<Vec<u8>>,
     /// The file's git mode: `0o100644`, `0o100755` or `0o120000`.
     pub mode: u32,
+}
+
+/// The path a tree entry's name makes, one component of it.
+fn name_path(name: &[u8]) -> Result<PathBuf> {
+    Ok(gix::path::from_bstr(gix::bstr::BStr::new(name))
+        .map_err(|e| git_err("converting a path")(Box::new(e)))?
+        .into_owned())
+}
+
+/// One version of a file, for deciding whether two of them are the same:
+/// what the tree holds, or what an edit would write.
+enum Now<'a> {
+    /// A file already in a tree: its mode and blob.
+    Oid(u32, gix::ObjectId),
+    /// What an edit writes: its mode and the bytes it would store.
+    Bytes(u32, &'a [u8]),
+}
+
+impl Now<'_> {
+    fn mode(&self) -> u32 {
+        match self {
+            Self::Oid(mode, _) | Self::Bytes(mode, _) => *mode,
+        }
+    }
+}
+
+/// One entry of a tree, as [`Repo::differing_files`] compares them.
+struct Held {
+    /// It is a directory.
+    tree: bool,
+    /// Its git mode.
+    mode: u32,
+    /// The object it names.
+    id: gix::ObjectId,
 }
 
 /// Whether `edit` is a regular file, whose content git's filters rewrite.
@@ -582,33 +617,14 @@ impl Repo {
             .edit()
             .map_err(|e| git_err("editing a tree")(Box::new(e)))?;
 
-        // A file's content is filtered the way `git add` filters it; the
-        // pipeline that reads the attributes is loaded once for all of them.
-        let mut written = vec![None; edits.len()];
-        if edits.iter().any(is_file) {
-            let (mut pipeline, index) = self
-                .repo
-                .filter_pipeline(None)
-                .map_err(|e| git_err("loading git filters")(Box::new(e)))?;
-            let state: &gix::index::State = match &index {
-                gix::worktree::IndexPersistedOrInMemory::Persisted(f) => f,
-                gix::worktree::IndexPersistedOrInMemory::InMemory(f) => f,
-            };
-            for (slot, edit) in written.iter_mut().zip(edits) {
-                if !is_file(edit) {
-                    continue;
-                }
-                let rel = edit.path.as_path();
-                let data = clean(
-                    &mut pipeline,
-                    edit.content.as_deref().unwrap_or_default(),
-                    rel,
-                    state,
-                )?;
+        let mut written: Vec<Option<gix::ObjectId>> = vec![None; edits.len()];
+        for (slot, data) in written.iter_mut().zip(self.cleaned_files(edits)?) {
+            if let Some(data) = data {
                 *slot = Some(
                     self.repo
                         .write_blob(data.as_slice())
-                        .map_err(|e| git_err("writing a blob")(Box::new(e)))?,
+                        .map_err(|e| git_err("writing a blob")(Box::new(e)))?
+                        .detach(),
                 );
             }
         }
@@ -629,7 +645,8 @@ impl Repo {
                     gix::object::tree::EntryKind::Link,
                     self.repo
                         .write_blob(content.as_slice())
-                        .map_err(|e| git_err("writing a blob")(Box::new(e)))?,
+                        .map_err(|e| git_err("writing a blob")(Box::new(e)))?
+                        .detach(),
                 ),
                 (mode, _) => {
                     return Err(RootError::Unsupported {
@@ -645,6 +662,249 @@ impl Repo {
             .write()
             .map_err(|e| git_err("writing a tree")(Box::new(e)))?;
         Ok(id.detach().to_string())
+    }
+
+    /// What applying `edits` to `commit`'s tree changes in `parent`'s tree,
+    /// as `git diff --name-status --no-renames` names it between `parent`
+    /// and the tree the edits make: the paths a landing of those edits on
+    /// `parent` writes, and how each one changes.
+    ///
+    /// Read-only, unlike [`Self::tree_with_edits`]: nothing is written to
+    /// the object store, so a dry run can name the set it would land. A
+    /// file a clean filter turns back into the bytes `parent` already has
+    /// is not a change; one that differs only in the executable bit is.
+    ///
+    /// # Errors
+    ///
+    /// If a commit, tree or blob cannot be read.
+    pub fn changes_with_edits(
+        &self,
+        commit: &CommitId,
+        parent: &CommitId,
+        edits: &[TreeEdit],
+    ) -> Result<Vec<graft::Change>> {
+        let base = self.tree_at(commit)?;
+        let against = self.tree_at(parent)?;
+        let mut candidates: BTreeSet<PathBuf> = edits.iter().map(|e| e.path.clone()).collect();
+        // A path an edit removes or turns into a file takes everything
+        // below it with it.
+        for edit in edits {
+            let held = Self::file_at(&base, &edit.path)?;
+            if held.is_none()
+                && let Some(entry) = base
+                    .lookup_entry_by_path(&edit.path)
+                    .map_err(|e| git_err("reading a tree")(Box::new(e)))?
+                && entry.mode().is_tree()
+            {
+                self.add_files(
+                    &Held {
+                        tree: true,
+                        mode: u32::from(entry.mode().value()),
+                        id: entry.object_id(),
+                    },
+                    &edit.path,
+                    &mut candidates,
+                )?;
+            }
+        }
+        if base.id() != against.id() {
+            // Paths where `parent` has moved away from the base: the landing
+            // writes the base's version back over them unless an edit says
+            // otherwise.
+            self.differing_files(&against, &base, Path::new(""), &mut candidates)?;
+        }
+        let cleaned = self.cleaned_files(edits)?;
+        let mut changes = Vec::with_capacity(candidates.len());
+        for path in candidates {
+            let now = match edits
+                .iter()
+                .zip(&cleaned)
+                .find(|(edit, _)| edit.path == path)
+            {
+                Some((edit, _)) if edit.content.is_none() => None,
+                Some((edit, Some(data))) => Some(Now::Bytes(edit.mode, data)),
+                Some((edit, None)) => Some(Now::Bytes(
+                    edit.mode,
+                    edit.content.as_deref().unwrap_or_default(),
+                )),
+                // An edit above this path replaced whatever was there.
+                None if edits.iter().any(|e| path.starts_with(&e.path)) => None,
+                None => Self::file_at(&base, &path)?.map(|(mode, id)| Now::Oid(mode, id)),
+            };
+            let before = Self::file_at(&against, &path)?.map(|(mode, id)| Now::Oid(mode, id));
+            let kind = match (now, before) {
+                (None, None) => continue,
+                (None, Some(_)) => graft::ChangeKind::Deleted,
+                (Some(_), None) => graft::ChangeKind::Added,
+                (Some(now), Some(before)) => {
+                    if self.same_file(&now, &before)? {
+                        continue;
+                    }
+                    graft::ChangeKind::Modified
+                }
+            };
+            changes.push(graft::Change { path, kind });
+        }
+        Ok(changes)
+    }
+
+    /// `edits`' regular files as git would store them (clean filters
+    /// applied); `None` for every other edit, whose content is written as
+    /// it is.
+    fn cleaned_files(&self, edits: &[TreeEdit]) -> Result<Vec<Option<Vec<u8>>>> {
+        let mut cleaned = vec![None; edits.len()];
+        if !edits.iter().any(is_file) {
+            return Ok(cleaned);
+        }
+        // The pipeline that reads the attributes is loaded once for all of
+        // them.
+        let (mut pipeline, index) = self
+            .repo
+            .filter_pipeline(None)
+            .map_err(|e| git_err("loading git filters")(Box::new(e)))?;
+        let state: &gix::index::State = match &index {
+            gix::worktree::IndexPersistedOrInMemory::Persisted(f) => f,
+            gix::worktree::IndexPersistedOrInMemory::InMemory(f) => f,
+        };
+        for (slot, edit) in cleaned.iter_mut().zip(edits) {
+            if !is_file(edit) {
+                continue;
+            }
+            *slot = Some(clean(
+                &mut pipeline,
+                edit.content.as_deref().unwrap_or_default(),
+                edit.path.as_path(),
+                state,
+            )?);
+        }
+        Ok(cleaned)
+    }
+
+    /// The file at `path` in `tree`: its git mode and object id. `None` if
+    /// the tree has nothing there, or a directory.
+    fn file_at(tree: &gix::Tree<'_>, path: &Path) -> Result<Option<(u32, gix::ObjectId)>> {
+        let entry = tree
+            .lookup_entry_by_path(path)
+            .map_err(|e| git_err("reading a tree")(Box::new(e)))?;
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        let mode = entry.mode();
+        if mode.is_tree() {
+            return Ok(None);
+        }
+        Ok(Some((u32::from(mode.value()), entry.object_id())))
+    }
+
+    /// Whether two versions of one path are the same file: the same mode
+    /// and the same bytes.
+    fn same_file(&self, a: &Now<'_>, b: &Now<'_>) -> Result<bool> {
+        if a.mode() != b.mode() {
+            return Ok(false);
+        }
+        Ok(match (a, b) {
+            (Now::Oid(a, _), Now::Oid(b, _)) => a == b,
+            (Now::Bytes(_, bytes), Now::Oid(_, id)) => *bytes == self.blob(id)?,
+            (Now::Oid(_, id), Now::Bytes(_, bytes)) => self.blob(id)? == *bytes,
+            (Now::Bytes(_, a), Now::Bytes(_, b)) => a == b,
+        })
+    }
+
+    /// The bytes of a blob.
+    fn blob(&self, id: &gix::ObjectId) -> Result<Vec<u8>> {
+        Ok(self
+            .repo
+            .find_blob(*id)
+            .map_err(|e| git_err("reading a blob")(Box::new(e)))?
+            .data
+            .clone())
+    }
+
+    /// Adds every file path where `a` and `b` differ, both read from `at`
+    /// (empty at the top), expanding a directory only one of them has into
+    /// its files: what `git diff --name-only --no-renames` names between
+    /// the two trees.
+    fn differing_files(
+        &self,
+        a: &gix::Tree<'_>,
+        b: &gix::Tree<'_>,
+        at: &Path,
+        out: &mut BTreeSet<PathBuf>,
+    ) -> Result<()> {
+        if a.id() == b.id() {
+            return Ok(());
+        }
+        let mut right = Self::entries(b)?;
+        for (name, entry) in Self::entries(a)? {
+            let path = at.join(name_path(&name)?);
+            match right.remove(&name) {
+                None => self.add_files(&entry, &path, out)?,
+                Some(theirs) => match (entry.tree, theirs.tree) {
+                    (true, true) => {
+                        let (left, right) =
+                            (self.find_tree(&entry.id)?, self.find_tree(&theirs.id)?);
+                        self.differing_files(&left, &right, &path, out)?;
+                    }
+                    // A file where the other side has a directory: git
+                    // names the directory's files and the file.
+                    (true, false) => {
+                        self.add_files(&entry, &path, out)?;
+                        out.insert(path);
+                    }
+                    (false, true) => {
+                        self.add_files(&theirs, &path, out)?;
+                        out.insert(path);
+                    }
+                    (false, false) => {
+                        if entry.id != theirs.id || entry.mode != theirs.mode {
+                            out.insert(path);
+                        }
+                    }
+                },
+            }
+        }
+        for (name, entry) in right {
+            let path = at.join(name_path(&name)?);
+            self.add_files(&entry, &path, out)?;
+        }
+        Ok(())
+    }
+
+    /// `tree`'s entries by name.
+    fn entries(tree: &gix::Tree<'_>) -> Result<BTreeMap<Vec<u8>, Held>> {
+        tree.iter()
+            .map(|entry| {
+                let entry = entry.map_err(|e| git_err("reading a tree")(Box::new(e)))?;
+                Ok((
+                    entry.filename().to_vec(),
+                    Held {
+                        tree: entry.mode().is_tree(),
+                        mode: u32::from(entry.mode().value()),
+                        id: entry.object_id(),
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    /// Adds `path` if it is a file, or every file below it if it is a
+    /// directory.
+    fn add_files(&self, held: &Held, path: &Path, out: &mut BTreeSet<PathBuf>) -> Result<()> {
+        if !held.tree {
+            out.insert(path.to_owned());
+            return Ok(());
+        }
+        for (name, entry) in Self::entries(&self.find_tree(&held.id)?)? {
+            let below = path.join(name_path(&name)?);
+            self.add_files(&entry, &below, out)?;
+        }
+        Ok(())
+    }
+
+    fn find_tree(&self, id: &gix::ObjectId) -> Result<gix::Tree<'_>> {
+        self.repo
+            .find_tree(*id)
+            .map_err(|e| git_err("reading a tree")(Box::new(e)))
     }
 
     /// Points `refname` at `commit`, provided the reference is still what

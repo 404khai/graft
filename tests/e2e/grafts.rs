@@ -1546,3 +1546,55 @@ fn clone_ignored_takes_a_directory_a_nested_gitignore_ignores() {
         }
     }
 }
+
+#[test]
+fn new_says_how_big_the_working_tree_it_made_is() {
+    let s = Setup::new();
+    // A file of a known size, and a symbolic link, on top of the two files
+    // the fixture already has.
+    std::fs::write(s.repo.path().join("big.bin"), vec![7u8; 4096]).unwrap();
+    std::os::unix::fs::symlink("README.md", s.repo.path().join("link")).unwrap();
+    git(s.repo.path(), &["add", "-A"]);
+    git(s.repo.path(), &["commit", "-q", "-m", "big"]);
+
+    // Every file the tree holds, and their sizes, walked by the test
+    // rather than read off graft's own counters.
+    let (mut files, mut bytes) = (0_u64, 0_u64);
+    let mut stack = vec![s.repo.path().to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let meta = std::fs::symlink_metadata(entry.path()).unwrap();
+            if meta.is_dir() {
+                if entry.file_name() != ".git" {
+                    stack.push(entry.path());
+                }
+            } else if meta.is_file() {
+                files += 1;
+                bytes += meta.len();
+            }
+        }
+    }
+
+    let out = s.stdout(&["new", "a"]);
+    let line = out
+        .lines()
+        .find(|l| l.contains("working tree: "))
+        .unwrap_or_default()
+        .to_owned();
+    assert!(line.contains(&format!("{files} files")), "{out}");
+    assert!(
+        line.contains("1 symbolic link"),
+        "a symlink is named, not counted as a file: {out}"
+    );
+    let size = line.rsplit(", ").next().unwrap_or_default();
+    assert!(
+        size.ends_with("KiB") || size.ends_with('B'),
+        "the line ends with the size: {line}"
+    );
+
+    let json: serde_json::Value = serde_json::from_str(&s.stdout(&["new", "b", "--json"])).unwrap();
+    assert_eq!(json["tree"]["files"], files, "{json}");
+    assert_eq!(json["tree"]["bytes"], bytes, "{json}");
+    assert_eq!(json["tree"]["symlinks"], 1, "{json}");
+}

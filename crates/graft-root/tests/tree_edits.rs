@@ -1,5 +1,6 @@
 //! `Repo::tree_with_edits` against the tree `git add` makes of the same
-//! changes in a checkout.
+//! changes in a checkout, and `Repo::changes_with_edits` against the
+//! `git diff --name-status` that committing that tree leaves behind.
 
 // Fixture helpers outside #[test] fns: panicking on setup failure is the point.
 #![allow(clippy::unwrap_used)]
@@ -216,4 +217,112 @@ fn tree_with_edits_leaves_the_base_alone() {
     assert_eq!(repo.tree_of(&commit).unwrap(), before);
     // Editing nothing gives the base tree back, without writing a new one.
     assert_eq!(repo.tree_with_edits(&commit, &[]).unwrap(), before);
+}
+
+/// The `(path, status letter)` pairs `git diff --name-status` names between
+/// two commits, with a typechange counted as a modification.
+fn statuses(dir: &Path, from: &str, to: &str) -> Vec<(String, char)> {
+    git(dir, &["diff", "--name-status", "--no-renames", from, to])
+        .lines()
+        .map(|line| {
+            let (status, path) = line.split_once('\t').unwrap();
+            let status = match status {
+                "T" => 'M',
+                other => other.chars().next().unwrap(),
+            };
+            (path.to_owned(), status)
+        })
+        .collect()
+}
+
+/// The loose objects in `dir`: what a write to the object store adds to.
+fn loose(dir: &Path) -> String {
+    git(dir, &["count-objects", "-v"])
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[test]
+fn changes_with_edits_names_what_committing_the_tree_changes() {
+    let (dir, commit) = base(None);
+    let repo = Repo::discover(dir.path()).unwrap();
+    let mut edits = vec![
+        file("README.md", "hello again\n"),
+        file("new/dir/file.txt", "new\n"),
+        TreeEdit {
+            path: "src/lib.rs".into(),
+            content: None,
+            mode: 0o100_644,
+        },
+        // A directory becomes a file, and a file becomes a directory.
+        file("src", "now a file\n"),
+        TreeEdit {
+            path: "docs/one.md".into(),
+            content: None,
+            mode: 0o100_644,
+        },
+        file("docs/one.md/inside.txt", "inside\n"),
+        TreeEdit {
+            path: "chmod.sh".into(),
+            content: Some(b"#!/bin/sh\n".to_vec()),
+            mode: 0o100_755,
+        },
+        TreeEdit {
+            path: "run.sh".into(),
+            content: Some(b"#!/bin/sh\necho hi\n".to_vec()),
+            mode: 0o100_644,
+        },
+        TreeEdit {
+            path: "link2".into(),
+            content: Some(b"src/deep/mod.rs".to_vec()),
+            mode: 0o120_000,
+        },
+        // Touched, but the bytes are the ones already there.
+        file("docs/one.md.not", "ignored\n"),
+    ];
+    edits.sort_by(|a, b| a.path.cmp(&b.path));
+    let before = loose(dir.path());
+
+    let predicted: Vec<(String, char)> = repo
+        .changes_with_edits(&commit, &commit, &edits)
+        .unwrap()
+        .into_iter()
+        .map(|c| (c.path.display().to_string(), c.kind.code()))
+        .collect();
+    assert_eq!(loose(dir.path()), before, "a prediction wrote an object");
+
+    let tree = repo.tree_with_edits(&commit, &edits).unwrap();
+    let landed = git(
+        dir.path(),
+        &["commit-tree", &tree, "-p", commit.as_str(), "-m", "s"],
+    );
+    let mut written = statuses(dir.path(), commit.as_str(), &landed);
+    let mut predicted = predicted;
+    written.sort();
+    predicted.sort();
+    assert_eq!(predicted, written);
+}
+
+#[test]
+fn a_change_the_clean_filters_erase_is_not_a_change() {
+    // A repository that stores LF and checks CRLF out: an edit that only
+    // turns the line endings back gives git the bytes it already has.
+    let (dir, _) = base(Some("* text=auto eol=crlf\n"));
+    let repo = Repo::discover(dir.path()).unwrap();
+    std::fs::write(dir.path().join("stored.txt"), "one\ntwo\n").unwrap();
+    git(dir.path(), &["add", "-A"]);
+    git(dir.path(), &["commit", "-q", "-m", "stored"]);
+    let commit: CommitId = git(dir.path(), &["rev-parse", "HEAD"]).parse().unwrap();
+
+    let edits = [file("stored.txt", "one\r\ntwo\r\n")];
+    assert!(
+        repo.changes_with_edits(&commit, &commit, &edits)
+            .unwrap()
+            .is_empty(),
+        "the cleaned bytes are the ones the base already has"
+    );
+    let tree = repo.tree_with_edits(&commit, &edits).unwrap();
+    assert_eq!(tree, repo.tree_of(&commit).unwrap());
 }

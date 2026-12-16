@@ -24,8 +24,9 @@ use graft_core::{CommitId, GraftId, GraftName, GraftState};
 use graft_fs::{FsBackend, GraftSpec, ReflinkBackend};
 use graft_root::graft::{ChangeKind, FileDiff};
 
-use crate::grafts::{Ctx, daemon, find, open, parse_name};
+use crate::grafts::{Ctx, daemon, open_named, parse_name};
 use crate::integrate::{changes, git, graft_is_link, graft_mode, read_entry, write_entry};
+use crate::landing::Landing;
 use crate::{Environment, Output};
 
 /// Arguments for `graft materialize`.
@@ -88,6 +89,17 @@ pub(crate) struct MaterializeArgs {
         requires = "branch"
     )]
     push: Option<String>,
+    /// Print the paths the landing would write, and write nothing: no
+    /// objects, no branch, no push. The set is the one the same command
+    /// writes without it; with `--append` it also names the branch's own
+    /// changes, which the landing refuses to undo.
+    #[arg(long, requires = "branch")]
+    dry_run: bool,
+    /// Print JSON: `{graft, branch, commit, appended, up_to_date, pushed,
+    /// landing: {paths, added, modified, deleted, changes: [{path, status}]}}`
+    /// (`{graft, dir}` for `--dir`).
+    #[arg(long)]
+    json: bool,
 }
 
 /// Arguments for `graft import`.
@@ -170,8 +182,7 @@ fn apply_changes(
 /// `graft materialize`.
 pub(crate) fn materialize(args: &MaterializeArgs, env: &Environment) -> anyhow::Result<Output> {
     let name = parse_name(&args.name)?;
-    let ctx = open(env)?;
-    let record = find(&ctx.located.store, &name)?;
+    let (ctx, record) = open_named(env, &name)?;
     if let Some(dir) = &args.dir
         && dir.exists()
         && std::fs::read_dir(dir).map_or(true, |mut d| d.next().is_some())
@@ -212,42 +223,79 @@ pub(crate) fn materialize(args: &MaterializeArgs, env: &Environment) -> anyhow::
     }
     let mut out = Output::default();
     let diffs = crate::timing::time("materialize:changes", || changes(&ctx, &record, &mut out))?;
+    let mut run = None;
     if let Some(b) = &args.branch {
-        commit_branch(&ctx, &record, args, b, tip.as_ref(), &diffs, &mut out)?;
+        run = Some(commit_branch(
+            &ctx,
+            &record,
+            args,
+            b,
+            tip.as_ref(),
+            &diffs,
+            &mut out,
+        )?);
     }
     if let Some(dir) = &args.dir {
-        // The files are wanted on disk too: a checkout of the base with the
-        // changes written over it.
-        let scratch = Scratch::new(&ctx, &record.base_commit)?;
-        apply_changes(&ctx, &record, &scratch.path, &diffs)?;
-        // An empty directory may be there already; rmdir cannot remove
-        // anything else.
-        if dir.exists() {
-            std::fs::remove_dir(dir)
-                .with_context(|| format!("replacing empty {}", dir.display()))?;
-        }
-        let parent = dir
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-        let cloner = match graft_fs::same_filesystem(&scratch.path, parent) {
-            Ok(true) => graft_fs::ReflinkCloner::new(),
-            _ => graft_fs::ReflinkCloner::copy_only("different filesystems"),
-        };
-        graft_fs::clone_tree(&scratch.path, dir, &cloner)
-            .with_context(|| format!("writing {}", dir.display()))?;
-        let copied_git = dir.join(".git");
-        std::fs::remove_dir_all(&copied_git)
-            .with_context(|| format!("removing {}", copied_git.display()))?;
+        write_dir(&ctx, &record, dir, &diffs)?;
         let _ = writeln!(
             out.stdout,
             "Materialized graft {name} into {}",
             dir.display()
         );
     }
-    Ok(out)
+    let json = args.json;
+    let name = record.name.clone();
+    Ok(out.json_if(json, || {
+        let mut v = serde_json::json!({
+            "graft": name.as_str(),
+            "dir": args.dir,
+        });
+        if let Some(run) = &run {
+            v["branch"] = run.branch.as_str().into();
+            v["commit"] = run
+                .commit
+                .as_ref()
+                .map_or(serde_json::Value::Null, |c| c.as_str().into());
+            v["dry_run"] = run.dry_run.into();
+            v["up_to_date"] = run.up_to_date.into();
+            v["appended"] = run.appended.into();
+            v["pushed"] = run.pushed.into();
+            v["landing"] = run.landing.json();
+        }
+        v
+    }))
+}
+
+/// Writes the graft's files to `dir`: a checkout of the base with the
+/// changes over it, linked rather than copied where the filesystem allows.
+fn write_dir(
+    ctx: &Ctx,
+    record: &graft_store::GraftRecord,
+    dir: &Path,
+    diffs: &[FileDiff],
+) -> anyhow::Result<()> {
+    let scratch = Scratch::new(ctx, &record.base_commit)?;
+    apply_changes(ctx, record, &scratch.path, diffs)?;
+    // An empty directory may be there already; rmdir cannot remove anything
+    // else.
+    if dir.exists() {
+        std::fs::remove_dir(dir).with_context(|| format!("replacing empty {}", dir.display()))?;
+    }
+    let parent = dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let cloner = match graft_fs::same_filesystem(&scratch.path, parent) {
+        Ok(true) => graft_fs::ReflinkCloner::new(),
+        _ => graft_fs::ReflinkCloner::copy_only("different filesystems"),
+    };
+    graft_fs::clone_tree(&scratch.path, dir, &cloner)
+        .with_context(|| format!("writing {}", dir.display()))?;
+    let copied_git = dir.join(".git");
+    std::fs::remove_dir_all(&copied_git)
+        .with_context(|| format!("removing {}", copied_git.display()))?;
+    Ok(())
 }
 
 /// The commit `refs/heads/<branch>` of Root points at, if it exists.
@@ -352,6 +400,35 @@ fn undone_paths(
         .collect())
 }
 
+/// `tip` contains the graft's base, which an append needs to find the
+/// graft's files in it. This is the half of the append check a dry run can
+/// make without the tree the rest of it needs.
+fn append_holds_base(
+    record: &graft_store::GraftRecord,
+    branch: &str,
+    tip: &CommitId,
+    root: &Path,
+) -> anyhow::Result<()> {
+    if git(
+        root,
+        &[
+            "merge-base",
+            "--is-ancestor",
+            record.base_commit.as_str(),
+            tip.as_str(),
+        ],
+    )
+    .is_err()
+    {
+        bail!(
+            "branch {branch} does not contain graft {}'s base {} (was the graft rebased since?); materialize to a new branch, or pass --parent to choose the commit to build on",
+            record.name,
+            record.base_commit.short(12)
+        );
+    }
+    Ok(())
+}
+
 /// `tip`, the parent for `--append` to branch `branch`, once it is safe:
 /// the branch holds the graft's base and nothing the graft would undo.
 fn append_onto(
@@ -361,14 +438,8 @@ fn append_onto(
     root: &Path,
     tree: &str,
 ) -> anyhow::Result<CommitId> {
+    append_holds_base(record, branch, tip, root)?;
     let name = &record.name;
-    let base = record.base_commit.as_str();
-    if git(root, &["merge-base", "--is-ancestor", base, tip.as_str()]).is_err() {
-        bail!(
-            "branch {branch} does not contain graft {name}'s base {} (was the graft rebased since?); materialize to a new branch, or pass --parent to choose the commit to build on",
-            record.base_commit.short(12)
-        );
-    }
     let undone = undone_paths(root, record, tip, tree)?;
     if !undone.is_empty() {
         let shown: Vec<_> = undone.iter().take(5).map(String::as_str).collect();
@@ -584,8 +655,28 @@ fn set_branch(
     Ok(())
 }
 
+/// What `commit_branch` did.
+#[allow(clippy::struct_excessive_bools)] // independent facts about one run
+struct BranchRun {
+    /// The branch landed on.
+    branch: String,
+    /// The commit the branch is at; `None` for a dry run.
+    commit: Option<CommitId>,
+    /// The landing: what it wrote, or would write.
+    landing: Landing,
+    /// The branch already had the graft's files.
+    up_to_date: bool,
+    /// It was committed onto the branch instead of onto its base.
+    appended: bool,
+    /// The branch reached the remote.
+    pushed: bool,
+    /// Nothing was written, moved or pushed.
+    dry_run: bool,
+}
+
 /// Commits the graft's files as a tree of Root and points `branch` (whose
-/// tip is `tip`, if it exists) at the commit, then pushes it if asked.
+/// tip is `tip`, if it exists) at the commit, then pushes it if asked. A
+/// dry run writes nothing and reports what it would write.
 fn commit_branch(
     ctx: &Ctx,
     record: &graft_store::GraftRecord,
@@ -594,9 +685,12 @@ fn commit_branch(
     tip: Option<&CommitId>,
     diffs: &[FileDiff],
     out: &mut Output,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<BranchRun> {
     let name = &record.name;
     let root = &ctx.located.record.path;
+    if args.dry_run {
+        return dry_run(ctx, record, args, branch, tip, diffs, out);
+    }
     let tree = crate::timing::time("materialize:tree", || tree_of_graft(ctx, record, diffs))?;
     // Where git's path commits: on what --parent names, else on the branch
     // being appended to, else on the graft's base.
@@ -608,6 +702,15 @@ fn commit_branch(
     let up_to_date = tip.is_some_and(|t| {
         args.parent.is_none() && ctx.located.repo.tree_of(t).is_ok_and(|have| have == tree)
     });
+    let mut run = BranchRun {
+        branch: branch.to_owned(),
+        commit: None,
+        landing: Landing::default(),
+        up_to_date,
+        appended: tip.is_some() && args.parent.is_none(),
+        pushed: false,
+        dry_run: false,
+    };
     let commit = if up_to_date {
         let tip = tip.cloned().unwrap_or_else(|| record.base_commit.clone());
         let _ = writeln!(
@@ -638,8 +741,13 @@ fn commit_branch(
             verb.replace("{name}", name.as_str()),
             commit.short(12)
         );
+        run.landing = crate::timing::time("materialize:landing", || {
+            Landing::between(root, parent.as_str(), commit.as_str())
+        })?;
+        let _ = writeln!(out.stdout, "  landing: {}", run.landing.summary());
         commit
     };
+    run.commit = Some(commit.clone());
     if let Some(remote) = &args.push {
         let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
         crate::timing::time("materialize:push-origin", || {
@@ -651,9 +759,61 @@ fn commit_branch(
                 commit.short(12)
             )
         })?;
+        run.pushed = true;
         let _ = writeln!(out.stdout, "Pushed {branch} to {remote}");
     }
-    Ok(())
+    Ok(run)
+}
+
+/// The dry run of [`commit_branch`]: the paths the same command would
+/// write, read off the trees instead of writing them (ADR 0080). Nothing
+/// reaches the object store, the branch or the remote.
+fn dry_run(
+    ctx: &Ctx,
+    record: &graft_store::GraftRecord,
+    args: &MaterializeArgs,
+    branch: &str,
+    tip: Option<&CommitId>,
+    diffs: &[FileDiff],
+    out: &mut Output,
+) -> anyhow::Result<BranchRun> {
+    let name = &record.name;
+    let root = &ctx.located.record.path;
+    // The commit the landing would build on, checked the way the landing
+    // checks it, without the tree the undo check needs.
+    let parent = match (&args.parent, tip) {
+        (Some(rev), _) => ctx.located.repo.resolve_commit(rev)?,
+        (None, Some(tip)) => {
+            append_holds_base(record, branch, tip, root)?;
+            tip.clone()
+        }
+        (None, None) => record.base_commit.clone(),
+    };
+    let landing = Landing::predicted(ctx.located.repo.changes_with_edits(
+        &record.base_commit,
+        &parent,
+        &edits(diffs),
+    )?);
+    let _ = writeln!(
+        out.stdout,
+        "Would land graft {name} on branch {branch} (on {}): {}",
+        parent.short(12),
+        landing.summary()
+    );
+    out.stdout.push_str(&landing.listing());
+    if let Some(remote) = &args.push {
+        let _ = writeln!(out.stdout, "Would push {branch} to {remote}");
+    }
+    let _ = writeln!(out.stdout, "Nothing was written, moved or pushed (dry run)");
+    Ok(BranchRun {
+        branch: branch.to_owned(),
+        commit: None,
+        landing,
+        up_to_date: false,
+        appended: tip.is_some() && args.parent.is_none(),
+        pushed: false,
+        dry_run: true,
+    })
 }
 
 /// The branch of Root, or remote-tracking branch of Root or of the graft,
@@ -756,8 +916,7 @@ fn prune_empty(root: &Path, start: &Path) {
 /// `graft import`.
 pub(crate) fn import(args: &ImportArgs, env: &Environment) -> anyhow::Result<Output> {
     let name = parse_name(&args.name)?;
-    let ctx = open(env)?;
-    let record = find(&ctx.located.store, &name)?;
+    let (ctx, record) = open_named(env, &name)?;
     if record.state != GraftState::Live {
         bail!(
             "graft {name} is {}; only live grafts can import",
