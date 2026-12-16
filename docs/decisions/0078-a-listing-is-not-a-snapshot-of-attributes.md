@@ -1,4 +1,4 @@
-# 0076: A listing is a snapshot of names, not of attributes
+# 0078: A listing is a snapshot of names, not of attributes
 
 Status: accepted
 
