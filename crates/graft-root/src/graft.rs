@@ -7,6 +7,7 @@
 //! since the base, and whether pruning it would lose work.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::Read as _;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
@@ -14,6 +15,8 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use gix::bstr::{BStr, BString, ByteSlice};
+use gix::diff::blob::unified_diff::{ConsumeHunk, ContextSize, DiffLineKind, HunkHeader};
+use gix::diff::blob::{Algorithm, Diff, InternedInput, UnifiedDiff};
 use gix::filter::plumbing::pipeline::convert::to_worktree::Options as ToWorktreeOptions;
 use gix::index::entry::{Mode, Stage, Stat};
 use graft_core::{CommitId, GraftId, GraftName};
@@ -1113,6 +1116,44 @@ pub struct FileDiff {
     pub new: Option<Vec<u8>>,
 }
 
+/// A changed region of a file, in the base's line numbers.
+///
+/// A range with `end >= start` replaces those base lines. A range with
+/// `end + 1 == start` inserts before base line `start`: nothing in the base
+/// is replaced, but the gap it sits in is named.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+pub struct LineRange {
+    /// First base line the hunk touches (1-based).
+    pub start: u32,
+    /// Last base line the hunk touches (1-based).
+    pub end: u32,
+}
+
+impl LineRange {
+    /// Whether this range replaces no base line, only inserting between two.
+    #[must_use]
+    pub const fn inserts(self) -> bool {
+        self.end < self.start
+    }
+
+    /// Whether two ranges change anything in common, which is when a merge
+    /// has to combine them rather than take both.
+    ///
+    /// An insertion collides with a replaced block only when the block
+    /// covers the lines on both sides of its gap, and with another
+    /// insertion only when both land in the same gap: edits to neighbouring
+    /// lines merge cleanly, and so do an insertion and the line it precedes.
+    #[must_use]
+    pub const fn overlaps(self, other: Self) -> bool {
+        match (self.inserts(), other.inserts()) {
+            (true, true) => self.start == other.start,
+            (true, false) => other.start < self.start && other.end >= self.start,
+            (false, true) => self.start < other.start && self.end >= other.start,
+            (false, false) => self.start <= other.end && other.start <= self.end,
+        }
+    }
+}
+
 /// The base list and status count a graft's changes from (ADR 0040).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EffectiveBase {
@@ -1833,48 +1874,107 @@ fn read_worktree(path: &Path) -> Result<Vec<u8>> {
     std::fs::read(path).map_err(io_err(path))
 }
 
+/// Collects a unified diff's hunks as the text git prints.
+struct DiffText(String);
+
+impl ConsumeHunk for DiffText {
+    type Out = Self;
+
+    fn consume_hunk(
+        &mut self,
+        mut header: HunkHeader,
+        lines: &[(DiffLineKind, &[u8])],
+    ) -> std::io::Result<()> {
+        if header.before_hunk_len == 0 {
+            header.before_hunk_start = header.before_hunk_start.saturating_sub(1);
+        }
+        if header.after_hunk_len == 0 {
+            header.after_hunk_start = header.after_hunk_start.saturating_sub(1);
+        }
+        writeln!(self.0, "{header}").map_err(std::io::Error::other)?;
+        for (kind, content) in lines {
+            self.0.push(match kind {
+                DiffLineKind::Context => ' ',
+                DiffLineKind::Add => '+',
+                DiffLineKind::Remove => '-',
+            });
+            self.0.push_str(&String::from_utf8_lossy(content));
+            if !content.ends_with(b"\n") {
+                self.0.push_str("\n\\ No newline at end of file\n");
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Self::Out {
+        self
+    }
+}
+
+/// Collects each hunk's base-side line range, with no context lines, so one
+/// range is one run of consecutive changed lines.
+struct HunkRanges(Vec<LineRange>);
+
+impl ConsumeHunk for HunkRanges {
+    type Out = Self;
+
+    fn consume_hunk(
+        &mut self,
+        header: HunkHeader,
+        _lines: &[(DiffLineKind, &[u8])],
+    ) -> std::io::Result<()> {
+        self.0.push(line_range(&header));
+        Ok(())
+    }
+
+    fn finish(self) -> Self::Out {
+        self
+    }
+}
+
+/// A hunk's base lines. `before_hunk_start` is the first line of the hunk,
+/// or the line before the gap an insertion goes into, so an insertion comes
+/// out as a range with `end + 1 == start`.
+fn line_range(header: &HunkHeader) -> LineRange {
+    LineRange {
+        start: header.before_hunk_start,
+        end: header
+            .before_hunk_start
+            .saturating_add(header.before_hunk_len)
+            .saturating_sub(1),
+    }
+}
+
+/// `old` and `new` as a gix diff, ready to be consumed as hunks.
+fn blob_diff<'a>(old: &'a [u8], new: &'a [u8]) -> (Diff, InternedInput<&'a [u8]>) {
+    let input = InternedInput::new(old, new);
+    let mut d = Diff::compute(Algorithm::Histogram, &input);
+    d.postprocess_lines(&input);
+    (d, input)
+}
+
+/// The base-side lines a change from `old` to `new` rewrites: one
+/// [`LineRange`] per run of consecutive changed lines, the same runs
+/// `graft diff` prints as hunks, without its context lines. `None` for a
+/// binary file, where lines mean nothing.
+#[must_use]
+pub fn changed_line_ranges(old: Option<&[u8]>, new: Option<&[u8]>) -> Option<Vec<LineRange>> {
+    let old = old.unwrap_or_default();
+    let new = new.unwrap_or_default();
+    if is_binary(old) || is_binary(new) {
+        return None;
+    }
+    let (diff, input) = blob_diff(old, new);
+    let sink = HunkRanges(Vec::new());
+    match UnifiedDiff::new(&diff, &input, sink, ContextSize::symmetrical(0)).consume() {
+        Ok(HunkRanges(ranges)) => Some(ranges),
+        Err(_) => None,
+    }
+}
+
 /// Renders a [`FileDiff`] in git's unified diff format.
 #[must_use]
 pub fn unified_diff(diff: &FileDiff) -> String {
-    use gix::diff::blob::unified_diff::{ConsumeHunk, ContextSize, DiffLineKind, HunkHeader};
-    use gix::diff::blob::{Algorithm, Diff, InternedInput, UnifiedDiff};
-    use std::fmt::Write as _;
-
-    struct Collect(String);
-    impl ConsumeHunk for Collect {
-        type Out = Self;
-
-        fn consume_hunk(
-            &mut self,
-            mut header: HunkHeader,
-            lines: &[(DiffLineKind, &[u8])],
-        ) -> std::io::Result<()> {
-            if header.before_hunk_len == 0 {
-                header.before_hunk_start = header.before_hunk_start.saturating_sub(1);
-            }
-            if header.after_hunk_len == 0 {
-                header.after_hunk_start = header.after_hunk_start.saturating_sub(1);
-            }
-            writeln!(self.0, "{header}").map_err(std::io::Error::other)?;
-            for (kind, content) in lines {
-                self.0.push(match kind {
-                    DiffLineKind::Context => ' ',
-                    DiffLineKind::Add => '+',
-                    DiffLineKind::Remove => '-',
-                });
-                self.0.push_str(&String::from_utf8_lossy(content));
-                if !content.ends_with(b"\n") {
-                    self.0.push_str("\n\\ No newline at end of file\n");
-                }
-            }
-            Ok(())
-        }
-
-        fn finish(self) -> Self::Out {
-            self
-        }
-    }
-
     let path = diff.change.path.display();
     let mut out = format!("diff --git a/{path} b/{path}\n");
     match diff.change.kind {
@@ -1886,34 +1986,55 @@ pub fn unified_diff(diff: &FileDiff) -> String {
         }
         ChangeKind::Modified => {}
     }
-    let old = diff.old.as_deref().unwrap_or_default();
-    let new = diff.new.as_deref().unwrap_or_default();
-    if old.is_empty() && new.is_empty() {
+    out.push_str(&diff_body(
+        &diff.change.path,
+        diff.old.as_deref(),
+        diff.new.as_deref(),
+    ));
+    out
+}
+
+/// Renders `old` → `new` for `path` as [`unified_diff`] does, from contents
+/// alone: for callers that hold a change but not its file modes. `None`
+/// means the side does not exist, which renders as `/dev/null`.
+#[must_use]
+pub fn unified_diff_of(path: &Path, old: Option<&[u8]>, new: Option<&[u8]>) -> String {
+    let shown = path.display();
+    let mut out = format!("diff --git a/{shown} b/{shown}\n");
+    out.push_str(&diff_body(path, old, new));
+    out
+}
+
+/// [`unified_diff`]'s `---`/`+++` lines and hunks, without the header or
+/// mode lines.
+fn diff_body(path: &Path, old: Option<&[u8]>, new: Option<&[u8]>) -> String {
+    let shown = path.display();
+    let mut out = String::new();
+    let (old_bytes, new_bytes) = (old.unwrap_or_default(), new.unwrap_or_default());
+    if old_bytes.is_empty() && new_bytes.is_empty() {
         return out;
     }
     let (a, b) = (
-        if diff.old.is_some() {
-            format!("a/{path}")
+        if old.is_some() {
+            format!("a/{shown}")
         } else {
             "/dev/null".to_owned()
         },
-        if diff.new.is_some() {
-            format!("b/{path}")
+        if new.is_some() {
+            format!("b/{shown}")
         } else {
             "/dev/null".to_owned()
         },
     );
-    if is_binary(old) || is_binary(new) {
+    if is_binary(old_bytes) || is_binary(new_bytes) {
         let _ = writeln!(out, "Binary files {a} and {b} differ");
         return out;
     }
     let _ = write!(out, "--- {a}\n+++ {b}\n");
-    let input = InternedInput::new(old, new);
-    let mut d = Diff::compute(Algorithm::Histogram, &input);
-    d.postprocess_lines(&input);
-    let sink = Collect(String::new());
-    match UnifiedDiff::new(&d, &input, sink, ContextSize::symmetrical(3)).consume() {
-        Ok(Collect(hunks)) => out.push_str(&hunks),
+    let (diff, input) = blob_diff(old_bytes, new_bytes);
+    let sink = DiffText(String::new());
+    match UnifiedDiff::new(&diff, &input, sink, ContextSize::symmetrical(3)).consume() {
+        Ok(DiffText(hunks)) => out.push_str(&hunks),
         Err(e) => {
             let _ = writeln!(out, "(cannot render diff: {e})");
         }
@@ -2333,5 +2454,102 @@ mod tests {
             pin_ref(GraftId::from_bytes([0xab; 16])),
             format!("refs/graft/{}", "ab".repeat(16))
         );
+    }
+
+    fn numbered(lines: usize) -> String {
+        let mut text = String::new();
+        for n in 1..=lines {
+            let _ = writeln!(text, "line {n}");
+        }
+        text
+    }
+
+    fn range(start: u32, end: u32) -> LineRange {
+        LineRange { start, end }
+    }
+
+    #[test]
+    fn changed_line_ranges_are_the_changed_lines_without_context() {
+        let base = numbered(300);
+        let mut lines: Vec<String> = base.lines().map(|l| format!("{l}\n")).collect();
+        lines[13] = "changed 14\n".to_owned();
+        lines[200] = "changed 201\n".to_owned();
+        lines[246] = "changed 247\n".to_owned();
+        lines[247] = "changed 248\n".to_owned();
+        let new: String = lines.concat();
+        assert_eq!(
+            changed_line_ranges(Some(base.as_bytes()), Some(new.as_bytes())),
+            Some(vec![range(14, 14), range(201, 201), range(247, 248)])
+        );
+        assert_eq!(
+            changed_line_ranges(Some(base.as_bytes()), Some(base.as_bytes())),
+            Some(vec![]),
+            "an unchanged file has no hunks"
+        );
+    }
+
+    #[test]
+    fn changed_line_ranges_name_the_gap_an_insertion_goes_into() {
+        let base = b"a\nb\nc\n";
+        assert_eq!(
+            changed_line_ranges(Some(base), Some(b"a\nX\nb\nc\n")),
+            Some(vec![range(2, 1)]),
+            "an insertion before line 2 replaces no base line"
+        );
+        assert_eq!(
+            changed_line_ranges(Some(base), Some(b"a\nb\nc\nX\n")),
+            Some(vec![range(4, 3)]),
+            "appending inserts before the line after the last"
+        );
+        assert_eq!(
+            changed_line_ranges(None, Some(b"one\ntwo\n")),
+            Some(vec![range(1, 0)]),
+            "an added file has no base lines"
+        );
+        assert_eq!(
+            changed_line_ranges(Some(base), None),
+            Some(vec![range(1, 3)]),
+            "a deleted file rewrites all of it"
+        );
+        assert_eq!(
+            changed_line_ranges(Some(b"a\0b"), Some(b"a\0c")),
+            None,
+            "lines mean nothing in a binary file"
+        );
+    }
+
+    #[test]
+    fn ranges_overlap_only_where_they_share_base_lines() {
+        assert!(!range(14, 16).overlaps(range(247, 250)));
+        assert!(range(14, 16).overlaps(range(16, 20)));
+        assert!(!range(14, 16).overlaps(range(17, 20)));
+        assert!(range(2, 2).overlaps(range(2, 2)), "the same line rewritten");
+        // An insertion before line 15 lands inside a rewritten 14..16.
+        assert!(range(15, 14).overlaps(range(14, 16)));
+        assert!(
+            !range(14, 13).overlaps(range(14, 16)),
+            "adjacent, not shared"
+        );
+        assert!(!range(17, 16).overlaps(range(14, 16)));
+        assert!(
+            range(15, 14).overlaps(range(15, 14)),
+            "one gap, two writers"
+        );
+        assert!(!range(15, 14).overlaps(range(16, 15)), "two gaps apart");
+    }
+
+    #[test]
+    fn unified_diff_of_names_dev_null_only_for_a_missing_side() {
+        let path = Path::new("f.txt");
+        let added = unified_diff_of(path, None, Some(b"one\n"));
+        assert!(added.contains("--- /dev/null"), "{added}");
+        assert!(added.contains("+++ b/f.txt"), "{added}");
+        let filled = unified_diff_of(path, Some(b""), Some(b"one\n"));
+        assert!(
+            filled.contains("--- a/f.txt"),
+            "an empty file still exists: {filled}"
+        );
+        let deleted = unified_diff_of(path, Some(b"one\n"), None);
+        assert!(deleted.contains("+++ /dev/null"), "{deleted}");
     }
 }

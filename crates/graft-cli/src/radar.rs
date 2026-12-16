@@ -16,9 +16,11 @@ use anyhow::{Context, bail};
 use graft_blueprint::{BLUEPRINT_FILE, RadarSpec, parse_radar, suggest_radar_test};
 use graft_core::{CommitId, GraftId, GraftName, GraftState};
 use graft_fs::{FsBackend, GraftSpec, ReflinkBackend};
+use graft_radar::hunks::{FileHunks, GraftHunks};
 use graft_radar::{FileChange, GraftChanges, Level, Overlap, overlaps};
 use graft_root::Repo;
 use graft_root::graft::GraftRepo;
+use graft_root::graft::{LineRange, unified_diff_of};
 use graft_store::{CheckOutcome, GraftRecord, Store};
 
 use crate::grafts::{Ctx, open};
@@ -52,8 +54,13 @@ pub(crate) struct RadarArgs {
     /// with a count of the rest.
     #[arg(long, visible_alias = "verbose")]
     paths: bool,
+    /// Also print the hunks each overlapping graft changes, as `graft
+    /// diff` shows them, one file per overlap (text report).
+    #[arg(long)]
+    diff: bool,
     /// Print JSON (one object per line with --watch). `work` lists each
-    /// live graft's changed paths in full.
+    /// live graft's changed paths in full, and every overlap carries each
+    /// graft's hunk ranges.
     #[arg(long)]
     json: bool,
 }
@@ -66,6 +73,11 @@ pub(crate) struct Row {
     pub(crate) path: Option<PathBuf>,
     pub(crate) symbols: Vec<String>,
     pub(crate) detail: String,
+    /// The lines each graft changes in `path`, for a path or symbol
+    /// overlap; absent from rows that came from a merge or a test run,
+    /// which have no single file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) hunks: Option<FileHunks>,
 }
 
 /// What one live graft would touch: its changed paths, so `graft radar`
@@ -87,6 +99,9 @@ struct Report {
     overlaps: Vec<Row>,
     work: Vec<Work>,
     notes: Vec<String>,
+    /// The changes behind the rows, for `--diff`; not part of the JSON.
+    #[serde(skip)]
+    changes: Vec<GraftChanges>,
 }
 
 /// How many paths the text report lists per graft before counting the rest
@@ -504,6 +519,7 @@ fn behaviour_rows(
                     path: Some(PathBuf::from(f)),
                     symbols: Vec::new(),
                     detail: "three-way merge conflicts".to_owned(),
+                    hunks: None,
                 });
             }
         }
@@ -521,6 +537,7 @@ fn behaviour_rows(
                             "`{test}` fails merged, passes alone: {}",
                             last_line(&output)
                         ),
+                        hunks: None,
                     });
                 }
                 (None, _) | (_, None) => return Ok(true),
@@ -552,11 +569,8 @@ fn report(ctx: &mut Ctx, run: bool, out: &mut Output) -> anyhow::Result<Report> 
             grafts: o.grafts.clone(),
             path: Some(o.path.clone()),
             symbols: o.symbols.clone(),
-            detail: if o.symbols.is_empty() {
-                String::new()
-            } else {
-                o.symbols.join(", ")
-            },
+            detail: detail_text(&o.symbols, &o.hunks, false),
+            hunks: Some(o.hunks.clone()),
         })
         .collect();
     let mut notes = Vec::new();
@@ -630,20 +644,92 @@ fn report(ctx: &mut Ctx, run: bool, out: &mut Output) -> anyhow::Result<Report> 
         overlaps: rows,
         work,
         notes,
+        changes,
     })
 }
 
+/// How many hunk ranges the table shows per graft before counting the rest
+/// (`--diff` and `--json` carry them all).
+const RANGES_SHOWN: usize = 3;
+
+/// A hunk as the table shows it: `247`, `14–16`, or `ins 247` for lines
+/// inserted before base line 247.
+fn range_text(range: LineRange) -> String {
+    if range.inserts() {
+        format!("ins {}", range.start)
+    } else if range.start == range.end {
+        range.start.to_string()
+    } else {
+        format!("{}–{}", range.start, range.end)
+    }
+}
+
+/// One graft's side of an overlap: `no-orbs 2 (14–16, 247–250)`, `no-orbs
+/// added`, or just the name for a binary file.
+fn graft_hunks_text(h: &GraftHunks, full: bool) -> String {
+    if h.binary {
+        return h.graft.clone();
+    }
+    if h.added {
+        return format!("{} added", h.graft);
+    }
+    if h.deleted {
+        return format!("{} deleted", h.graft);
+    }
+    let shown = if full { h.ranges.len() } else { RANGES_SHOWN };
+    let listed: Vec<String> = h.ranges[..shown.min(h.ranges.len())]
+        .iter()
+        .copied()
+        .map(range_text)
+        .collect();
+    let mut text = format!("{} {} ({})", h.graft, h.count, listed.join(", "));
+    if listed.is_empty() {
+        text = format!("{} 0 hunks", h.graft);
+    }
+    let more = h.count.saturating_sub(listed.len());
+    if more > 0 {
+        let _ = write!(text, " (+{more} more)");
+    }
+    text
+}
+
+/// What the DETAIL column says about an overlap: the symbols both changed,
+/// then each graft's hunks and whether they meet, so `disjoint` and
+/// `overlaps` are read from radar alone.
+fn detail_text(symbols: &[String], hunks: &FileHunks, full: bool) -> String {
+    let mut parts = Vec::new();
+    if !symbols.is_empty() {
+        parts.push(symbols.join(", "));
+    }
+    let sides: Vec<String> = hunks
+        .grafts
+        .iter()
+        .map(|h| graft_hunks_text(h, full))
+        .collect();
+    parts.push(format!("{}: {}", hunks.verdict.as_str(), sides.join("; ")));
+    parts.join("; ")
+}
+
 pub(crate) fn row_text(r: &Row) -> String {
+    row_text_bounded(r, false)
+}
+
+/// [`row_text`], with every hunk range rather than the first few.
+fn row_text_bounded(r: &Row, full: bool) -> String {
     let path = r
         .path
         .as_ref()
         .map_or("—".to_owned(), |p| p.display().to_string());
+    let detail = match &r.hunks {
+        Some(hunks) => detail_text(&r.symbols, hunks, full),
+        None => r.detail.clone(),
+    };
     format!(
         "{:<10} {:<30} {:<30} {}",
         r.level.as_str(),
         format!("{} + {}", r.grafts[0], r.grafts[1]),
         path,
-        r.detail
+        detail
     )
     .trim_end()
     .to_owned()
@@ -700,7 +786,7 @@ fn work_text(work: &[Work], all: bool) -> String {
     s
 }
 
-fn print_report(r: &Report, json: bool, all_paths: bool) -> anyhow::Result<String> {
+fn print_report(r: &Report, json: bool, all_paths: bool, diff: bool) -> anyhow::Result<String> {
     if json {
         return Ok(serde_json::to_string(r)? + "\n");
     }
@@ -710,8 +796,11 @@ fn print_report(r: &Report, json: bool, all_paths: bool) -> anyhow::Result<Strin
     } else {
         let _ = writeln!(s, "{:<10} {:<30} {:<30} DETAIL", "LEVEL", "GRAFTS", "PATH");
         for row in &r.overlaps {
-            let _ = writeln!(s, "{}", row_text(row));
+            let _ = writeln!(s, "{}", row_text_bounded(row, diff));
         }
+    }
+    if diff {
+        s.push_str(&hunk_diffs(r));
     }
     if !r.work.is_empty() {
         if !r.overlaps.is_empty() {
@@ -723,6 +812,46 @@ fn print_report(r: &Report, json: bool, all_paths: bool) -> anyhow::Result<Strin
         let _ = writeln!(s, "note: {n}");
     }
     Ok(s)
+}
+
+/// The hunks behind `--diff`: each overlapping graft's change to the
+/// shared file, in the format `graft diff` prints.
+fn hunk_diffs(r: &Report) -> String {
+    let contents: BTreeMap<(&str, &PathBuf), &FileChange> = r
+        .changes
+        .iter()
+        .flat_map(|g| g.files.iter().map(move |f| (g.graft.as_str(), &f.path, f)))
+        .map(|(graft, path, file)| ((graft, path), file))
+        .collect();
+    let mut blocks: BTreeMap<&PathBuf, Vec<&str>> = BTreeMap::new();
+    for row in &r.overlaps {
+        let (Some(path), Some(_)) = (&row.path, &row.hunks) else {
+            continue;
+        };
+        let grafts = blocks.entry(path).or_default();
+        for graft in &row.grafts {
+            if !grafts.contains(&graft.as_str()) {
+                grafts.push(graft.as_str());
+            }
+        }
+    }
+    if blocks.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("\nhunks, as `graft diff` shows them:\n");
+    for (path, grafts) in blocks {
+        let _ = writeln!(s, "\n{}:", path.display());
+        for graft in grafts {
+            let Some(file) = contents.get(&(graft, path)) else {
+                continue;
+            };
+            let _ = writeln!(s, "  {graft}:");
+            for line in unified_diff_of(path, file.old.as_deref(), file.new.as_deref()).lines() {
+                let _ = writeln!(s, "    {line}");
+            }
+        }
+    }
+    s
 }
 
 /// Radar's overlaps that involve any of `names`, for `graft integrate` to
@@ -778,7 +907,7 @@ pub(crate) fn radar(args: &RadarArgs, env: &Environment) -> anyhow::Result<Outpu
     }
     if !args.watch {
         let r = report(&mut ctx, args.check, &mut out)?;
-        out.stdout = print_report(&r, args.json, args.paths)?;
+        out.stdout = print_report(&r, args.json, args.paths, args.diff)?;
         return Ok(out);
     }
     watch(args, env, &mut ctx)

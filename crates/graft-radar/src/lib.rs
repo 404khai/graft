@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod hunks;
 pub mod symbols;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -77,6 +78,9 @@ pub struct Overlap {
     pub path: PathBuf,
     /// The symbols both changed (empty at path level).
     pub symbols: Vec<String>,
+    /// Which base lines each graft changes, and whether they meet, so a
+    /// reader can tell "same file, other regions" from "same lines".
+    pub hunks: hunks::FileHunks,
 }
 
 /// Each changed file's symbols, or `None` if Radar cannot name them.
@@ -115,6 +119,10 @@ pub fn overlaps(grafts: &[GraftChanges]) -> Vec<Overlap> {
     };
     let trimmed: Vec<GraftChanges> = sorted.iter().map(|g| shared(g)).collect();
     let sets: Vec<_> = trimmed.iter().map(symbol_sets).collect();
+    let files: Vec<BTreeMap<&PathBuf, &FileChange>> = trimmed
+        .iter()
+        .map(|g| g.files.iter().map(|f| (&f.path, f)).collect())
+        .collect();
     let mut out = Vec::new();
     for i in 0..trimmed.len() {
         for j in i + 1..trimmed.len() {
@@ -122,19 +130,24 @@ pub fn overlaps(grafts: &[GraftChanges]) -> Vec<Overlap> {
                 let Some(sj) = sets[j].get(path) else {
                     continue;
                 };
+                let (Some(one), Some(other)) = (files[i].get(*path), files[j].get(*path)) else {
+                    continue;
+                };
                 let common: Vec<String> = match (si, sj) {
                     (Some(a), Some(b)) => a.intersection(b).cloned().collect(),
                     _ => Vec::new(),
                 };
+                let (a, b) = (&trimmed[i], &trimmed[j]);
                 out.push(Overlap {
                     level: if common.is_empty() {
                         Level::Path
                     } else {
                         Level::Symbol
                     },
-                    grafts: [trimmed[i].graft.clone(), trimmed[j].graft.clone()],
+                    grafts: [a.graft.clone(), b.graft.clone()],
                     path: (*path).clone(),
                     symbols: common,
+                    hunks: hunks::detail([&a.graft, &b.graft], [one, other]),
                 });
             }
         }

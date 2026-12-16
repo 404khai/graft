@@ -13,6 +13,7 @@ blake3.workspace = true
 gix.workspace = true
 graft-core.workspace = true
 libc.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 
