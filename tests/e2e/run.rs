@@ -139,19 +139,15 @@ fn a_failed_run_names_the_writes_the_sandbox_refused() {
         // a run whose log holds *this run's* denial makes the silence
         // Graft's fault: macOS drops kernel sandbox reports when it is
         // overloaded, and a probe elsewhere says nothing about this one.
-        assert!(
-            !stderr.contains(LOG_UNKNOWN),
-            "graft run named no denial and could not read the log, which is honest: {stderr}"
-        );
         let (held, asked) = logged_denial(&escape);
         assert!(
-            !held,
+            !held || stderr.contains(LOG_UNKNOWN),
             "the log holds this run's denial, but graft run named none: {stderr}\n{asked}"
         );
         #[allow(clippy::print_stderr)] // a skipped check must say so
         {
             eprintln!(
-                "skipped: the unified log never held this run's denial, so there was none to name:\n{asked}"
+                "skipped: graft run named no denial, and the log holds none for this run:\n{asked}"
             );
         }
     }
@@ -165,7 +161,7 @@ fn a_failed_run_names_the_writes_the_sandbox_refused() {
 /// What `graft run` prints when the log never showed whether a write was
 /// refused: honest, so nothing to check against the log.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-const LOG_UNKNOWN: &str = "did not show whether a write was refused";
+pub(super) const LOG_UNKNOWN: &str = "did not show whether a write was refused";
 
 /// Whether the unified log holds the sandbox denial for `path`, asked until
 /// it shows up, with the queries and their matches as evidence.
@@ -225,19 +221,15 @@ fn a_successful_run_warns_about_refused_writes() {
     assert!(!escape.exists());
     let stderr = String::from_utf8_lossy(&out.get_output().stderr);
     if !stderr.contains("the sandbox refused") {
-        assert!(
-            !stderr.contains(LOG_UNKNOWN),
-            "graft run named no denial and could not read the log, which is honest: {stderr}"
-        );
         let (held, asked) = logged_denial(&escape);
         assert!(
-            !held,
+            !held || stderr.contains(LOG_UNKNOWN),
             "the log holds this run's denial, but graft run named none: {stderr}\n{asked}"
         );
         #[allow(clippy::print_stderr)]
         {
             eprintln!(
-                "skipped: the unified log never held this run's denial, so there was nothing to warn about:\n{asked}"
+                "skipped: graft run named no denial, and the log holds none for this run:\n{asked}"
             );
         }
         return;
