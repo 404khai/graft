@@ -532,9 +532,7 @@ fn plan<'a>(root: &Repo, index: &'a gix::index::File) -> Result<Vec<Job<'a>>> {
                     && candidate.id == entry.id
                     && candidate.mode == entry.mode
                     && matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE)
-                    && !changed_attributes
-                        .iter()
-                        .any(|dir| path.starts_with(dir)) =>
+                    && !changed_attributes.iter().any(|dir| path.starts_with(dir)) =>
             {
                 Some(candidate.stat)
             }
@@ -594,6 +592,11 @@ type IndexedJobs<'a, 'j> = Vec<(usize, &'a Job<'j>)>;
 /// Files per group ceiling, so one huge flat directory still spreads
 /// across workers.
 const FILES_PER_GROUP: usize = 256;
+
+/// Buffer for writing one file from an object: large enough to keep syscalls
+/// down on a big blob, small enough that peak memory does not follow the
+/// file's size.
+const COPY_BUFFER: usize = 64 * 1024;
 
 /// Splits `files` (in index order, which is path order) into runs of at
 /// most [`FILES_PER_GROUP`] files that stay inside one directory.
@@ -689,7 +692,7 @@ fn write_from_object(
     let blob = repo
         .find_blob(job.id)
         .map_err(|e| git_err("reading a blob")(boxed(e)))?;
-    let mut converted = pipeline
+    let converted = pipeline
         .convert_to_worktree(&blob.data, job.path, ToWorktreeOptions::default())
         .map_err(|e| git_err("applying git filters")(boxed(e)))?;
     let mut file = match open_new_file(dst, job.mode == Mode::FILE_EXECUTABLE) {
@@ -697,9 +700,13 @@ fn write_from_object(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(Outcome::Collision),
         Err(e) => return Err(io_err(dst)(e)),
     };
-    // Streamed through a fixed buffer: a graft's peak memory must not grow
-    // with the largest file it writes from an object.
-    std::io::copy(&mut converted, &mut file).map_err(io_err(dst))?;
+    // Streamed through fixed buffers, so a graft's peak memory does not grow
+    // with the size of the largest file it writes from an object.
+    let mut reader = std::io::BufReader::with_capacity(COPY_BUFFER, converted);
+    let mut writer = std::io::BufWriter::with_capacity(COPY_BUFFER, &mut file);
+    std::io::copy(&mut reader, &mut writer).map_err(io_err(dst))?;
+    std::io::Write::flush(&mut writer).map_err(io_err(dst))?;
+    drop(writer);
     let stat = stat_of(&file, dst)?;
     Ok(Outcome::Written(stat))
 }
@@ -809,8 +816,7 @@ fn materialize(
     };
 
     let groups = directory_groups(&files);
-    let mut file_stats =
-        create_files(graft, root_workdir, dest, cloner, &files, &groups, &record)?;
+    let mut file_stats = create_files(graft, root_workdir, dest, cloner, &files, &groups, &record)?;
     // Workers finish groups out of order; the caller walks entries in
     // index order, so the stats are sorted once here instead of being
     // scattered into a per-entry vector first.
@@ -2020,8 +2026,11 @@ impl<W: std::io::Write> HashingWriter<W> {
 
 impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.hasher.update(buf);
-        self.inner.write(buf)
+        // Hash what the sink accepted, not what it was offered: the hash
+        // must cover the file exactly.
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -2033,13 +2042,14 @@ impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
 mod tests {
     use super::*;
 
-    /// A job for `path` that clones nothing, so grouping can be tested
-    /// without a repository.
-    fn jobs(paths: &[&str]) -> Vec<Job> {
+    /// Jobs for `paths` that clone nothing, so grouping can be tested
+    /// without a repository. The paths are the test's own strings: in a real
+    /// plan they are borrowed from the index the same way.
+    fn jobs<'a>(paths: &'a [&'a str]) -> Vec<Job<'a>> {
         paths
             .iter()
             .map(|p| Job {
-                path: BString::from(*p),
+                path: p.as_bytes().as_bstr(),
                 mode: Mode::FILE,
                 id: gix::ObjectId::null(gix::hash::Kind::Sha1),
                 clone_from: None,
@@ -2047,7 +2057,7 @@ mod tests {
             .collect()
     }
 
-    fn file_indexes(jobs: &[Job]) -> Vec<(usize, &Job)> {
+    fn file_indexes<'a, 'j>(jobs: &'a [Job<'j>]) -> Vec<(usize, &'a Job<'j>)> {
         jobs.iter().enumerate().collect()
     }
 
@@ -2094,7 +2104,7 @@ mod tests {
 
     #[test]
     fn an_empty_plan_has_no_groups() {
-        let none: IndexedJobs<'_> = Vec::new();
+        let none: IndexedJobs<'_, '_> = Vec::new();
         let groups: Vec<std::ops::Range<usize>> = directory_groups(&none);
         assert!(groups.is_empty(), "no files, no groups");
     }
