@@ -1783,6 +1783,7 @@ impl Scratch {
                     id,
                     name: &name,
                     base: head,
+                    read_only: false,
                 },
             )
         })?;
@@ -2965,7 +2966,7 @@ fn live_grafts(ctx: &Ctx) -> anyhow::Result<usize> {
         .store
         .grafts()?
         .iter()
-        .filter(|g| g.state == GraftState::Live)
+        .filter(|g| g.state == GraftState::Live && !g.is_ref())
         .count())
 }
 
@@ -2994,6 +2995,7 @@ pub(crate) fn integrate(
     for n in &args.names {
         let name = parse_name(n)?;
         let record = find(&ctx.located.store, &name)?;
+        crate::grafts::ensure_writable(&record, "be integrated")?;
         if record.state != GraftState::Live {
             bail!(
                 "graft {name} is {}; only live grafts can be integrated",
@@ -3627,6 +3629,7 @@ pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Out
             record.state
         );
     }
+    crate::grafts::ensure_writable(&record, "be rebased")?;
     let target = target_branch(&ctx, args.onto.as_deref())?;
     move_to(&mut ctx, &record, &target)
 }

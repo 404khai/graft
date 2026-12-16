@@ -37,7 +37,10 @@ pub use config::{
     CONFIG_FILE_NAME, Config, CopyWarning, FsConfig, GitConfig, LogConfig, TelemetryConfig,
 };
 pub use error::{GraftError, Result};
-pub use graft::{GraftName, GraftState, InvalidGraftName, MAX_GRAFT_NAME_LEN, UnknownGraftState};
+pub use graft::{
+    GraftKind, GraftName, GraftState, InvalidGraftName, MAX_GRAFT_NAME_LEN, UnknownGraftKind,
+    UnknownGraftState,
+};
 pub use home::{GRAFT_HOME_ENV, GraftHome, HomeSource};
 pub use id::{BlobHash, CommandHash, GraftId, LayerKey, ParseIdError, RootId};
 pub use paths::{path_from_bytes, path_to_bytes};

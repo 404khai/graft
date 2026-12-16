@@ -81,6 +81,7 @@ pub fn create<'a>(backend: &'a dyn FsBackend, fixture: &Fixture, name: &str) -> 
                 id,
                 name: &name,
                 base: &fixture.base,
+                read_only: false,
             },
         )
         .unwrap();
@@ -400,6 +401,7 @@ fn refuses_an_existing_path(backend: &dyn FsBackend, f: &Fixture) {
                 id: GraftId::random().unwrap(),
                 name: &g.name,
                 base: &f.base,
+                read_only: false,
             },
         )
         .unwrap_err();

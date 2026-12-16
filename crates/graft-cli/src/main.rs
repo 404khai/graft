@@ -8,6 +8,7 @@
 mod adopt;
 mod agent;
 mod blueprints;
+mod compare;
 mod copy_warning;
 mod daemon;
 mod diagnostics;
@@ -23,6 +24,7 @@ mod materialize;
 mod plan;
 mod radar;
 mod reflink_rings;
+mod refs;
 mod rings;
 mod root;
 mod run;
@@ -88,6 +90,57 @@ enum Command {
     Diff(grafts::DiffArgs),
     /// Show a graft's op log: every write, rename and delete, in order.
     Log(grafts::LogArgs),
+    /// Serve a revision read-only as a graft of its own, keyed by its commit;
+    /// prints its path. The baseline for "is this failure mine?".
+    #[command(
+        long_about = "Serve a revision read-only as a graft of its own, keyed by its commit
+
+`graft ref origin/main` makes a graft that holds exactly that revision and
+prints its path, one line, so `B=\"$(graft ref origin/main)\"` composes. The
+graft is keyed by the commit the ref resolves to: a second call finds it and
+prints the same path at once, and a ref that has moved makes a new graft,
+leaving the old one as it was. Prune a stale one with `graft prune`.
+
+It is read-only in the kernel, not by convention: every write, rename,
+create and delete is refused with EROFS, and `claim`, `run`, `bud`, `ring`,
+`materialize`, `import`, `rebase`, `integrate` and `land` refuse it by name.
+It holds no delta, so it is not a live graft: Radar does not see it and
+`graft ls` lists ref grafts separately. `--clone-ignored` serves git-ignored
+directories of Root's working tree (a `node_modules`) read-only instead of
+copying them, and the layers of graft.toml at that commit are shared from
+the layer cache rather than built again.
+
+`graft compare` runs a command in a graft and in a ref graft and says whose
+failure it is; `graft diff --against <ref>` reviews a delta against it.",
+        after_help = "Examples:\n  B=\"$(graft ref origin/main)\"\n  graft ref origin/main --clone-ignored web/node_modules\n  graft ref v0.3.0 --json\n  graft prune ref-1a2b3c4d5e6f"
+    )]
+    Ref(refs::RefArgs),
+    /// Run a command in a graft and in a ref graft, and say whose failure it
+    /// is: pre-existing, yours, or fixed.
+    #[command(
+        long_about = "Run a command in a graft and in a ref graft, and say whose failure it is
+
+Both sides run under the same confinement (the gate's, ADR 0053): a write
+policy of the tree plus a home and temp directory of their own, the same
+shell and environment. The command, the exit statuses and a normalised
+failure signature are captured for each side, and the verdict is plain:
+
+- `pre-existing`: both fail, with the same failing tests;
+- `yours`: the ref side passes and yours does not;
+- `fixed`: the ref side fails and yours passes;
+- `both pass`;
+- `different`: both fail, on different tests (the names only yours fails
+  are listed).
+
+Timings, temporary paths and the two tree paths are normalised away before
+signatures are compared, and nothing else is: the command's own output is
+shown for each side exactly as it ran. The ref side runs in a disposable
+writable copy of the ref graft, so a command that writes inside its tree
+behaves the same on both sides; the copy is discarded when the comparison
+ends. Exit status 0 means your tree adds no failure.",
+        after_help = "Examples:\n  graft compare auth -- cargo test -q\n  graft compare auth --against origin/main -- pnpm playwright test\n  graft compare auth -- pytest -q --json"
+    )]
+    Compare(compare::CompareArgs),
     /// Remove a graft. Refuses if work would be lost (not on Root or a
     /// branch, including edits made in a landed graft's stale tree), unless
     /// --discard (or --force).
@@ -356,6 +409,8 @@ const KNOWN_COMMANDS: &[&str] = &[
     "status",
     "diff",
     "log",
+    "ref",
+    "compare",
     "prune",
     "materialize",
     "import",
@@ -452,6 +507,8 @@ fn execute(command: Command, env: &Environment) -> anyhow::Result<ExitCode> {
         Command::Env(args) => ok(blueprints::env(&args, env))?,
         Command::Diff(args) => ok(grafts::diff(&args, env))?,
         Command::Log(args) => ok(grafts::log(&args, env))?,
+        Command::Ref(args) => ok(refs::run(&args, env))?,
+        Command::Compare(args) => compare::run(&args, env)?,
         Command::Prune(args) => ok(grafts::prune(&args, env))?,
         Command::Materialize(args) => ok(materialize::materialize(&args, env))?,
         Command::Import(args) => ok(materialize::import(&args, env))?,

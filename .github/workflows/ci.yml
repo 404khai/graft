@@ -302,6 +302,8 @@ jobs:
       - name: FUSE tree matches Root under umask 002
         run: umask 002 && cargo test --locked -p graft-fs --features fuse-tests --test fuse_backend tools_see_the_same_tree_as_root
       - run: cargo test --locked -p graft-cli --features fuse-tests --test e2e virtual_grafts
+      # Ref grafts, compare and diff --against (ADR 0073): each mounts.
+      - run: cargo test --locked -p graft-cli --features fuse-tests --test e2e refs -- --test-threads=1
       - name: Medium fixture builds and tests inside a virtual graft
         run: scripts/virtual-medium-fixture.sh "$RUNNER_TEMP/medium"
 
@@ -321,5 +323,6 @@ jobs:
       # Each test mounts and starts graftd; run them one at a time.
       - run: cargo test --locked -p graft-fs --features nfs-tests --test nfs_backend -- --test-threads=1
       - run: cargo test --locked -p graft-cli --features nfs-tests --test e2e virtual_grafts -- --test-threads=1
+      - run: cargo test --locked -p graft-cli --features nfs-tests --test e2e refs -- --test-threads=1
       - name: Medium fixture builds and tests inside a virtual graft
         run: scripts/virtual-medium-fixture.sh "$RUNNER_TEMP/medium"

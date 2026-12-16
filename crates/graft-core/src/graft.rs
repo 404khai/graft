@@ -126,6 +126,48 @@ impl fmt::Display for GraftState {
     }
 }
 
+/// What a workspace exists for: an agent's own work, or a read-only view of
+/// one revision (ADR 0073).
+///
+/// A ref graft serves a resolved commit so a second tree can be run beside
+/// the first one — to find out whether a failure is pre-existing, or to
+/// review a delta against a pristine base. It is mounted read-only and it is
+/// not a live graft: it holds no delta, claims nothing and never overlaps
+/// another graft in Radar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GraftKind {
+    /// A workspace an agent works in.
+    Graft,
+    /// A read-only view of one revision.
+    Ref,
+}
+
+impl GraftKind {
+    /// Every kind.
+    pub const ALL: [Self; 2] = [Self::Graft, Self::Ref];
+
+    /// The persisted, lowercase form.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Graft => "graft",
+            Self::Ref => "ref",
+        }
+    }
+
+    /// Whether this is a read-only view of a revision.
+    #[must_use]
+    pub const fn is_ref(self) -> bool {
+        matches!(self, Self::Ref)
+    }
+}
+
+impl fmt::Display for GraftKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Error returned when parsing an unknown [`GraftState`].
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("unknown graft state {0:?}")]
@@ -139,6 +181,22 @@ impl FromStr for GraftState {
             .into_iter()
             .find(|state| state.as_str() == s)
             .ok_or_else(|| UnknownGraftState(s.to_owned()))
+    }
+}
+
+/// Error returned when parsing an unknown [`GraftKind`].
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("unknown graft kind {0:?}")]
+pub struct UnknownGraftKind(pub String);
+
+impl FromStr for GraftKind {
+    type Err = UnknownGraftKind;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.as_str() == s)
+            .ok_or_else(|| UnknownGraftKind(s.to_owned()))
     }
 }
 
@@ -173,6 +231,17 @@ mod tests {
     fn length_limit_counts_bytes_of_ascii_only_names() {
         // Non-ASCII is rejected by the charset rule, so bytes == characters.
         assert!(reason(&"é".repeat(20)).starts_with("may only contain"));
+    }
+
+    #[test]
+    fn kind_round_trips() {
+        for kind in GraftKind::ALL {
+            assert_eq!(kind.as_str().parse::<GraftKind>().unwrap(), kind);
+        }
+        assert_eq!(
+            "workspace".parse::<GraftKind>().unwrap_err().to_string(),
+            "unknown graft kind \"workspace\""
+        );
     }
 
     #[test]

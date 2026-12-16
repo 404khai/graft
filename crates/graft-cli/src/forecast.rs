@@ -72,7 +72,7 @@ fn choose(ctx: &Ctx, names: &[String]) -> anyhow::Result<Vec<GraftRecord>> {
             .store
             .grafts()?
             .into_iter()
-            .filter(|g| g.state == GraftState::Live)
+            .filter(|g| g.state == GraftState::Live && !g.is_ref())
             .collect();
         live.sort_by_key(|g| g.name.to_string());
         return Ok(live);

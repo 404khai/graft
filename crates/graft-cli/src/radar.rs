@@ -204,7 +204,9 @@ fn collect(ctx: &Ctx, out: &mut Output) -> anyhow::Result<Vec<Live>> {
     let root_dir = ctx.root_dir();
     let mut all = Vec::new();
     for g in ctx.located.store.grafts()? {
-        if g.state != GraftState::Live {
+        // A ref graft is a view of one revision: it holds no changes, so it
+        // cannot overlap anyone (ADR 0073).
+        if g.state != GraftState::Live || g.is_ref() {
             continue;
         }
         let path = ctx.dir(&g);
@@ -381,6 +383,7 @@ fn run_check(
             id,
             name: &name,
             base,
+            read_only: false,
         },
     )?;
     let result = (|| {

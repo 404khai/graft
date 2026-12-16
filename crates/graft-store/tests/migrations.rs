@@ -20,6 +20,7 @@ const V8_SQL: &str = include_str!("../src/schema/v8.sql");
 const V9_SQL: &str = include_str!("../src/schema/v9.sql");
 const V10_SQL: &str = include_str!("../src/schema/v10.sql");
 const V11_SQL: &str = include_str!("../src/schema/v11.sql");
+const V12_SQL: &str = include_str!("../src/schema/v12.sql");
 
 fn record() -> RootRecord {
     RootRecord {
@@ -58,7 +59,7 @@ fn columns(path: &std::path::Path, table: &str) -> Vec<String> {
 fn released_migrations_are_never_edited() {
     // If this fails you changed a shipped migration. Revert it and add a new
     // migration instead (AGENTS.md §5, docs/on-disk-format.md).
-    assert_eq!(SCHEMA_VERSION, 11);
+    assert_eq!(SCHEMA_VERSION, 12);
     let hash = |sql: &str| blake3::hash(sql.as_bytes()).to_hex().to_string();
     assert_eq!(hash(V1_SQL), EXPECTED_V1_HASH, "schema/v1.sql changed");
     assert_eq!(hash(V2_SQL), EXPECTED_V2_HASH, "schema/v2.sql changed");
@@ -71,8 +72,10 @@ fn released_migrations_are_never_edited() {
     assert_eq!(hash(V9_SQL), EXPECTED_V9_HASH, "schema/v9.sql changed");
     assert_eq!(hash(V10_SQL), EXPECTED_V10_HASH, "schema/v10.sql changed");
     assert_eq!(hash(V11_SQL), EXPECTED_V11_HASH, "schema/v11.sql changed");
+    assert_eq!(hash(V12_SQL), EXPECTED_V12_HASH, "schema/v12.sql changed");
 }
 
+const EXPECTED_V12_HASH: &str = "fd8f352b1cbb722503566afb5020718760f436e6eaab68dec7159eb7a183e6d4";
 const EXPECTED_V11_HASH: &str = "113cebcd16eb2a85c82cd41f9eba5110ff833cfdf6eef6da823c4648e0b440e7";
 const EXPECTED_V10_HASH: &str = "c8bdcf003e1beb61edc02d3c1dc7eb6f7b7ba84e65e824587e87f381c5a7bc32";
 const EXPECTED_V9_HASH: &str = "ab5771f767b3982887c10d71bf1278fe04630dd985c70b737b9adc068d3c105b";
@@ -131,7 +134,10 @@ fn migrates_an_empty_directory_to_the_latest_schema() {
             "backend",
             "budded_from",
             "blueprint",
-            "workdir"
+            "workdir",
+            "kind",
+            "ref",
+            "overlays"
         ]
     );
     assert_eq!(

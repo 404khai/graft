@@ -45,6 +45,7 @@ fn shares_blocks_with_root_or_explains_why_not() {
                 id,
                 name: &name,
                 base: &fixture.base,
+                read_only: false,
             },
         )
         .unwrap();
@@ -102,7 +103,8 @@ fn cleans_up_after_a_failed_create() {
                 &graft_fs::GraftSpec {
                     id,
                     name: &name,
-                    base: &missing
+                    base: &missing,
+                    read_only: false,
                 }
             )
             .is_err()
@@ -141,6 +143,7 @@ fn refuses_to_prune_outside_the_mounts_directory() {
                     id: g.id,
                     name: &renamed,
                     base: &fixture.base,
+                    read_only: false,
                 },
             )
             .unwrap_err();

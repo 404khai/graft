@@ -231,27 +231,45 @@ impl VirtualBackend {
             } else {
                 root.registration(spec.name, &target)
             };
-            let journal = Journal {
-                store: Store::open(&self.root_dir)?,
-                blobs: self.blobs(),
-                graft: spec.id,
-                git_init: Some(match &registered {
-                    Some(admin) => git_link_init(&objects, admin, spec),
-                    None => git_init(&objects, spec, &layers),
-                }),
-                git_link: registered.is_some(),
-                dir,
-                git_in_background: cfg!(target_os = "macos"),
-                admission: self.admission.as_ref().map(|a| Arc::clone(&a.0)),
+            let git_init = match &registered {
+                Some(admin) => git_link_init(&objects, admin, spec),
+                None => git_init(&objects, spec, &layers),
             };
-            let view = GraftView::writable(
-                objects,
-                spec.base,
-                layers,
-                owner.uid(),
-                owner.gid(),
-                journal,
-            )?;
+            let view = if spec.read_only {
+                // A ref graft: no journal, so every write the mount receives
+                // is refused with EROFS (ADR 0073). Its `.git` is still
+                // built once, under the graft's own directory, and then
+                // served read-only.
+                let git = registered.is_none().then(|| (dir.join("git"), git_init));
+                GraftView::read_only(
+                    objects,
+                    spec.base,
+                    layers,
+                    owner.uid(),
+                    owner.gid(),
+                    git,
+                    cfg!(target_os = "macos"),
+                )?
+            } else {
+                let journal = Journal {
+                    store: Store::open(&self.root_dir)?,
+                    blobs: self.blobs(),
+                    graft: spec.id,
+                    git_init: Some(git_init),
+                    git_link: registered.is_some(),
+                    dir,
+                    git_in_background: cfg!(target_os = "macos"),
+                    admission: self.admission.as_ref().map(|a| Arc::clone(&a.0)),
+                };
+                GraftView::writable(
+                    objects,
+                    spec.base,
+                    layers,
+                    owner.uid(),
+                    owner.gid(),
+                    journal,
+                )?
+            };
             mechanism::mount(Arc::new(view), &target).map_err(io_err("mounting", &target))
         })();
         match mounted {

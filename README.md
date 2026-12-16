@@ -198,6 +198,47 @@ work no commit holds: `graft prune b` names those files and refuses, offering
 `graft reopen b` to land them, until `graft prune b --discard` says to throw
 them away ([ADR 0060](docs/decisions/0060-prune-refuses-work-it-would-discard.md)).
 
+### Is this failure mine?
+
+A suite that fails in your graft may have been failing on `main` all along.
+`graft compare` answers that in one command, against a read-only view of any
+revision:
+
+```sh
+graft compare auth --against origin/main -- pnpm playwright test
+```
+
+```
+graft auth            exit   1  /home/u/.local/share/graft/roots/…/mounts/auth
+ref   origin/main at 1a2b3c4  exit   0  /home/u/.local/share/graft/roots/…/mounts/ref-1a2b3c4d5e6f
+
+verdict: yours — auth fails and ref-1a2b3c4d5e6f passes (1 failure only here)
+  only auth: tests/login.spec.ts > signs in
+```
+
+Both sides run under the gate's confinement (their own tree, home and
+`TMPDIR`), and the verdict is `pre-existing`, `yours`, `fixed`, `both pass`
+or `different`; exit status is 0 when your tree adds no failure. Timing
+figures, absolute paths and test line numbers are normalised; everything
+else the command printed is compared as it is ([ADR 0073](docs/decisions/0073-ref-grafts-are-read-only-and-keyed-by-their-commit.md)).
+
+The baseline itself is a *ref graft*: a read-only view of the commit a ref
+resolves to, keyed by that commit, so the same revision is always the same
+path and a ref that moves makes a new one.
+
+```sh
+B="$(graft ref origin/main)"          # one line: the path, ready to compose
+grep -r TODO "$B"
+graft diff auth --against origin/main # your delta against a pristine base
+```
+
+It is read-only in the kernel, not by convention: every write, rename and
+delete is refused with `EROFS`, and the commands that change a graft refuse
+it by name. It holds no delta, so Radar does not see it and `graft ls` lists
+it separately. Layers are shared from the layer cache rather than built
+again, and `--clone-ignored web/node_modules` serves Root's installed
+dependencies read-only for a repository that never declares them as a layer.
+
 ### Land a graft in one command
 
 `graft land` is the landing path to reach for:

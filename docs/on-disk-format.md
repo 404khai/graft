@@ -1,6 +1,6 @@
 # On-disk format
 
-**Format version: 22** (metadata schema v11)
+**Format version: 23** (metadata schema v12)
 
 This file describes everything Graft persists. Any change to a structure
 below bumps the format version, adds a migration, and updates this file in
@@ -121,6 +121,7 @@ Entries in `roots/` whose name is not a valid Root ID, or that contain no
 | 20 | Adds `tmp/scratch-<pid>-<nanos>/`, the writable home of one gate, resolver, Radar, layer build or blueprint setup run (ADR 0053, ADR 0055) | None: additive and transient; one left by a killed process is small and never read back |
 | 21 | Schema v11: `grafts.workdir`, the directory an adopted graft lives in (ADR 0051); a graft with no `workdir` keeps its working tree under `mounts/` | Schema v10 → v11 runs automatically on open; one nullable column added |
 | 22 | `integrate/landing-bay/` and its `GRAFT_BAY` state file: the checkout landings reuse instead of making one per request (ADR 0063); landings no longer create `refs/graft/integrating/<graft-id>` in Root | None: additive and transient; an older binary sees an extra directory under `integrate/` and ignores it, and a bay it finds is reset by the newer one |
+| 23 | Schema v12: ref grafts — `grafts.kind` (`graft` or `ref`), the revision it serves in `grafts.ref`, and the working-tree directories it overlays read-only in `grafts.overlays` (ADR 0073) | Schema v11 → v12 runs automatically on open; every existing graft becomes `kind = 'graft'`, and the two nullable columns are added |
 
 ## `config.toml`
 
@@ -227,11 +228,21 @@ The Root this database belongs to. Exactly one row.
 | `budded_from` | TEXT | (v6) `GraftId` of the graft this one was budded from, or `NULL`. Not a foreign key: the source may be pruned first |
 | `blueprint` | TEXT | (v7) Blueprint the graft was created with, or `NULL` (ADR 0015) |
 | `workdir` | BLOB | (v11) Absolute path of an adopted graft's working tree, outside `$GRAFT_HOME`; `NULL` for a graft whose working tree graft created (ADR 0051) |
+| `kind` | TEXT | (v12) `graft` for a workspace, `ref` for a read-only view of one revision (ADR 0073) |
+| `ref` | TEXT | (v12) The revision a ref graft serves as it was typed (`origin/main`); `NULL` for a graft. Informative only: a ref graft's identity is its `base_commit` |
+| `overlays` | BLOB | (v12) Repository-relative paths of Root's working-tree directories a ref graft serves read-only, NUL-separated; `NULL` when there are none |
 
 Index `grafts_name_unique`: unique `name` where `state <> 'pruned'`.
 
 State changes: any state may move to any other state except itself, and
 `pruned` is terminal.
+
+A ref graft (ADR 0073) is `live` from the moment it is recorded, because a
+read-only view has no lifecycle beyond existing. It holds no delta, claims
+nothing and is not a live *workspace*: Radar, `graft ls`'s graft table and
+the commands that change a graft skip `kind = 'ref'`. Its layers are the
+same `layer_refs` rows a workspace uses, so a layer is shared rather than
+built per ref.
 
 ### `op_log`
 

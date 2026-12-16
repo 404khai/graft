@@ -20,6 +20,7 @@ mod materialize;
 mod mcp;
 mod plan;
 mod radar;
+mod refs;
 mod repo_policy;
 mod root;
 mod run;
