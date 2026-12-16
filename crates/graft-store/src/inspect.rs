@@ -4,7 +4,7 @@
 //! ones this build cannot open, and it must not migrate anything to find
 //! out. [`inspect_roots`] therefore reads each database through a read-only
 //! connection: `PRAGMA user_version`, the `roots` row when there is one, and
-//! the [`writer`](crate::writer) record next to the file. Nothing here takes
+//! the [`crate::writer`] record next to the file. Nothing here takes
 //! the write lock, so a Root whose graft is running is inspected as it is
 //! (ADR 0073).
 
