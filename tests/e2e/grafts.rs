@@ -1324,3 +1324,225 @@ fn reflink_rings_snapshot_and_rewind_the_working_tree() {
     s.run(&["prune", "a", "--force"]).success();
     assert_eq!(git_out(r, &["for-each-ref", "refs/worktree"]).trim(), "");
 }
+
+/// A directory outside every repository, for commands a helper script runs
+/// from: no Root contains it, and nothing is registered below it.
+fn elsewhere() -> tempfile::TempDir {
+    tempfile::tempdir().unwrap()
+}
+
+/// `graft` in `home`, run from somewhere other than its repository.
+fn away(home: &Path, dir: &Path, args: &[&str]) -> assert_cmd::Command {
+    let mut c = graft(home);
+    c.args(args).current_dir(dir);
+    c
+}
+
+#[test]
+fn path_status_diff_and_prune_work_outside_every_repository() {
+    let s = Setup::new();
+    s.run(&["new", "auth"]).success();
+    let wanted = s.path("auth");
+    let far = elsewhere();
+
+    assert_eq!(
+        String::from_utf8(
+            away(s.home.path(), far.path(), &["path", "auth"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone()
+        )
+        .unwrap(),
+        format!("{}\n", wanted.display())
+    );
+    away(s.home.path(), far.path(), &["status", "auth"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("graft auth (live)"));
+    away(s.home.path(), far.path(), &["diff", "auth"])
+        .assert()
+        .success()
+        .stdout(predicate::str::is_empty());
+
+    // A subdirectory of the graft names the same graft.
+    std::fs::create_dir_all(wanted.join("src")).unwrap();
+    away(s.home.path(), &wanted.join("src"), &["path", "auth"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(wanted.display().to_string()));
+
+    // Prune from there too: it finds the graft, and leaves nothing behind.
+    away(s.home.path(), far.path(), &["prune", "auth", "--wait"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Pruned graft auth"));
+    assert!(!wanted.exists());
+}
+
+#[test]
+fn a_name_one_other_root_has_is_found_from_inside_a_repository() {
+    let s = Setup::new();
+    s.run(&["new", "auth"]).success();
+    let wanted = s.path("auth");
+    let other = git_repo();
+    graft(s.home.path())
+        .args(["init", "--json"])
+        .current_dir(other.path())
+        .assert()
+        .success();
+
+    away(s.home.path(), other.path(), &["path", "auth"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(wanted.display().to_string()));
+    // A repository nobody registered is searched too: the graft is in the
+    // registry, and the name is what was asked for.
+    let stranger = git_repo();
+    away(s.home.path(), stranger.path(), &["path", "auth"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(wanted.display().to_string()));
+    away(s.home.path(), stranger.path(), &["path", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no graft named nope"));
+}
+
+#[test]
+fn a_name_two_roots_share_is_refused_until_root_picks_one() {
+    let s = Setup::new();
+    s.run(&["new", "auth"]).success();
+    let first = s.path("auth");
+    let other = git_repo();
+    graft(s.home.path())
+        .arg("init")
+        .current_dir(other.path())
+        .assert()
+        .success();
+    graft(s.home.path())
+        .args(["new", "auth"])
+        .current_dir(other.path())
+        .assert()
+        .success();
+    let second = PathBuf::from(
+        String::from_utf8(
+            away(s.home.path(), other.path(), &["path", "auth"])
+                .assert()
+                .success()
+                .get_output()
+                .stdout
+                .clone(),
+        )
+        .unwrap()
+        .trim(),
+    );
+    assert_ne!(first, second);
+
+    let far = elsewhere();
+    for args in [
+        &["path", "auth"][..],
+        &["status", "auth"][..],
+        &["diff", "auth"][..],
+        &["prune", "auth"][..],
+    ] {
+        away(s.home.path(), far.path(), args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("exists in 2 Roots"))
+            .stderr(predicate::str::contains(
+                s.repo.path().display().to_string(),
+            ))
+            .stderr(predicate::str::contains(other.path().display().to_string()))
+            .stderr(predicate::str::contains("--root"));
+    }
+    // `--root` picks one, and each graft survives as its own.
+    for (root, path) in [(s.repo.path(), &first), (other.path(), &second)] {
+        let out = away(
+            s.home.path(),
+            far.path(),
+            &["--root", &root.display().to_string(), "path", "auth"],
+        )
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+        assert_eq!(
+            String::from_utf8(out).unwrap().trim(),
+            path.display().to_string()
+        );
+    }
+    // Running inside one of the Roots is unambiguous without --root.
+    away(s.home.path(), s.repo.path(), &["path", "auth"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(first.display().to_string()));
+}
+
+#[test]
+fn an_unknown_name_keeps_the_error_the_directory_gives() {
+    let far = elsewhere();
+    let home = tempfile::tempdir().unwrap();
+    away(home.path(), far.path(), &["path", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::starts_with("graft: not a git repository: "));
+
+    let s = Setup::new();
+    away(s.home.path(), s.repo.path(), &["path", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no graft named nope"));
+    // With a registry to search, a name no Root has is the whole answer,
+    // even from outside every repository.
+    away(s.home.path(), far.path(), &["path", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no graft named nope"));
+}
+
+/// A directory a `.gitignore` in its own subdirectory ignores is cloned the
+/// same way a top-level `node_modules` is (the Swift package manager's
+/// `.build` next to its package, as the field report asked).
+#[test]
+fn clone_ignored_takes_a_directory_a_nested_gitignore_ignores() {
+    let s = Setup::new();
+    let r = s.repo.path();
+    std::fs::create_dir_all(r.join("apps/app-mac")).unwrap();
+    std::fs::write(r.join("apps/app-mac/.gitignore"), ".build\n").unwrap();
+    git(r, &["add", "apps/app-mac/.gitignore"]);
+    git(r, &["commit", "-qm", "swiftpm ignores"]);
+    std::fs::create_dir_all(r.join("apps/app-mac/.build/debug")).unwrap();
+    std::fs::write(r.join("apps/app-mac/.build/debug/App"), "binary").unwrap();
+
+    let out = s.stdout(&[
+        "new",
+        "mac",
+        "--clone-ignored",
+        "apps/app-mac/.build",
+        "--json",
+    ]);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["cloned"][0]["path"], "apps/app-mac/.build", "{v}");
+    let mac = s.path("mac");
+    assert_eq!(
+        std::fs::read_to_string(mac.join("apps/app-mac/.build/debug/App")).unwrap(),
+        "binary"
+    );
+    // A subdirectory of an ignored directory is ignored too, and a path a
+    // nested .gitignore does not cover is still refused.
+    for (arg, ok) in [("apps/app-mac/.build/debug", true), ("apps/app-mac", false)] {
+        let mut cmd = s.cmd(&["new", "sub", "--clone-ignored", arg]);
+        let assert = cmd.assert();
+        if ok {
+            assert.success();
+            s.run(&["prune", "sub", "--force"]).success();
+        } else {
+            assert
+                .failure()
+                .stderr(predicate::str::contains("not ignored by git in Root"));
+        }
+    }
+}

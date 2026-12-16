@@ -1137,7 +1137,7 @@ const CHECK: &str =
 
 /// A gate runs with a home of its own, so pnpm would resolve a store the
 /// tree's markers do not name and purge the cloned tree before the test
-/// (ADR 0075). The store the marker names is the one the gate gets.
+/// (ADR 0076). The store the marker names is the one the gate gets.
 #[test]
 fn the_gate_runs_with_the_store_its_dependency_markers_name() {
     let store = tempfile::tempdir().unwrap();

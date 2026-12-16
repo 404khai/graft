@@ -184,6 +184,7 @@ Run a command confined to a graft: it can only write inside the graft (and its p
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `command` | array of string | yes | Program and arguments, e.g. ["cargo", "test"]. |
+| `cwd` | string | no | Run in this directory instead of the graft's root: a relative path is inside the graft, and a path that leaves the graft is refused. |
 | `dev_caches` | boolean | no | Also make toolchain caches writable: on macOS the per-user cache and temp directories (clang module cache, xcrun) and SwiftPM's caches; on Linux ~/.cache. Shared with other runs, so off by default. |
 | `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
 | `timeout_secs` | integer | no | Kill it after this many seconds (default 600). |

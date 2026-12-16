@@ -48,8 +48,11 @@ pub(crate) struct NewArgs {
     /// Reflink these git-ignored directories from Root's working tree into
     /// the graft (e.g. `target,web/node_modules`), with no build: a graft
     /// starts with Root's build outputs and dependencies as they are.
-    /// A matching layer is skipped; nested overlaps with layers are refused.
-    /// Reflink grafts only.
+    /// Ignored by a `.gitignore` at any depth counts, so a nested build
+    /// directory such as `apps/app-mac/.build` works the same as a
+    /// top-level `node_modules`, as do `info/exclude` and your global
+    /// excludes file. A matching layer is skipped; nested overlaps with
+    /// layers are refused. Reflink grafts only.
     #[arg(long, value_name = "PATHS", value_delimiter = ',')]
     clone_ignored: Vec<String>,
     /// Then run this command in the new graft, confined like `graft run`
@@ -218,16 +221,102 @@ pub(crate) fn open(env: &Environment) -> anyhow::Result<Ctx> {
 pub(crate) fn open_at(env: &Environment, start: &Path) -> anyhow::Result<Ctx> {
     let home = env.require_home()?;
     let located = locate(home, start)?;
-    let root_dir = home.root_dir(&located.record.id);
-    Ok(Ctx {
-        home: home.clone(),
-        located,
-        backend: ReflinkBackend::new(root_dir.join("mounts")),
-        layers: LayerCache::new(root_dir.join("layers")),
-    })
+    Ok(Ctx::new(home, located))
+}
+
+/// The Root and graft a name addresses, wherever the command is run from.
+///
+/// The graft is looked for in the Root the current directory is in first, so
+/// running inside a Root or a graft means that Root. Outside one, or when it
+/// has no graft of that name, the registered Roots are searched for one that
+/// does, which is what makes `graft path <name>` work from a script that
+/// runs outside every repository (ADR 0075). A name several Roots have is
+/// refused as ambiguous rather than guessed, and `--root` picks one. A name
+/// no Root has is reported as such when there is a registry to search, and
+/// with the directory's own error when there is not.
+pub(crate) fn open_named(
+    env: &Environment,
+    name: &GraftName,
+) -> anyhow::Result<(Ctx, GraftRecord)> {
+    let home = env.require_home()?;
+    let near = match locate(home, env.start()) {
+        Ok(located) => {
+            if let Some(record) = located.store.graft(name)? {
+                return Ok((Ctx::new(home, located), record));
+            }
+            None
+        }
+        Err(e) => Some(e.into()),
+    };
+    let mut elsewhere = graft_store::registry::grafts_named(home, name)?;
+    if elsewhere.len() > 1 {
+        return Err(ambiguous_graft(name, &elsewhere));
+    }
+    match elsewhere.pop() {
+        Some(only) => Ok((Ctx::new(home, only.located), only.graft)),
+        // No Root has the graft. With Roots to search, the name is the
+        // problem; with none, the directory is ("not a git repository", or
+        // "run graft init first"), which is what astray callers hit.
+        None if graft_store::registry::list_roots(home)?.is_empty() => {
+            Err(near.unwrap_or_else(|| not_found(name)))
+        }
+        None => Err(not_found(name)),
+    }
+}
+
+/// The Root and graft a prune acts on: the graft [`open_named`] finds, else
+/// a record an interrupted prune left marked, so a retried prune finishes.
+fn open_prunable(env: &Environment, name: &GraftName) -> anyhow::Result<(Ctx, GraftRecord)> {
+    let missing = match open_named(env, name) {
+        Ok(found) => return Ok(found),
+        Err(e) => e,
+    };
+    let home = env.require_home()?;
+    let local = locate(home, env.start()).ok().map(|l| l.record.id);
+    let mut pruned = graft_store::registry::pruned_grafts_named(home, name)?;
+    // This directory's Root first: a retried prune acts where it stopped.
+    pruned.sort_by_key(|found| Some(found.located.record.id) != local);
+    if pruned.len() > 1 {
+        return Err(ambiguous_graft(name, &pruned));
+    }
+    match pruned.pop() {
+        Some(only) => Ok((Ctx::new(home, only.located), only.graft)),
+        None => Err(missing),
+    }
+}
+
+/// The error for a name that several Roots use, which `--root` settles.
+fn ambiguous_graft(name: &GraftName, found: &[graft_store::registry::NamedGraft]) -> anyhow::Error {
+    let mut roots = String::new();
+    for f in found {
+        let _ = write!(roots, "\n  {}", f.located.record.path.display());
+    }
+    crate::agent::coded(
+        "ambiguous_graft",
+        format!("graft {name} exists in {} Roots:{roots}", found.len()),
+        Some(
+            crate::agent::suggest(
+                "pick one with `graft --root <path> <command> <name>`, where <path> is in that Root",
+                "pass root: <path> in that Root",
+            )
+            .to_owned(),
+        ),
+    )
 }
 
 impl Ctx {
+    /// A context for `located`, whose Root's backend and layer cache it
+    /// addresses.
+    pub(crate) fn new(home: &GraftHome, located: Located) -> Self {
+        let root_dir = home.root_dir(&located.record.id);
+        Self {
+            home: home.clone(),
+            located,
+            backend: ReflinkBackend::new(root_dir.join("mounts")),
+            layers: LayerCache::new(root_dir.join("layers")),
+        }
+    }
+
     /// `$GRAFT_HOME/roots/<root-id>`.
     pub(crate) fn root_dir(&self) -> std::path::PathBuf {
         self.home.root_dir(&self.located.record.id)
@@ -248,16 +337,19 @@ pub(crate) fn parse_name(name: &str) -> anyhow::Result<GraftName> {
 }
 
 pub(crate) fn find(store: &Store, name: &GraftName) -> anyhow::Result<GraftRecord> {
-    store.graft(name)?.ok_or_else(|| {
-        crate::agent::coded(
-            "not_found",
-            format!("no graft named {name}"),
-            Some(format!(
-                "see {}",
-                crate::agent::suggest("`graft ls`", "graft_list")
-            )),
-        )
-    })
+    store.graft(name)?.ok_or_else(|| not_found(name))
+}
+
+/// The error for a graft name no Root has.
+fn not_found(name: &GraftName) -> anyhow::Error {
+    crate::agent::coded(
+        "not_found",
+        format!("no graft named {name}"),
+        Some(format!(
+            "see {}",
+            crate::agent::suggest("`graft ls`", "graft_list")
+        )),
+    )
 }
 
 /// Where a landed graft's delta went: the branch and commit of the newest
@@ -1297,8 +1389,7 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
 /// there is integrated again (GRAF-26, ADR 0057).
 pub(crate) fn path(args: &PathArgs, env: &Environment) -> anyhow::Result<Output> {
     let name = parse_name(&args.name)?;
-    let ctx = open(env)?;
-    let record = find(&ctx.located.store, &name)?;
+    let (ctx, record) = open_named(env, &name)?;
     if record.state == GraftState::Integrated {
         return Err(needs_live(&ctx, &record, "print a working-tree path"));
     }
@@ -1609,17 +1700,23 @@ fn status_one(
 
 /// Shows what changed in one graft, or summarises all of them.
 pub(crate) fn status(args: &StatusArgs, env: &Environment) -> anyhow::Result<Output> {
-    let ctx = open(env)?;
-    let name = match &args.name {
-        Some(n) => Some(parse_name(n)?),
-        None => ctx.located.inside_graft.clone(),
+    let named = match &args.name {
+        Some(n) => Some(open_named(env, &parse_name(n)?)?),
+        None => None,
+    };
+    let (ctx, named) = match named {
+        Some((ctx, record)) => (ctx, Some(record)),
+        None => (open(env)?, None),
     };
     let mut out = Output::default();
     let second =
         graft_store::registry::second_roots(&ctx.home, &ctx.located.repo, ctx.located.record.id)?;
-    let grafts = match name {
-        Some(name) => vec![find(&ctx.located.store, &name)?],
-        None => ctx.located.store.grafts()?,
+    let grafts = match named {
+        Some(record) => vec![record],
+        None => match &ctx.located.inside_graft {
+            Some(name) => vec![find(&ctx.located.store, name)?],
+            None => ctx.located.store.grafts()?,
+        },
     };
     if grafts.is_empty() {
         return Ok(Output::stdout("No grafts.\n".to_owned())
@@ -1722,26 +1819,33 @@ fn diffstat(diffs: &[graft_root::graft::FileDiff]) -> String {
 /// no graft named or found from the current directory, a diffstat of every
 /// live graft.
 pub(crate) fn diff(args: &DiffArgs, env: &Environment) -> anyhow::Result<Output> {
-    let ctx = open(env)?;
-    let name = match &args.name {
-        Some(n) => Some(parse_name(n)?),
-        None => ctx.located.inside_graft.clone(),
+    let named = match &args.name {
+        Some(n) => Some(open_named(env, &parse_name(n)?)?),
+        None => None,
+    };
+    let (ctx, named) = match named {
+        Some((ctx, record)) => (ctx, Some(record)),
+        None => (open(env)?, None),
     };
     let mut out = Output::default();
-    let records = match &name {
-        Some(name) => vec![find(&ctx.located.store, name)?],
-        None => ctx
-            .located
-            .store
-            .grafts()?
-            .into_iter()
-            .filter(|g| g.state == GraftState::Live)
-            .collect(),
+    let records = match &named {
+        Some(record) => vec![record.clone()],
+        None => match &ctx.located.inside_graft {
+            Some(name) => vec![find(&ctx.located.store, name)?],
+            None => ctx
+                .located
+                .store
+                .grafts()?
+                .into_iter()
+                .filter(|g| g.state == GraftState::Live)
+                .collect(),
+        },
     };
     if records.iter().any(|g| g.backend.is_virtual()) {
         daemon(&ctx.home, &mut out)?;
     }
-    if name.is_some() {
+    let single = named.is_some() || ctx.located.inside_graft.is_some();
+    if single {
         let diffs = file_diffs(&ctx, &records[0], &mut out)?;
         out.stdout = if args.stat {
             if diffs.is_empty() {
@@ -2005,16 +2109,7 @@ fn beyond_checkout(ctx: &Ctx, path: &Path) -> anyhow::Result<bool> {
 /// Removes a graft: its working tree, its pin ref in Root and its record.
 pub(crate) fn prune(args: &PruneArgs, env: &Environment) -> anyhow::Result<Output> {
     let name = parse_name(&args.name)?;
-    let mut ctx = open(env)?;
-    let record = match ctx.located.store.graft(&name)? {
-        Some(r) => r,
-        // Resume a prune that was interrupted after marking the record.
-        None => ctx
-            .located
-            .store
-            .pruned_graft(&name)?
-            .with_context(|| format!("no graft named {name}; see `graft ls`"))?,
-    };
+    let (mut ctx, record) = open_prunable(env, &name)?;
     let path = ctx.dir(&record);
     if record.backend.is_virtual() {
         return prune_virtual(&mut ctx, &record, args.discard, args.json);

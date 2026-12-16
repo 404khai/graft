@@ -127,7 +127,7 @@ disagree, and pnpm purges the cloned tree. With no terminal it aborts:
 ERR_PNPM_ABORTED_REMOVE_MODULES_DIR_NO_TTY
 ```
 
-Graft does not edit the marker (ADR 0075). A run instead names the store the
+Graft does not edit the marker (ADR 0076). A run instead names the store the
 marker names, in `npm_config_store_dir` and `pnpm_config_store_dir`, so pnpm
 finds what it expects and runs nothing. That covers `graft run`, the test
 gate, the resolver and Radar checks; a store you set yourself in the

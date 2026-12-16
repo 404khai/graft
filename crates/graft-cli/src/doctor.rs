@@ -268,7 +268,7 @@ fn inspect(args: &Args, env: &Environment) -> (Report, bool) {
 }
 
 /// The dependency trees under `top`, each package manager's store and
-/// whether a graft there will keep the tree trusted (ADR 0075).
+/// whether a graft there will keep the tree trusted (ADR 0076).
 fn report_deps(out: &mut Report, top: &Path) {
     let trees = crate::deps::scan(top);
     out.row("deps", "deps", crate::deps::describe(&trees, top));
