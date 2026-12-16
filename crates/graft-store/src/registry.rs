@@ -255,7 +255,7 @@ pub enum Sameness {
     SameGitDir,
     /// Its recorded path no longer holds it and it shares the first commit:
     /// the checkout it was registered from was removed, or the repository
-    /// moved, and the repository was registered again elsewhere (ADR 0073).
+    /// moved, and the repository was registered again elsewhere (ADR 0074).
     LeftBehind,
 }
 
@@ -274,7 +274,7 @@ impl Sameness {
 ///
 /// Two Roots for one repository cannot integrate each other's deltas and
 /// keep the repository's files twice over, so commands that find one say so
-/// and `graft forget` removes the record a second one left (ADR 0073).
+/// and `graft forget` removes the record a second one left (ADR 0074).
 #[derive(Debug)]
 pub struct SecondRoot {
     /// Its record.

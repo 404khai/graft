@@ -89,7 +89,8 @@ impl Store {
             .map_err(sql)?;
         }
         tx.execute(
-            "UPDATE grafts SET base_commit = ?2, updated_at = ?3 WHERE graft_id = ?1",
+            "UPDATE grafts SET base_commit = ?2, base_ref = NULL, updated_at = ?3
+             WHERE graft_id = ?1",
             params![gid, base.as_str(), at.as_millis()],
         )
         .map_err(sql)?;

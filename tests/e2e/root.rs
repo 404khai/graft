@@ -410,7 +410,7 @@ fn root_of(home: &Path, dir: &Path) -> String {
 
 /// A Root registered from inside one of its own worktrees, whose checkout is
 /// then removed: the second Root the next registration leaves behind
-/// (ADR 0073). Returns the stale Root's id and the live one's.
+/// (ADR 0074). Returns the stale Root's id and the live one's.
 fn root_left_behind(home: &Path, repo: &Path, worktree: &Path) -> (String, String) {
     git(
         repo,

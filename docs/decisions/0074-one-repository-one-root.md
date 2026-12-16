@@ -1,4 +1,4 @@
-# 0073: One repository, one Root
+# 0074: One repository, one Root
 Status: accepted
 
 ## Context

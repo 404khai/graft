@@ -18,7 +18,7 @@ Three pages: `index.html` (home), `docs.html` (`src/docs/`, hash-routed: `#quick
 - `src/components/Flora.tsx`: the `public/` illustrations, placed so they peek in from an edge.
 - `src/styles.css`: design tokens (`:root`) and all styles; breakpoints at 1100, 900 and 640px.
 - `src/components/`: one component per page section.
-- Benchmark figures in `AtWork.tsx` come from `bench/results` (run 42113580319). The terminal in `ProductShot.tsx` is illustrative.
+- Benchmark figures name the directory under `bench/results` they were measured in; `Compare.tsx` links each run, and `AtWork.tsx` names the directories in each card's source line. The terminal in `ProductShot.tsx` is illustrative.
 
 ## Routes
 

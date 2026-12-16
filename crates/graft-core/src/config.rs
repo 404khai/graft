@@ -21,6 +21,12 @@
 //! # editors and git clients list them (ADR 0036). Off by default.
 //! worktrees = true
 //!
+//! [new]
+//! # The ref new grafts are based on when `graft new` is given no `--from`
+//! # (ADR 0073). There is no default: a graft starts from Root's HEAD, and
+//! # `graft new` warns when that is not the default branch.
+//! from = "origin/main"
+//!
 //! [telemetry]
 //! # Where opted-in usage events are sent (ADR 0034). There is no default:
 //! # without it, nothing is ever sent, even after `graft telemetry on`.
@@ -49,8 +55,20 @@ pub struct Config {
     pub fs: FsConfig,
     /// How grafts appear to git.
     pub git: GitConfig,
+    /// Where new grafts start.
+    pub new: NewConfig,
     /// Opt-in telemetry settings.
     pub telemetry: TelemetryConfig,
+}
+
+/// The `[new]` table (ADR 0073).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NewConfig {
+    /// The ref `graft new` bases a graft on when it is given no `--from`:
+    /// `origin/main`, a branch, a tag or a commit. `None` means Root's HEAD,
+    /// which `graft new` warns about when it is not the default branch.
+    pub from: Option<String>,
 }
 
 /// The `[git]` table.
@@ -188,6 +206,14 @@ mod tests {
         assert!(config.git.worktrees);
         assert!(Config::parse("[git]\nworktree = true\n").is_err());
         assert!(Config::parse("[git]\nworktrees = \"yes\"\n").is_err());
+    }
+
+    #[test]
+    fn reads_new_from() {
+        assert_eq!(Config::default().new.from, None);
+        let config = Config::parse("[new]\nfrom = \"origin/main\"\n").unwrap();
+        assert_eq!(config.new.from.as_deref(), Some("origin/main"));
+        assert!(Config::parse("[new]\nbranch = \"main\"\n").is_err());
     }
 
     #[test]

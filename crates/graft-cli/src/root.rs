@@ -99,7 +99,7 @@ pub(crate) fn init(args: &InitArgs, env: &Environment) -> anyhow::Result<Output>
     let mut out = Output::stdout(text);
     // A Root registered from a checkout that has since gone is left behind
     // by the registration that just happened, and nothing integrates across
-    // two Roots (ADR 0073).
+    // two Roots (ADR 0074).
     if created
         && let Ok(second) = registry::second_roots(home, &repo, record.id)
         && let Some(warning) = second_roots_warning(&record, &second)
@@ -239,7 +239,7 @@ pub(crate) fn show(args: &RootArgs, env: &Environment) -> anyhow::Result<Output>
         .filter(|g| g.state != GraftState::Pruned)
         .count();
     // Git's common directory is the repository: a worktree of this repository,
-    // or a checkout graft can never integrate with, shares it (ADR 0073).
+    // or a checkout graft can never integrate with, shares it (ADR 0074).
     let repository = repo.common_dir().canonicalize().ok();
     let second = registry::second_roots(home, &repo, record.id)?;
 
@@ -342,7 +342,7 @@ pub(crate) fn second_roots_warning(
 ///
 /// Refuses while the Root holds a graft that is not pruned: proving a graft's
 /// work is landed or empty is `graft prune`'s job (ADR 0060), and forget does
-/// not repeat it (ADR 0073).
+/// not repeat it (ADR 0074).
 pub(crate) fn forget(args: &ForgetArgs, env: &Environment) -> anyhow::Result<Output> {
     let home = env.require_home()?;
     let (record, store) = match (&args.target, &args.path) {

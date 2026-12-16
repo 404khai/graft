@@ -11,7 +11,7 @@ type Result = {
   source: string;
 };
 
-// Numbers come from bench/results (run 42113580319, median of 3 runs).
+// Every card names the directory under bench/results it was measured in.
 const results: Result[] = [
   {
     id: "disk",
@@ -22,7 +22,7 @@ const results: Result[] = [
       { label: "Linux · XFS · 1k files", text: "8 grafts add 6 MiB. 8 worktrees add 62 MiB." },
     ],
     statement: "A graft costs what the agent changes, not what the repo weighs. Unchanged files share disk blocks with Root.",
-    source: "bench run 42113580319 · median of 3",
+    source: "linux-x86_64-xfs/ · macos-arm64-apfs-large/ · medians",
   },
   {
     id: "create",
@@ -33,7 +33,7 @@ const results: Result[] = [
       { label: "macOS · NFS backend · 200k files", text: "Prune a graft in 55 ms. A worktree takes 12 s." },
     ],
     statement: "Virtual grafts write metadata, not files. Creating and pruning one doesn't grow with the repo.",
-    source: "bench run 42113580319 · median of 3",
+    source: "macos-arm64-apfs-large/ · medians",
   },
   {
     id: "layers",
@@ -44,7 +44,7 @@ const results: Result[] = [
       { label: "Layer cache", text: "node_modules is built once per lockfile, then shared by every graft." },
     ],
     statement: "Install once. Every graft after the first starts with its dependencies already in place.",
-    source: "bench run 42113580319 · median of 3",
+    source: "linux-x86_64-xfs/ · medians",
   },
   {
     id: "radar",
@@ -85,7 +85,7 @@ export function AtWork() {
     <section className="at-work" id="at-work">
       <div className="at-work-head">
         <h2>See Graft at work.</h2>
-        <a className="btn btn-ghost-dark" href="#">Read the benchmarks <Icon name="arrow-right" /></a>
+        <a className="btn btn-ghost-dark" href="#compare">Read the benchmarks <Icon name="arrow-right" /></a>
       </div>
 
       <div className="at-work-body">
