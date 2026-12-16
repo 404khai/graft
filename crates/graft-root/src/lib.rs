@@ -158,6 +158,73 @@ pub(crate) fn to_commit_id(id: gix::ObjectId) -> Result<CommitId> {
         })
 }
 
+/// What a reference must be for [`Repo::set_ref`] to move it.
+#[derive(Debug, Clone, Copy)]
+pub enum RefExpect<'a> {
+    /// Whatever it is now.
+    Any,
+    /// It must not exist yet: this creates it.
+    Missing,
+    /// It must exist and point at this commit.
+    At(&'a CommitId),
+}
+
+/// The gix object id of `id`.
+fn object_id(id: &CommitId) -> Result<gix::ObjectId> {
+    gix::ObjectId::from_hex(id.as_str().as_bytes())
+        .map_err(|e| git_err("parsing a commit id")(Box::new(e)))
+}
+
+/// One change to put into a tree with [`Repo::tree_with_edits`].
+#[derive(Debug, Clone)]
+pub struct TreeEdit {
+    /// The path from the top of the tree, `/`-separated.
+    pub path: PathBuf,
+    /// The file's contents as they are in the working tree (a symlink's
+    /// target for [`TreeEdit::mode`] `0o120000`), or `None` to remove the
+    /// path.
+    pub content: Option<Vec<u8>>,
+    /// The file's git mode: `0o100644`, `0o100755` or `0o120000`.
+    pub mode: u32,
+}
+
+/// Whether `edit` is a regular file, whose content git's filters rewrite.
+fn is_file(edit: &TreeEdit) -> bool {
+    edit.content.is_some() && matches!(edit.mode, 0o100_644 | 0o100_755)
+}
+
+/// `data` as git stores it: through the clean filters `attributes` at
+/// `rela_path` select.
+fn clean(
+    pipeline: &mut gix::filter::Pipeline<'_>,
+    data: &[u8],
+    rela_path: &Path,
+    index: &gix::index::State,
+) -> Result<Vec<u8>> {
+    use gix::filter::plumbing::pipeline::convert::ToGitOutcome;
+    use std::io::Read as _;
+
+    let mut src = std::io::Cursor::new(data);
+    let outcome = pipeline
+        .convert_to_git(&mut src, rela_path, index)
+        .map_err(|e| git_err("applying git filters")(Box::new(e)))?;
+    match outcome {
+        ToGitOutcome::Unchanged(read) => {
+            let mut out = Vec::with_capacity(data.len());
+            read.read_to_end(&mut out)
+                .map_err(|e| git_err("applying git filters")(Box::new(e)))?;
+            Ok(out)
+        }
+        ToGitOutcome::Buffer(buf) => Ok(buf.to_vec()),
+        ToGitOutcome::Process(mut read) => {
+            let mut out = Vec::new();
+            read.read_to_end(&mut out)
+                .map_err(|e| git_err("applying git filters")(Box::new(e)))?;
+            Ok(out)
+        }
+    }
+}
+
 impl Repo {
     /// Finds the repository containing `path`, searching upwards like `git`.
     ///
@@ -335,6 +402,166 @@ impl Repo {
         Ok(Some(blob.data.clone()))
     }
 
+    /// The id of `commit`'s tree.
+    ///
+    /// # Errors
+    ///
+    /// If the commit or tree cannot be read.
+    pub fn tree_of(&self, commit: &CommitId) -> Result<String> {
+        Ok(self.tree_at(commit)?.id().to_string())
+    }
+
+    /// `commit`'s tree with `edits` applied, written to the object store.
+    ///
+    /// This is the tree `git add` then `git commit` would record in a
+    /// checkout of `commit` with those files written into it, without the
+    /// checkout: content goes through the clean filters git applies
+    /// (`text`, `eol`, `ident`, external `filter` drivers), and only the
+    /// trees along the edited paths are read, rewritten and written.
+    ///
+    /// # Errors
+    ///
+    /// If a path is unsafe, a mode is not one a tree holds, or an object
+    /// cannot be read or written.
+    pub fn tree_with_edits(&self, commit: &CommitId, edits: &[TreeEdit]) -> Result<String> {
+        let oid = gix::ObjectId::from_hex(commit.as_str().as_bytes())
+            .map_err(|e| git_err("parsing a commit id")(Box::new(e)))?;
+        let tree = self
+            .repo
+            .find_commit(oid)
+            .map_err(|e| git_err("reading a commit")(Box::new(e)))?
+            .tree()
+            .map_err(|e| git_err("reading a tree")(Box::new(e)))?;
+        let mut editor = tree
+            .edit()
+            .map_err(|e| git_err("editing a tree")(Box::new(e)))?;
+
+        // A file's content is filtered the way `git add` filters it; the
+        // pipeline that reads the attributes is loaded once for all of them.
+        let mut written = vec![None; edits.len()];
+        if edits.iter().any(is_file) {
+            let (mut pipeline, index) = self
+                .repo
+                .filter_pipeline(None)
+                .map_err(|e| git_err("loading git filters")(Box::new(e)))?;
+            let state: &gix::index::State = match &index {
+                gix::worktree::IndexPersistedOrInMemory::Persisted(f) => f,
+                gix::worktree::IndexPersistedOrInMemory::InMemory(f) => f,
+            };
+            for (slot, edit) in written.iter_mut().zip(edits) {
+                if !is_file(edit) {
+                    continue;
+                }
+                let rel = edit.path.as_path();
+                let data = clean(
+                    &mut pipeline,
+                    edit.content.as_deref().unwrap_or_default(),
+                    rel,
+                    state,
+                )?;
+                *slot = Some(
+                    self.repo
+                        .write_blob(data.as_slice())
+                        .map_err(|e| git_err("writing a blob")(Box::new(e)))?,
+                );
+            }
+        }
+
+        for (edit, blob) in edits.iter().zip(written) {
+            let rela = gix::path::into_bstr(&edit.path)
+                .map_err(|e| git_err("converting a path")(Box::new(e)))?;
+            let Some(content) = &edit.content else {
+                editor
+                    .remove(rela.as_ref())
+                    .map_err(|e| git_err("editing a tree")(Box::new(e)))?;
+                continue;
+            };
+            let (kind, blob) = match (edit.mode, blob) {
+                (0o100_644, Some(blob)) => (gix::object::tree::EntryKind::Blob, blob),
+                (0o100_755, Some(blob)) => (gix::object::tree::EntryKind::BlobExecutable, blob),
+                (0o120_000, None) => (
+                    gix::object::tree::EntryKind::Link,
+                    self.repo
+                        .write_blob(content.as_slice())
+                        .map_err(|e| git_err("writing a blob")(Box::new(e)))?,
+                ),
+                (mode, _) => {
+                    return Err(RootError::Unsupported {
+                        reason: format!("{mode:o} is not a file mode a tree holds"),
+                    });
+                }
+            };
+            editor
+                .upsert(rela.as_ref(), kind, blob)
+                .map_err(|e| git_err("editing a tree")(Box::new(e)))?;
+        }
+        let id = editor
+            .write()
+            .map_err(|e| git_err("writing a tree")(Box::new(e)))?;
+        Ok(id.detach().to_string())
+    }
+
+    /// Points `refname` at `commit`, provided the reference is still what
+    /// `expect` says.
+    ///
+    /// The update is git's own: a lock file, the compare, then the move, so
+    /// a concurrent update is never overwritten and a failure leaves the
+    /// reference as it was.
+    ///
+    /// # Errors
+    ///
+    /// If the name is not a valid reference, the reference is not what
+    /// `expect` says, or the move fails.
+    pub fn set_ref(
+        &self,
+        refname: &str,
+        commit: &CommitId,
+        expect: RefExpect<'_>,
+        log_message: &str,
+    ) -> Result<()> {
+        use gix::refs::transaction::PreviousValue;
+
+        let expected = match expect {
+            RefExpect::Any => PreviousValue::Any,
+            RefExpect::Missing => PreviousValue::MustNotExist,
+            RefExpect::At(previous) => {
+                PreviousValue::MustExistAndMatch(gix::refs::Target::Object(object_id(previous)?))
+            }
+        };
+        let fallback;
+        // A reflog entry needs a committer. Like git, which falls back to a
+        // default identity for reflogs, use one when the user has none
+        // configured (as on a fresh CI runner).
+        let repo = if self.repo.committer().is_some() {
+            &self.repo
+        } else {
+            let mut r = self.repo.clone();
+            {
+                let mut config = r.config_snapshot_mut();
+                for (key, value) in [
+                    ("committer.name", "Graft"),
+                    ("committer.email", "graft@localhost"),
+                ] {
+                    config
+                        .set_raw_value(key, value)
+                        .map_err(|e| git_err("setting a fallback committer")(Box::new(e)))?;
+                }
+            }
+            fallback = r;
+            &fallback
+        };
+        repo.reference(refname, object_id(commit)?, expected, log_message)
+            .map_err(|e| git_err("updating a reference")(Box::new(e)))?;
+        Ok(())
+    }
+
+    /// A boolean from the repository's configuration, as `git config
+    /// --bool` reads it; `None` when it is not set.
+    #[must_use]
+    pub fn config_bool(&self, key: &str) -> Option<bool> {
+        self.repo.config_snapshot().boolean(key)
+    }
+
     /// Whether `commit`'s tree has anything (file or directory) at `path`.
     ///
     /// # Errors
@@ -356,6 +583,109 @@ impl Repo {
             .map_err(|e| git_err("reading a commit")(Box::new(e)))?
             .tree()
             .map_err(|e| git_err("reading a tree")(Box::new(e)))
+    }
+
+    /// Whether git would convert line endings on the way in or out because
+    /// `core.autocrlf` is `true` or `input`: the one reason a path with no
+    /// attribute of its own still has two forms.
+    #[must_use]
+    pub fn converts_line_endings(&self) -> bool {
+        self.repo
+            .config_snapshot()
+            .string("core.autocrlf")
+            .is_some_and(|v| {
+                let v = String::from_utf8_lossy(&v).to_ascii_lowercase();
+                v == "true" || v == "input"
+            })
+    }
+
+    /// The first line of `commit`'s message, without a trailing newline;
+    /// `None` if it has no message.
+    ///
+    /// # Errors
+    ///
+    /// If the commit cannot be read.
+    pub fn subject(&self, commit: &CommitId) -> Result<Option<String>> {
+        let oid = gix::ObjectId::from_hex(commit.as_str().as_bytes())
+            .map_err(|e| git_err("parsing a commit id")(Box::new(e)))?;
+        let commit = self
+            .repo
+            .find_commit(oid)
+            .map_err(|e| git_err("reading a commit")(Box::new(e)))?;
+        Ok(commit.message_raw().ok().map(|m| {
+            let m = String::from_utf8_lossy(m);
+            m.lines().next().unwrap_or_default().trim_end().to_owned()
+        }))
+    }
+
+    /// Copies into this repository every object `new` needs that it does not
+    /// have yet, reading them through the object store of the repository at
+    /// `from` (a graft checkout, which shares this one's objects through
+    /// `objects/info/alternates`).
+    ///
+    /// This is what makes a landing cheap: a commit built in a scratch
+    /// checkout adds a handful of objects, and copying them is a few file
+    /// writes instead of a `git push` that spawns `receive-pack`,
+    /// `pack-objects` and `unpack-objects`. Returns how many were copied.
+    ///
+    /// # Errors
+    ///
+    /// If an object cannot be read from `from` or written here.
+    pub fn copy_objects_from(&self, from: &Path, new: &CommitId) -> Result<usize> {
+        use gix::objs::Write as _;
+        let source =
+            gix::open(from).map_err(|e| git_err("opening a graft checkout")(Box::new(e)))?;
+        let target = new
+            .as_str()
+            .parse::<gix::ObjectId>()
+            .map_err(|e| git_err("parsing a commit id")(Box::new(e)))?;
+        let mut stack = vec![target];
+        let mut copied = 0;
+        let mut seen = std::collections::HashSet::new();
+        while let Some(oid) = stack.pop() {
+            if !seen.insert(oid) || self.repo.has_object(oid) {
+                continue;
+            }
+            let object = source
+                .find_object(oid)
+                .map_err(|e| git_err("reading an object")(Box::new(e)))?;
+            let kind = object.kind;
+            let data = object.data.clone();
+            match kind {
+                gix::object::Kind::Commit => {
+                    let commit = object
+                        .try_into_commit()
+                        .map_err(|e| git_err("reading a commit")(Box::new(e)))?;
+                    for parent in commit.parent_ids() {
+                        stack.push(parent.detach());
+                    }
+                    stack.push(
+                        commit
+                            .tree_id()
+                            .map_err(|e| git_err("reading a tree")(Box::new(e)))?
+                            .detach(),
+                    );
+                }
+                gix::object::Kind::Tree => {
+                    let tree = object
+                        .try_into_tree()
+                        .map_err(|e| git_err("reading a tree")(Box::new(e)))?;
+                    for entry in tree.iter() {
+                        let entry =
+                            entry.map_err(|e| git_err("reading a tree entry")(Box::new(e)))?;
+                        if entry.mode().is_tree() || entry.mode().is_blob_or_symlink() {
+                            stack.push(entry.object_id());
+                        }
+                    }
+                }
+                gix::object::Kind::Blob | gix::object::Kind::Tag => {}
+            }
+            self.repo
+                .write_buf(kind, &data)
+                .map_err(|e| git_err("writing an object")(Box::new(e)))?;
+            copied += 1;
+        }
+        Ok(copied)
     }
 
     /// The [`RootId`] this repository would be registered under now.

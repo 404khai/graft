@@ -200,7 +200,7 @@ fn integrate_preserves_successful_gate_edits_in_a_final_commit() {
                 "source\n"
             );
             assert!(!dir.join("generated").exists());
-            assert_eq!(f.scratch_dirs(), 0);
+            assert_eq!(f.scratch_dirs(), 1, "the landing bay is the only checkout");
             f.assert_root_clean();
         }
     }
@@ -631,7 +631,7 @@ fn integrate_history_links_layers_once_across_replay_and_pending_conflicts() {
         std::fs::read_to_string(dir.join("v.txt")).unwrap(),
         "pending\n"
     );
-    assert_eq!(f.scratch_dirs(), 0);
+    assert_eq!(f.scratch_dirs(), 1, "the landing bay is the only checkout");
     f.assert_root_clean();
 }
 
@@ -938,6 +938,17 @@ impl Fixture {
     fn new_graft(&self, name: &str) -> PathBuf {
         self.ok(&["new", name, "--backend", "reflink", "--from", "land"]);
         PathBuf::from(self.ok(&["path", name]).trim())
+    }
+
+    /// Runs a graft command that must fail, returning its stderr.
+    fn fails(&self, args: &[&str]) -> String {
+        let o = self.cmd().args(args).output().unwrap();
+        assert!(
+            !o.status.success(),
+            "graft {args:?} succeeded: {}",
+            String::from_utf8_lossy(&o.stdout)
+        );
+        String::from_utf8(o.stderr).unwrap()
     }
 
     fn rev(&self, r: &str) -> String {
@@ -1841,10 +1852,13 @@ fn ungated_queue_runs_share_one_scratch_and_skip_layers() {
         ),
         ""
     );
+    // One checkout for the whole queue run, kept at the end for the next
+    // landing (ADR 0063): each request starts where the last one landed, so
+    // the checkout is never rebuilt or reset.
     assert_eq!(steps(&stderr, "integrate: check out scratch tree"), 1);
-    assert_eq!(steps(&stderr, "integrate: remove scratch tree"), 1);
+    assert_eq!(steps(&stderr, "integrate: reset scratch tree"), 0);
     assert_eq!(steps(&stderr, "integrate: link layers"), 0);
-    assert_eq!(f.scratch_dirs(), 0, "scratch checkout left behind");
+    assert_eq!(f.scratch_dirs(), 1, "the landing bay is the only checkout");
     assert!(
         report.contains(
             "note: no test gate configured; grafts land untested (set [integrate] test in graft.toml)"
@@ -1854,10 +1868,11 @@ fn ungated_queue_runs_share_one_scratch_and_skip_layers() {
     f.assert_root_clean();
 }
 
-/// A test gate still gets the layers and a fresh checkout per request, so
-/// nothing one gate run leaves behind is seen by the next.
+/// A test gate still gets the layers, and nothing one gate run leaves
+/// behind is seen by the next: the landing bay is cleaned between requests
+/// (ADR 0063) instead of being thrown away and checked out again.
 #[test]
-fn gated_requests_get_layers_and_a_fresh_scratch_each() {
+fn gated_requests_get_layers_and_a_clean_scratch_each() {
     // Fails if the layer is missing or a previous gate run's file is there.
     let check = "#!/bin/sh\ntest -f deps/lock && test ! -e .gate-ran && touch .gate-ran\n";
     let f = Fixture::new(
@@ -1880,14 +1895,14 @@ fn gated_requests_get_layers_and_a_fresh_scratch_each() {
         "{report}"
     );
     assert!(!report.contains("no test gate"), "{report}");
-    assert_eq!(steps(&stderr, "integrate: check out scratch tree"), 2);
+    assert_eq!(steps(&stderr, "integrate: check out scratch tree"), 1);
+    assert_eq!(steps(&stderr, "integrate: reset scratch tree"), 1);
     assert_eq!(steps(&stderr, "integrate: link layers"), 2);
-    assert_eq!(f.scratch_dirs(), 0, "scratch checkout left behind");
+    assert_eq!(f.scratch_dirs(), 1, "the landing bay is the only checkout");
     f.assert_root_clean();
 }
 
-/// A dry run with no gate says so, names the setting, and leaves no scratch
-/// behind.
+/// A dry run with no gate says so and names the setting.
 #[test]
 fn a_dry_run_without_a_gate_points_at_the_setting() {
     let f = Fixture::new("", &[("src/a.txt", "a\n")]);
@@ -1903,7 +1918,8 @@ fn a_dry_run_without_a_gate_points_at_the_setting() {
         "{report}"
     );
     assert_eq!(f.rev("land"), before);
-    assert_eq!(f.scratch_dirs(), 0);
+    // The landing bay it used stays for the next landing (ADR 0063).
+    assert_eq!(f.scratch_dirs(), 1);
 }
 
 /// Integrate flags live grafts that overlap the ones it lands (Radar),
@@ -2564,4 +2580,126 @@ fn reopen_refuses_grafts_that_did_not_land() {
         "{}",
         String::from_utf8_lossy(&err.stderr)
     );
+}
+
+/// A landed graft keeps its stale working tree, so an agent that keeps
+/// writing there leaves work that is in no commit. Prune names it and
+/// refuses, and `--discard` is the explicit way to throw it away (GRAF-29,
+/// ADR 0060).
+#[test]
+fn prune_refuses_uncommitted_edits_in_a_landed_graft() {
+    let f = Fixture::new("", &[("a.txt", "a\n")]);
+    let dir = f.new_graft("w");
+    std::fs::write(dir.join("a.txt"), "a\nlanded\n").unwrap();
+    f.ok(&["integrate", "w", "--onto", "land"]);
+
+    std::fs::write(dir.join("a.txt"), "a\nlanded\npost\n").unwrap();
+    std::fs::write(dir.join("late.txt"), "late\n").unwrap();
+    let err = f.fails(&["prune", "w"]);
+    assert!(err.contains("has landed"), "{err}");
+    assert!(
+        err.contains("uncommitted changes it did not land: a.txt, late.txt"),
+        "{err}"
+    );
+    assert!(err.contains("`graft reopen w`"), "{err}");
+    assert!(err.contains("--discard"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("late.txt")).unwrap(),
+        "late\n",
+        "a refused prune touched the tree"
+    );
+    assert!(
+        f.ok(&["status", "w"]).contains("(integrated)"),
+        "a refused prune dropped the record"
+    );
+
+    let out = f.ok(&["prune", "w", "--discard"]);
+    assert!(out.starts_with("Pruned graft w"), "{out}");
+    assert!(!dir.exists());
+}
+
+/// A landed graft whose tree holds nothing beyond what landed prunes with no
+/// flag, even when its landing merged into a target another graft had moved.
+#[test]
+fn prune_prunes_a_landed_graft_that_holds_only_what_landed() {
+    let f = Fixture::new("", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let a = f.new_graft("a");
+    std::fs::write(a.join("a.txt"), "a\nfrom a\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    let b = f.new_graft("b");
+    std::fs::write(b.join("b.txt"), "b\nfrom b\n").unwrap();
+    f.ok(&["integrate", "b", "--onto", "land"]);
+
+    // b landed as a merge of its own commit, which Root never took; that is
+    // not lost work.
+    let out = f.ok(&["prune", "b"]);
+    assert!(out.starts_with("Pruned graft b"), "{out}");
+    f.ok(&["prune", "a"]);
+}
+
+/// A commit made in a landed graft's stale tree is in no other branch, so
+/// prune refuses it too.
+#[test]
+fn prune_refuses_commits_made_in_a_landed_graft() {
+    let f = Fixture::new("", &[("a.txt", "a\n")]);
+    let dir = f.new_graft("late");
+    std::fs::write(dir.join("a.txt"), "a\nlanded\n").unwrap();
+    git(&dir, &["commit", "-qam", "landed"]);
+    f.ok(&["integrate", "late", "--onto", "land"]);
+
+    std::fs::write(dir.join("a.txt"), "a\nlanded\nmore\n").unwrap();
+    git(&dir, &["commit", "-qam", "after landing"]);
+    let err = f.fails(&["prune", "late"]);
+    assert!(err.contains("1 commit made since it landed"), "{err}");
+    assert!(err.contains("--discard"), "{err}");
+
+    f.ok(&["prune", "late", "--force"]);
+    assert!(!dir.exists());
+}
+
+/// The trap after a review round: reopening a landed graft so it holds
+/// uncommitted work, then pruning, must refuse until that work lands or is
+/// discarded explicitly.
+#[test]
+fn prune_after_reopen_is_refused_until_it_lands_again() {
+    let f = Fixture::new("", &[("a.txt", "a\n")]);
+    let dir = f.new_graft("fix");
+    std::fs::write(dir.join("a.txt"), "a\nfirst\n").unwrap();
+    git(&dir, &["commit", "-qam", "first"]);
+    f.ok(&["integrate", "fix", "--onto", "land"]);
+
+    std::fs::write(dir.join("a.txt"), "a\nfirst\nreview\n").unwrap();
+    f.ok(&["reopen", "fix"]);
+    let err = f.fails(&["prune", "fix"]);
+    assert!(err.contains("would lose") && err.contains("a.txt"), "{err}");
+
+    // Landing it commits the edit that was still in the tree, so pruning it
+    // afterwards is allowed with no flag.
+    f.ok(&["integrate", "fix", "--onto", "land"]);
+    let out = f.ok(&["prune", "fix"]);
+    assert!(out.starts_with("Pruned graft fix"), "{out}");
+}
+
+/// `graft queue --prune` can drop the request that recorded a landing. A
+/// landed graft is still judged against what it landed (its own HEAD, which
+/// no landing moves), so a tree holding only that prunes and later edits are
+/// still refused (GRAF-29, ADR 0060).
+#[test]
+fn prune_of_a_landed_graft_whose_queue_request_is_gone() {
+    let f = Fixture::new("", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let clean = f.new_graft("clean");
+    std::fs::write(clean.join("a.txt"), "a\nlanded\n").unwrap();
+    git(&clean, &["commit", "-qam", "landed"]);
+    f.ok(&["integrate", "clean", "--onto", "land"]);
+    let dirty = f.new_graft("dirty");
+    std::fs::write(dirty.join("b.txt"), "b\nlanded\n").unwrap();
+    git(&dirty, &["commit", "-qam", "landed"]);
+    f.ok(&["integrate", "dirty", "--onto", "land"]);
+    f.ok(&["queue", "--prune", "--all"]);
+
+    f.ok(&["prune", "clean"]);
+
+    std::fs::write(dirty.join("b.txt"), "b\nlanded\nlater\n").unwrap();
+    let err = f.fails(&["prune", "dirty"]);
+    assert!(err.contains("has landed") && err.contains("b.txt"), "{err}");
 }

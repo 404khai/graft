@@ -81,7 +81,7 @@ graft ls                  # name, base, state, changed files, unshared disk
 graft status auth         # what changed since the base
 graft diff auth           # as a unified diff; --stat for a summary
 graft diff                # in a graft, its diff; in Root, a summary of every live graft
-graft prune auth          # refuses if work would be lost; --force to discard
+graft prune auth          # refuses if work would be lost; --discard throws it away
 ```
 
 From outside the repository, use `graft exec auth --root /path/to/repo --
@@ -191,6 +191,10 @@ a new graft ([ADR 0052](docs/decisions/0052-reopen-landed-graft.md)).
 Until it is reopened, `graft status b` and `graft ls` say it is landed, and
 the commands that would hand out its working tree refuse it
 ([ADR 0057](docs/decisions/0057-a-landed-graft-is-not-a-workspace.md)).
+Its directory is still there, and an agent that keeps writing in it leaves
+work no commit holds: `graft prune b` names those files and refuses, offering
+`graft reopen b` to land them, until `graft prune b --discard` says to throw
+them away ([ADR 0060](docs/decisions/0060-prune-refuses-work-it-would-discard.md)).
 
 ### Land a graft in one command
 
@@ -247,7 +251,10 @@ object store), because that is what makes `status`, `diff` and `integrate`
 see its changes. It refuses a directory that is Root, is inside Root or
 `$GRAFT_HOME`, nests with another graft, or is a repository unrelated to
 Root, since its commits could not land. `graft prune` on an adopted graft
-removes the record and leaves the directory alone. Inside a confined
+removes the record and leaves the directory alone; when the directory holds
+unlanded work, prune names it first and asks for `--discard`, since
+forgetting the record would drop that work from the queue, radar and
+landing. Inside a confined
 `graft run`, a worktree of Root cannot commit (its git metadata lives in
 Root's `.git`), so commit with `graft exec` or use a directory graft wrote
 its own repository into. See
