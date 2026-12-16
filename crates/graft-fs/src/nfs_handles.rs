@@ -60,6 +60,7 @@ impl NfsHandles {
     }
 
     /// How many inodes have a handle.
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.by_ino.len()
     }
