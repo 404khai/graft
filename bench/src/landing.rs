@@ -381,23 +381,29 @@ fn merge_into_main(land: &Land, spec: &Spec) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Runs one method through both operations `runs` times, recording rows.
+/// Runs one method once — both operations — recording rows for `run_no`.
+///
+/// The caller interleaves rounds of every method and reverses their order on
+/// even rounds: whatever runs second in a round pays for the first one's
+/// footprint, which on a loop-mounted volume is 70-120 ms of a landing. The
+/// earlier shape (every run of one method, then every run of the next) let
+/// that cost fall on whichever method happened to be last.
 ///
 /// # Errors
 ///
 /// Only if the results cannot be written; a failing method is a recorded
 /// row, not an error.
-pub fn run_method(
+pub fn run_round(
     method: &str,
+    run_no: usize,
     graft: &Path,
     fixture_dir: &Path,
     work: &Path,
     spec: &Spec,
-    runs: usize,
     emit: impl FnMut(LandRow) -> anyhow::Result<()>,
 ) -> anyhow::Result<()> {
     let mut emit = emit;
-    for run_no in 1..=runs {
+    {
         let cell = work.join(format!("land-{}-{method}", spec.name));
         let _ = std::fs::remove_dir_all(&cell);
         let prepared = setup(method, graft, fixture_dir, &cell, spec)
@@ -420,7 +426,7 @@ pub fn run_method(
                     })?;
                 }
                 let _ = std::fs::remove_dir_all(&cell);
-                continue;
+                return Ok(());
             }
         };
 
