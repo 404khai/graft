@@ -1469,7 +1469,26 @@ impl GraftRepo {
     ///
     /// Git and I/O errors.
     pub fn changed_paths(&self) -> Result<Vec<PathBuf>> {
-        self.changed_paths_after(None)
+        let index = self
+            .repo
+            .index_or_empty()
+            .map_err(|e| git_err("reading the graft index")(boxed(e)))?;
+        let mut paths = HashSet::new();
+        for path in self.status_paths(None)? {
+            let rela = rel_to_path(path.as_bstr())?;
+            // The status also lists what the index already holds against
+            // HEAD. A path that is in neither the index nor the working tree
+            // is such an entry, already staged, and staging it again would
+            // fail on a pathspec that matches nothing.
+            if std::fs::symlink_metadata(self.workdir.join(&rela)).is_ok()
+                || index.entry_by_path(path.as_bstr()).is_some()
+            {
+                paths.insert(rela);
+            }
+        }
+        let mut paths: Vec<PathBuf> = paths.into_iter().collect();
+        paths.sort();
+        Ok(paths)
     }
 
     /// [`GraftRepo::changed_paths`] plus every tracked path whose inode
