@@ -721,6 +721,9 @@ mod tests {
             String::from_utf8(out.stdout).unwrap()
         };
         git(&["init", "-q", "-b", "main"]);
+        // Into the repository's config too: `commit_paths` runs its own git.
+        git(&["config", "user.name", "Graft Test"]);
+        git(&["config", "user.email", "test@graft.invalid"]);
         std::fs::write(dir.path().join("a.txt"), "one\n").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-qm", "first"]);
