@@ -163,13 +163,16 @@ jobs:
           "$home/.local/bin/graft" --version | grep -Fx "graft $RELEASE"
           "$home/.local/bin/graftd" --version | grep -Fx "graftd $RELEASE"
 
+  # clippy, cargo-deny and docs are toolchain- and platform-independent: the
+  # same pinned Rust and the same locks produce the same answer on either OS.
+  # Their macOS twins only drained the small, heavily contended macOS runner
+  # pool and were cancelled before running a step, blocking merges. They run on
+  # Linux only; platforms are covered by the macOS test, nfs, install and
+  # Homebrew jobs. Job names keep the "(ubuntu-latest)" suffix so existing
+  # required checks stay valid.
   clippy:
-    name: clippy (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: clippy (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
@@ -234,12 +237,8 @@ jobs:
       - run: cargo test --locked -p graft-cli --test e2e integrate -- --test-threads=1
 
   deny:
-    name: cargo-deny (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: cargo-deny (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -250,12 +249,8 @@ jobs:
       - run: cargo deny --locked check
 
   docs:
-    name: docs (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+    name: docs (ubuntu-latest)
+    runs-on: ubuntu-latest
     timeout-minutes: 30
     env:
       RUSTDOCFLAGS: -D warnings

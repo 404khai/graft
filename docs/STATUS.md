@@ -125,7 +125,7 @@ Tests: `prune_refuses_uncommitted_edits_in_a_landed_graft`,
 Status: done (#1)
 
 - [x] `cargo build`, `cargo test`, `cargo clippy -D warnings`, `cargo fmt --check`, `cargo deny check` pass on Linux and macOS in CI.
-  - macOS keeps the checks Linux cannot answer (APFS test suite, NFS backend, `install.sh` under bsdtar, formula audit). Every job now has a `timeout-minutes`, the two release-plumbing macOS jobs run only on `main` and on PRs touching packaging, and `.github/workflows/ci-rescue.yml` reruns a run whose macOS jobs were never given a runner instead of leaving the merge blocked.
+  - Understood on both platforms at the time. macOS keeps the checks Linux cannot answer (APFS test suite, NFS backend, `install.sh` under bsdtar, formula audit). Clippy, `cargo deny check` and the doc build are platform-independent and now run on Linux only: their macOS twins were cancelled unrun on the contended macOS runner pool and blocked merges too. Every job now has a `timeout-minutes`, the two release-plumbing macOS jobs run only on `main` and on PRs touching packaging, and `.github/workflows/ci-rescue.yml` reruns a run whose macOS jobs were never given a runner instead of leaving the merge blocked.
 - [x] `graft doctor` correctly reports reflink support on APFS and btrfs, and its absence on ext4.
   - APFS: supported (clonefile), on the macOS runner and locally.
   - ext4: not supported, on the Ubuntu runner and a loop mount.
