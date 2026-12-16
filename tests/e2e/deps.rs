@@ -41,7 +41,12 @@ impl Fixture {
     }
 
     fn cmd(&self) -> assert_cmd::Command {
-        graft(self.home.path())
+        let mut c = graft(self.home.path());
+        // A CI runner sets `CI` itself, and these tests assert exactly what
+        // graft adds to the environment: start from a caller that said
+        // nothing.
+        c.env_remove("CI");
+        c
     }
 
     fn run(&self, args: &[&str]) -> assert_cmd::Command {

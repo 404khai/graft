@@ -935,6 +935,9 @@ fn integrate_history_appends_dirty_changes_and_gate_failure_lands_nothing() {
 struct Fixture {
     home: tempfile::TempDir,
     repo: tempfile::TempDir,
+    /// Environment every `graft` this fixture runs gets on top of the
+    /// caller's: `None` removes a variable the test runner set.
+    env: Vec<(&'static str, Option<&'static str>)>,
 }
 
 #[test]
@@ -1031,6 +1034,14 @@ fn out(dir: &Path, args: &[&str]) -> String {
 
 impl Fixture {
     fn new(toml: &str, files: &[(&str, &str)]) -> Self {
+        Self::with_env(toml, files, &[])
+    }
+
+    fn with_env(
+        toml: &str,
+        files: &[(&str, &str)],
+        env: &[(&'static str, Option<&'static str>)],
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         let repo = git_repo();
         git(repo.path(), &["config", "user.name", "Graft Test"]);
@@ -1044,7 +1055,11 @@ impl Fixture {
         git(repo.path(), &["add", "-A"]);
         git(repo.path(), &["commit", "-qm", "fixture"]);
         git(repo.path(), &["branch", "land"]);
-        let f = Self { home, repo };
+        let f = Self {
+            home,
+            repo,
+            env: env.to_vec(),
+        };
         f.ok(&["init"]);
         f.ok(&["trust"]);
         f
@@ -1056,6 +1071,12 @@ impl Fixture {
             .env_remove("GRAFT_FS")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
+        for (key, value) in &self.env {
+            match value {
+                Some(value) => c.env(key, value),
+                None => c.env_remove(key),
+            };
+        }
         c
     }
 
@@ -1140,12 +1161,15 @@ fn the_gate_runs_with_the_store_its_dependency_markers_name() {
 #[test]
 fn the_gate_lets_pnpm_reinstall_where_no_one_can_be_asked() {
     let toml = "[integrate]\ntest = 'test \"$CI\" = \"1\"'\nshell = \"sh\"\ntimeout_secs = 60\n";
-    let f = Fixture::new(
+    // A CI runner sets `CI` itself, which is exactly the "already said yes"
+    // case: clear it so this tests what graft adds.
+    let f = Fixture::with_env(
         toml,
         &[(
             "web/node_modules/.modules.yaml",
             "storeDir: /nonexistent/pnpm/store/v10\n",
         )],
+        &[("CI", None)],
     );
     let a = f.new_graft("a");
     std::fs::write(a.join("change.txt"), "x\n").unwrap();

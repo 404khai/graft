@@ -179,7 +179,7 @@ fn pair(line: &str) -> Option<(&str, &str)> {
 
 /// What a run needs in its environment to work with the trees under a
 /// graft's root.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct RunEnv {
     /// Variables to add, after the operator's own environment and before a
     /// blueprint's, which has the last word.
@@ -195,7 +195,19 @@ pub(crate) struct RunEnv {
 /// answer. It decides only the fallback, where pnpm would purge a cloned
 /// tree and needs someone to confirm.
 pub(crate) fn run_env(root: &Path, interactive: bool) -> RunEnv {
-    let trees = scan(root);
+    env_for(
+        &scan(root),
+        interactive,
+        std::env::var_os("CI").is_some(),
+        ["npm_config_store_dir", "pnpm_config_store_dir"]
+            .iter()
+            .any(|key| std::env::var_os(key).is_some()),
+    )
+}
+
+/// [`run_env`] on trees already read, with what the operator's own
+/// environment already says.
+fn env_for(trees: &[Tree], interactive: bool, ci_set: bool, store_set: bool) -> RunEnv {
     let pnpm: Vec<&Tree> = trees
         .iter()
         .filter(|t| t.manager == Some(Manager::Pnpm))
@@ -204,19 +216,20 @@ pub(crate) fn run_env(root: &Path, interactive: bool) -> RunEnv {
         return RunEnv::default();
     }
     if let Some(store) = shared_store(&pnpm) {
+        if store_set {
+            // The operator chose a store on purpose: theirs wins.
+            return RunEnv::default();
+        }
         // pnpm reads configuration from `npm_config_*` and `pnpm_config_*`
-        // alike; both are set so neither spelling loses. A variable the
-        // operator set already wins: they chose a store on purpose.
+        // alike; both are set so neither spelling loses.
         let mut env = RunEnv::default();
         for key in ["npm_config_store_dir", "pnpm_config_store_dir"] {
-            if std::env::var_os(key).is_none() {
-                env.vars
-                    .push((OsString::from(key), store.clone().into_os_string()));
-            }
+            env.vars
+                .push((OsString::from(key), store.clone().into_os_string()));
         }
         return env;
     }
-    if interactive || std::env::var_os("CI").is_some() {
+    if interactive || ci_set {
         // Nothing to say: pnpm can ask, or the operator already said yes.
         return RunEnv::default();
     }
@@ -406,7 +419,7 @@ mod tests {
             "web/node_modules/.modules.yaml",
             &format!("storeDir: {}\n", store.display()),
         );
-        let env = run_env(dir.path(), false);
+        let env = env_for(&scan(dir.path()), false, false, false);
         assert_eq!(
             env.vars,
             vec![
@@ -415,6 +428,11 @@ mod tests {
             ]
         );
         assert!(env.note.is_none());
+        // A store the operator named wins over the marker's.
+        assert_eq!(
+            env_for(&scan(dir.path()), false, false, true),
+            RunEnv::default()
+        );
     }
 
     #[test]
@@ -425,12 +443,20 @@ mod tests {
             "web/node_modules/.modules.yaml",
             "storeDir: /gone\n",
         );
-        let env = run_env(dir.path(), false);
+        let env = env_for(&scan(dir.path()), false, false, false);
         assert_eq!(env.vars, vec![("CI".into(), OsString::from("1"))]);
         assert!(env.note.unwrap().contains("web/node_modules"));
 
-        // With a terminal, pnpm's own prompt is the better answer.
-        assert_eq!(run_env(dir.path(), true).vars, Vec::new());
+        // With a terminal, pnpm's own prompt is the better answer, and an
+        // operator who already set `CI` does not get a second one.
+        assert_eq!(
+            env_for(&scan(dir.path()), true, false, false).vars,
+            Vec::new()
+        );
+        assert_eq!(
+            env_for(&scan(dir.path()), false, true, false).vars,
+            Vec::new()
+        );
     }
 
     #[test]
@@ -457,7 +483,10 @@ mod tests {
     fn npm_and_yarn_trees_need_nothing_in_the_environment() {
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "web/node_modules/.package-lock.json", "{}");
-        assert_eq!(run_env(dir.path(), false).vars, Vec::new());
+        assert_eq!(
+            env_for(&scan(dir.path()), false, false, false).vars,
+            Vec::new()
+        );
     }
 
     #[test]
