@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use graft_root::graft::FileCloner;
+use graft_root::graft::{Cloned, FileCloner};
 
 use crate::sys;
 
@@ -142,16 +142,60 @@ impl ReflinkCloner {
     }
 }
 
-/// Copies `src` to the new file `dst`, never following a symlink at `dst`.
-fn copy_new(src: &Path, dst: &Path) -> io::Result<()> {
-    let mut from = std::fs::File::open(src)?;
+/// Opens `src` for reading without following a symlink at its path.
+fn open_source(src: &Path) -> io::Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
+    opts.open(src)
+}
+
+/// Creates `dst` as a copy of `src` (never following a symlink at `dst`)
+/// and returns it open.
+fn copy_new(src: &Path, dst: &Path) -> io::Result<Cloned> {
+    let from = open_source(src)?;
+    let meta = from.metadata()?;
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, libc::O_NOFOLLOW);
-    let mut to = opts.open(dst)?;
-    io::copy(&mut from, &mut to)?;
-    to.set_permissions(from.metadata()?.permissions())?;
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, mode_bits(&meta));
+    let to = opts.open(dst)?;
+    let copied = sys::copy_range(&from, &to, meta.len())?;
+    if copied != meta.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!("{} shrank while being copied", src.display()),
+        ));
+    }
+    set_mode(&to, &meta)?;
+    Ok(Cloned {
+        dest: to,
+        source: from,
+    })
+}
+
+/// The permission bits to give a copy of a file with `meta`.
+#[cfg(unix)]
+fn mode_bits(meta: &std::fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt as _;
+    meta.permissions().mode() & 0o7777
+}
+
+/// Gives the new file `to` the permissions of `meta`'s file, unless the
+/// umask already let every bit through when it was created.
+fn set_mode(to: &std::fs::File, meta: &std::fs::Metadata) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        let want = mode_bits(meta);
+        if want & !sys::process_umask() != want {
+            to.set_permissions(meta.permissions())?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (to, meta);
     Ok(())
 }
 
@@ -164,12 +208,19 @@ impl FileCloner for ReflinkCloner {
         self.tell();
     }
 
-    fn clone_file(&self, src: &Path, dst: &Path) -> io::Result<()> {
+    fn clone_file(&self, src: &Path, dst: &Path) -> io::Result<Cloned> {
         if !self.copy_only.load(Ordering::Relaxed) {
-            match sys::reflink(src, dst) {
-                Ok(()) => {
+            let source = open_source(src)?;
+            let meta = source.metadata()?;
+            match sys::reflink(src, &source, dst, mode_bits(&meta)) {
+                Ok(created) => {
+                    // FICLONE copies data only, clonefile copies the mode.
+                    set_mode(&created, &meta)?;
                     self.reflinked.fetch_add(1, Ordering::Relaxed);
-                    return Ok(());
+                    return Ok(Cloned {
+                        dest: created,
+                        source,
+                    });
                 }
                 Err(e) if sys::is_unsupported(&e) => {
                     let fs = dst
@@ -181,9 +232,9 @@ impl FileCloner for ReflinkCloner {
                 Err(e) => return Err(e),
             }
         }
-        copy_new(src, dst)?;
+        let cloned = copy_new(src, dst)?;
         self.copied.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        Ok(cloned)
     }
 }
 
@@ -261,37 +312,64 @@ fn walk(src: &Path, dst: &Path, plan: &mut Plan) -> io::Result<()> {
     Ok(())
 }
 
-/// Files per worker below which another thread is not worth starting.
-const FILES_PER_WORKER: usize = 64;
+/// Files per group ceiling, so one huge flat directory still spreads
+/// across workers.
+const FILES_PER_GROUP: usize = 256;
+
+/// Splits `files` (in walk order, which keeps a directory's files
+/// adjacent) into runs of at most [`FILES_PER_GROUP`] that stay inside one
+/// destination directory.
+///
+/// Handing whole directories to a worker is what makes cloning fast on
+/// filesystems that serialize dentry inserts per directory (ext4): threads
+/// sharing a directory contend, and the copy loses most of the parallelism
+/// it was given.
+fn directory_groups(files: &[(PathBuf, PathBuf)]) -> Vec<std::ops::Range<usize>> {
+    let parent = |i: usize| files[i].1.parent().map(Path::to_owned);
+    let mut groups = Vec::new();
+    let mut start = 0;
+    for i in 1..=files.len() {
+        if i == files.len() || i - start >= FILES_PER_GROUP || parent(i) != parent(start) {
+            groups.push(start..i);
+            start = i;
+        }
+    }
+    groups
+}
 
 /// Clones every `(source, destination)` with `cloner` on up to 8 threads,
 /// stopping at the first error.
 fn clone_files(files: &[(PathBuf, PathBuf)], cloner: &dyn FileCloner) -> io::Result<()> {
+    let groups = directory_groups(files);
     let workers = std::thread::available_parallelism()
         .map_or(4, std::num::NonZero::get)
         .min(8)
-        .min(files.len().div_ceil(FILES_PER_WORKER).max(1));
+        .min(groups.len().max(1));
     if workers == 1 {
         return files
             .iter()
-            .try_for_each(|(from, to)| cloner.clone_file(from, to));
+            .try_for_each(|(from, to)| cloner.clone_file(from, to).map(drop));
     }
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let first_error: Mutex<Option<io::Error>> = Mutex::new(None);
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| {
+            let (next, failed, first_error, groups) = (&next, &failed, &first_error, &groups);
+            scope.spawn(move || {
                 while !failed.load(Ordering::Relaxed) {
-                    let Some((from, to)) = files.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    let Some(range) = groups.get(next.fetch_add(1, Ordering::Relaxed)) else {
                         return;
                     };
-                    if let Err(e) = cloner.clone_file(from, to) {
-                        failed.store(true, Ordering::Relaxed);
-                        first_error
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .get_or_insert(e);
+                    let mut stop = false;
+                    for (from, to) in &files[range.clone()] {
+                        if let Err(e) = cloner.clone_file(from, to) {
+                            fail(failed, first_error, e);
+                            stop = true;
+                            break;
+                        }
+                    }
+                    if stop {
                         return;
                     }
                 }
@@ -305,6 +383,15 @@ fn clone_files(files: &[(PathBuf, PathBuf)], cloner: &dyn FileCloner) -> io::Res
         Some(e) => Err(e),
         None => Ok(()),
     }
+}
+
+/// Records the first clone failure so every worker stops.
+fn fail(failed: &AtomicBool, first_error: &Mutex<Option<io::Error>>, e: io::Error) {
+    failed.store(true, Ordering::Relaxed);
+    first_error
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get_or_insert(e);
 }
 
 #[cfg(test)]
@@ -522,11 +609,69 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_clone_reports_the_stat_of_the_file_it_created() {
+        use std::os::unix::fs::MetadataExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::write(&src, b"contents").unwrap();
+        let dst = dir.path().join("dst");
+        let cloner = ReflinkCloner::copy_only("test");
+        let made = cloner.clone_file(&src, &dst).unwrap();
+        let made_dest = made.dest.metadata().unwrap();
+        assert_eq!(
+            made_dest.len(),
+            8,
+            "the reported descriptor is the new file"
+        );
+        assert_eq!(
+            made_dest.ino(),
+            std::fs::metadata(&dst).unwrap().ino(),
+            "and it is the file at the destination path"
+        );
+        assert_eq!(
+            made.source.metadata().unwrap().ino(),
+            std::fs::metadata(&src).unwrap().ino(),
+            "the source descriptor is the file that was cloned"
+        );
+    }
+
+    #[test]
+    fn a_copy_keeps_a_permission_the_umask_would_have_cleared() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::write(&src, b"secret").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let dst = dir.path().join("dst");
+        let cloner = ReflinkCloner::copy_only("test");
+        cloner.clone_file(&src, &dst).unwrap();
+        let mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the copy is as private as its source");
+    }
+
+    #[test]
+    fn groups_stay_inside_one_directory() {
+        let files: Vec<(PathBuf, PathBuf)> = ["a/1", "a/2", "b/3", "c/d/4", "top"]
+            .iter()
+            .map(|p| (PathBuf::from(p), PathBuf::from(p)))
+            .collect();
+        let groups = directory_groups(&files);
+        assert_eq!(
+            groups.iter().map(std::ops::Range::len).sum::<usize>(),
+            files.len()
+        );
+        for group in &groups {
+            let first = files[group.start].1.parent();
+            assert!(group.clone().all(|i| files[i].1.parent() == first));
+        }
+    }
+
     /// Fails on one file; every worker stops and the error is returned.
     struct FailsOn(PathBuf, AtomicU64);
 
     impl FileCloner for FailsOn {
-        fn clone_file(&self, src: &Path, dst: &Path) -> io::Result<()> {
+        fn clone_file(&self, src: &Path, dst: &Path) -> io::Result<Cloned> {
             self.1.fetch_add(1, Ordering::Relaxed);
             if src == self.0 {
                 return Err(io::Error::other("injected"));

@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use graft_core::{CommitId, GraftName};
-use graft_root::graft::{FileCloner, GraftRepo, branch_name, create_worktree, exclude_paths};
+use graft_root::graft::{
+    Cloned, FileCloner, GraftRepo, branch_name, create_worktree, exclude_paths,
+};
 use graft_root::worktree::{BranchOutcome, BranchPolicy, Layout, prepare_virtual_git};
 use graft_root::{Repo, RootError};
 
@@ -39,11 +41,15 @@ fn git(dir: &Path, args: &[&str]) -> String {
 struct Copier;
 
 impl FileCloner for Copier {
-    fn clone_file(&self, src: &Path, dst: &Path) -> std::io::Result<()> {
+    fn clone_file(&self, src: &Path, dst: &Path) -> std::io::Result<Cloned> {
         if dst.exists() {
             return Err(std::io::ErrorKind::AlreadyExists.into());
         }
-        std::fs::copy(src, dst).map(|_| ())
+        std::fs::copy(src, dst)?;
+        Ok(Cloned {
+            dest: std::fs::File::open(dst)?,
+            source: std::fs::File::open(src)?,
+        })
     }
 }
 

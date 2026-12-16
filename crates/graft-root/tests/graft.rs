@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use graft_core::{CommitId, GraftId, GraftName};
 use graft_root::graft::{
-    ChangeKind, FileCloner, GraftRepo, branch_name, create_worktree, unified_diff,
+    ChangeKind, Cloned, FileCloner, GraftRepo, branch_name, create_worktree, unified_diff,
 };
 use graft_root::{Repo, RootError};
 
@@ -43,13 +43,16 @@ impl FileCloner for CountingCopier {
         self.1.lock().unwrap().push((files, bytes));
     }
 
-    fn clone_file(&self, src: &Path, dst: &Path) -> std::io::Result<()> {
+    fn clone_file(&self, src: &Path, dst: &Path) -> std::io::Result<Cloned> {
         if dst.exists() {
             return Err(std::io::ErrorKind::AlreadyExists.into());
         }
         std::fs::copy(src, dst)?;
         self.0.fetch_add(1, Ordering::Relaxed);
-        Ok(())
+        Ok(Cloned {
+            dest: std::fs::File::open(dst)?,
+            source: std::fs::File::open(src)?,
+        })
     }
 }
 

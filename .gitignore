@@ -10,3 +10,4 @@
 # wrangler state for the telemetry collector
 telemetry/collector/.wrangler/
 telemetry/collector/node_modules/
+__pycache__/
