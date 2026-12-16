@@ -339,6 +339,11 @@ fn set_schema_version(dir: &Path, version: u32) {
 /// keeping the Root record it has now, and records `written_by` as the graft
 /// that wrote it.
 fn rebuild_database_at(dir: &Path, version: u32, written_by: &str) {
+    assert_eq!(
+        u32::try_from(MIGRATIONS.len()).unwrap(),
+        graft_store::SCHEMA_VERSION,
+        "add every new migration here"
+    );
     let db = dir.join("graft.db");
     let row: (String, Vec<u8>, String) = {
         let conn = rusqlite::Connection::open(&db).unwrap();
