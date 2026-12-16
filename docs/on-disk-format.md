@@ -1,6 +1,6 @@
 # On-disk format
 
-**Format version: 23** (metadata schema v12)
+**Format version: 24** (metadata schema v12)
 
 This file describes everything Graft persists. Any change to a structure
 below bumps the format version, adds a migration, and updates this file in
@@ -62,6 +62,7 @@ $GRAFT_HOME/
         │                       bay being replaced), removed when done
         ├── integrate.lock      OS file lock held while the queue is worked
         ├── copy-fallback       (v19) the reason `graft new` last warned
+        ├── written-by          (v23) the graft that last opened this Root
                                 about copying instead of reflinking; it
                                 warns again only for another reason
                                 (`fs.copy_warning`)
@@ -127,6 +128,7 @@ registered from keeps every file, and so do its `refs/graft/*` pins
 | 21 | Schema v11: `grafts.workdir`, the directory an adopted graft lives in (ADR 0051); a graft with no `workdir` keeps its working tree under `mounts/` | Schema v10 → v11 runs automatically on open; one nullable column added |
 | 22 | `integrate/landing-bay/` and its `GRAFT_BAY` state file: the checkout landings reuse instead of making one per request (ADR 0063); landings no longer create `refs/graft/integrating/<graft-id>` in Root | None: additive and transient; an older binary sees an extra directory under `integrate/` and ignores it, and a bay it finds is reset by the newer one |
 | 23 | Schema v12: `grafts.base_ref`, the ref a graft was based on, and `new.from` in `config.toml` (ADR 0073) | Schema v11 → v12 runs automatically on open; one nullable column added, so grafts from earlier formats simply have no recorded ref |
+| 24 | Adds `written-by` (UTF-8 text, the graft version that last opened the Root) to each Root's directory (ADR 0079) | None: additive; a Root without the file shows "no writing graft recorded" until the next command opens it, and older binaries ignore it |
 
 ## `config.toml`
 
@@ -207,6 +209,35 @@ must never be edited.
 | --- | --- | --- |
 | 1 | `v1.sql` | `roots`, `grafts`, `op_log` |
 | 2 | `v2.sql` | `layers`, `layer_refs`, `trusted_commands` |
+
+A database with a newer version than the running Graft is refused with the
+version it found, the graft recorded as having written it (see below), and
+the instruction to upgrade; it is never downgraded or edited.
+
+### `written-by`
+
+`$GRAFT_HOME/roots/<root-id>/written-by`, next to `graft.db`. UTF-8 text,
+mode 0600, one `key=value` per line:
+
+```text
+version=0.3.0
+schema=11
+opened=2026-12-16T10:30:00.000Z
+```
+
+The graft that last opened the Root writes it, and rewrites it only when the
+version or the schema changed. It is a sidecar rather than a column so that
+recording it can never make a Root unreadable to an older graft, and it is
+never load-bearing: a missing or malformed file only means `graft doctor`
+says "no writing graft recorded".
+
+`schema` is the schema version that graft left behind, so the pair answers
+both questions at once: which graft wrote this Root, and can this binary
+open it. `graft doctor` compares every Root's schema with its own and says
+what that means — current, older (the next command that opens it migrates
+it, and migrations are one-way) or newer (this binary cannot open it);
+`graft doctor --json` carries the same facts as `roots[].standing` and
+`roots[].written_by`. The command that migrates a Root says so on stderr.
 
 ### `roots`
 

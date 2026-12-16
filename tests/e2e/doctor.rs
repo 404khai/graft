@@ -303,3 +303,226 @@ fn report_can_be_written_to_a_chosen_file() {
         serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert_eq!(b["roots"], serde_json::json!([]));
 }
+
+/// The database migrations an older graft would have run, in order.
+const MIGRATIONS: [&str; 11] = [
+    include_str!("../../crates/graft-store/src/schema/v1.sql"),
+    include_str!("../../crates/graft-store/src/schema/v2.sql"),
+    include_str!("../../crates/graft-store/src/schema/v3.sql"),
+    include_str!("../../crates/graft-store/src/schema/v4.sql"),
+    include_str!("../../crates/graft-store/src/schema/v5.sql"),
+    include_str!("../../crates/graft-store/src/schema/v6.sql"),
+    include_str!("../../crates/graft-store/src/schema/v7.sql"),
+    include_str!("../../crates/graft-store/src/schema/v8.sql"),
+    include_str!("../../crates/graft-store/src/schema/v9.sql"),
+    include_str!("../../crates/graft-store/src/schema/v10.sql"),
+    include_str!("../../crates/graft-store/src/schema/v11.sql"),
+];
+
+/// The Root's directory under `$GRAFT_HOME`.
+fn root_dir(home: &Path) -> std::path::PathBuf {
+    std::fs::read_dir(home.join("roots"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.join("graft.db").is_file())
+        .unwrap()
+}
+
+/// Sets a database's schema version without touching its tables.
+fn set_schema_version(dir: &Path, version: u32) {
+    let conn = rusqlite::Connection::open(dir.join("graft.db")).unwrap();
+    conn.pragma_update(None, "user_version", version).unwrap();
+}
+
+/// Rebuilds the Root's database exactly as a graft at `version` left it,
+/// keeping the Root record it has now, and records `written_by` as the graft
+/// that wrote it.
+fn rebuild_database_at(dir: &Path, version: u32, written_by: &str) {
+    let db = dir.join("graft.db");
+    let row: (String, Vec<u8>, String) = {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.query_row("SELECT root_id, path, first_commit FROM roots", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .unwrap()
+    };
+    for suffix in ["graft.db", "graft.db-wal", "graft.db-shm"] {
+        let _ = std::fs::remove_file(dir.join(suffix));
+    }
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    for sql in &MIGRATIONS[..version as usize] {
+        conn.execute_batch(sql).unwrap();
+    }
+    conn.pragma_update(None, "user_version", version).unwrap();
+    conn.execute(
+        "INSERT INTO roots VALUES (1, ?1, ?2, ?3, 42)",
+        (&row.0, &row.1, &row.2),
+    )
+    .unwrap();
+    drop(conn);
+    std::fs::write(
+        dir.join("written-by"),
+        format!("version={written_by}\nschema={version}\nopened=2026-12-15T09:00:00.000Z\n"),
+    )
+    .unwrap();
+}
+
+fn doctor_json(home: &Path, repo: &Path) -> serde_json::Value {
+    let out = graft(home)
+        .args(["doctor", "--json"])
+        .arg(repo)
+        .assert()
+        .get_output()
+        .stdout
+        .clone();
+    serde_json::from_slice(&out).unwrap()
+}
+
+#[test]
+fn reports_the_schema_of_each_root_and_who_wrote_it() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = crate::git_repo();
+    graft(home.path())
+        .arg("init")
+        .arg(repo.path())
+        .assert()
+        .success();
+
+    let stdout = doctor_stdout(home.path(), repo.path());
+    let expected = format!(
+        "schema v{}, current (written by graft {}",
+        graft_store::SCHEMA_VERSION,
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(line(&stdout, "root ").contains(&expected), "{stdout}");
+
+    let json = doctor_json(home.path(), repo.path());
+    assert_eq!(json["healthy"], true);
+    let roots = json["roots"].as_array().unwrap();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0]["standing"], "current");
+    assert_eq!(roots[0]["schema_version"], graft_store::SCHEMA_VERSION);
+    assert_eq!(
+        roots[0]["supported_schema_version"],
+        graft_store::SCHEMA_VERSION
+    );
+    assert_eq!(roots[0]["written_by"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        roots[0]["path"],
+        repo.path().canonicalize().unwrap().display().to_string()
+    );
+}
+
+#[test]
+fn reports_a_root_written_by_an_older_graft_without_migrating_it() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = crate::git_repo();
+    graft(home.path())
+        .arg("init")
+        .arg(repo.path())
+        .assert()
+        .success();
+    let dir = root_dir(home.path());
+    rebuild_database_at(&dir, 10, "0.2.1");
+
+    let stdout = doctor_stdout(home.path(), repo.path());
+    let root = line(&stdout, "root ");
+    assert!(root.contains("schema v10"), "{stdout}");
+    assert!(root.contains("older than this graft's"), "{stdout}");
+    assert!(root.contains("migrates it, one way"), "{stdout}");
+    assert!(
+        root.contains("graft 0.2.1 will no longer be able to open it"),
+        "{stdout}"
+    );
+
+    let json = doctor_json(home.path(), repo.path());
+    assert_eq!(json["healthy"], true, "an older Root still opens");
+    assert_eq!(json["roots"][0]["standing"], "older");
+    assert_eq!(json["roots"][0]["written_by"], "0.2.1");
+
+    // Doctor said the next command migrates it, and doctor itself did not.
+    let conn = rusqlite::Connection::open(dir.join("graft.db")).unwrap();
+    let version: u32 = conn
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 10, "doctor must not migrate the Root it reports");
+}
+
+#[test]
+fn the_first_command_that_opens_an_older_root_says_it_migrated_it() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = crate::git_repo();
+    graft(home.path())
+        .arg("init")
+        .arg(repo.path())
+        .assert()
+        .success();
+    let dir = root_dir(home.path());
+    rebuild_database_at(&dir, 10, "0.2.1");
+
+    graft(home.path())
+        .arg("root")
+        .current_dir(repo.path())
+        .assert()
+        .success()
+        .stderr(
+            predicate::str::contains("upgraded the Root")
+                .and(predicate::str::contains("one-way"))
+                .and(predicate::str::contains("graft 0.2.1 (which wrote it)")),
+        );
+
+    let stdout = doctor_stdout(home.path(), repo.path());
+    assert!(line(&stdout, "root ").contains("current"), "{stdout}");
+    let json = doctor_json(home.path(), repo.path());
+    assert_eq!(json["roots"][0]["standing"], "current");
+    assert_eq!(json["roots"][0]["written_by"], env!("CARGO_PKG_VERSION"));
+}
+
+#[test]
+fn reports_a_root_written_by_a_newer_graft_and_refuses_to_open_it() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = crate::git_repo();
+    graft(home.path())
+        .arg("init")
+        .arg(repo.path())
+        .assert()
+        .success();
+    let dir = root_dir(home.path());
+    let newer = graft_store::SCHEMA_VERSION + 1;
+    rebuild_database_at(&dir, graft_store::SCHEMA_VERSION, "0.4.0");
+    set_schema_version(&dir, newer);
+
+    // Doctor names it, does not migrate it, and calls it a problem: Graft
+    // cannot open the Root it was asked about.
+    let out = graft(home.path())
+        .args(["doctor"])
+        .arg(repo.path())
+        .assert()
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
+    let stdout = String::from_utf8(out).unwrap();
+    let root = line(&stdout, "root ");
+    assert!(root.contains(&format!("schema v{newer}")), "{stdout}");
+    assert!(root.contains("newer than this graft's"), "{stdout}");
+    assert!(root.contains("upgrade graft"), "{stdout}");
+
+    let json = doctor_json(home.path(), repo.path());
+    assert_eq!(json["healthy"], false);
+    assert_eq!(json["roots"][0]["standing"], "newer");
+    assert_eq!(json["roots"][0]["written_by"], "0.4.0");
+    assert_eq!(json["roots"][0]["schema_version"], newer);
+
+    // The refusal says why instead of "not registered", which would send the
+    // user to `graft init` and a second Root.
+    graft(home.path())
+        .arg("root")
+        .arg(repo.path())
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!("has schema v{newer}")))
+        .stderr(predicate::str::contains("upgrade graft"))
+        .stderr(predicate::str::contains("not registered as a Root").not());
+}

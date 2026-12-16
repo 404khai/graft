@@ -32,8 +32,11 @@ pub enum StoreError {
 
     /// The database was written by a newer Graft.
     #[error(
-        "database {} has schema v{found}, but this graft supports up to v{supported}; upgrade graft",
-        path.display()
+        "database {} has schema v{found}{}, but this graft ({version}) reads up to v{supported}; \
+         migrations are one-way, so upgrade graft to open this Root",
+        path.display(),
+        written_by.as_ref().map(|w| format!(", written by graft {w}")).unwrap_or_default(),
+        version = env!("CARGO_PKG_VERSION"),
     )]
     SchemaTooNew {
         /// The database file.
@@ -42,6 +45,8 @@ pub enum StoreError {
         found: u32,
         /// The newest version this build understands.
         supported: u32,
+        /// The graft version recorded as last opening the Root, if any.
+        written_by: Option<String>,
     },
 
     /// The database exists but has no Root registered in it.

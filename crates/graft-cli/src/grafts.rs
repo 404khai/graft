@@ -222,6 +222,7 @@ pub(crate) fn open(env: &Environment) -> anyhow::Result<Ctx> {
 pub(crate) fn open_at(env: &Environment, start: &Path) -> anyhow::Result<Ctx> {
     let home = env.require_home()?;
     let located = locate(home, start)?;
+    crate::schema_note::migrated(&located.store);
     Ok(Ctx::new(home, located))
 }
 

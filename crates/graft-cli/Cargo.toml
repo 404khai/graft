@@ -41,6 +41,8 @@ ureq.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true
+# End-to-end tests build a Root database as an older or newer graft left it.
+rusqlite.workspace = true
 predicates.workspace = true
 tempfile.workspace = true
 

@@ -223,6 +223,7 @@ pub(crate) fn show(args: &RootArgs, env: &Environment) -> anyhow::Result<Output>
         repo,
         ..
     } = registry::locate(home, start)?;
+    crate::schema_note::migrated(&store);
 
     let (head, branch, head_text) = match (repo.head_commit(), repo.head_ref()) {
         (Ok(commit), Ok(Some(name))) => {

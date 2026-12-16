@@ -246,6 +246,14 @@ fn inspect(args: &Args, env: &Environment) -> (Report, bool) {
         }
     }
 
+    let unreadable_target = match &env.home {
+        Ok(home) => report_roots(&mut out, home, target.as_ref().map(|t| t.top.as_path())),
+        Err(_) => false,
+    };
+    if unreadable_target {
+        healthy = false;
+    }
+
     out.row("fuse", "fuse", describe(&graft_fs::fuse_availability()));
     let backing = if graft_fs::backing_enabled() {
         "root's working tree, when the file hashes to its blob (GRAFT_FS_BACKING=off disables)"
@@ -274,6 +282,109 @@ fn report_deps(out: &mut Report, top: &Path) {
     out.row("deps", "deps", crate::deps::describe(&trees, top));
     out.fields
         .insert("dependency_trees".to_owned(), crate::deps::json(&trees));
+}
+
+/// What every Root's database says about its schema, read without opening
+/// (and so without migrating) any of them. Returns whether the Root of the
+/// repository doctor was asked about is one this graft cannot open, which is
+/// a problem that stops Graft working there.
+fn report_roots(out: &mut Report, home: &GraftHome, target: Option<&Path>) -> bool {
+    let supported = graft_store::SCHEMA_VERSION;
+    let roots = match graft_store::inspect_roots(home) {
+        Ok(roots) => roots,
+        Err(e) => {
+            out.row("roots", "roots", format_args!("error: {e}"));
+            return false;
+        }
+    };
+    let _ = writeln!(
+        out.text,
+        "{:<14}{}",
+        "roots",
+        match roots.len() {
+            0 => "none registered; run `graft init` in a repository".to_owned(),
+            1 => format!("1 registered; this graft writes schema v{supported}"),
+            n => format!("{n} registered; this graft writes schema v{supported}"),
+        }
+    );
+    let mut fields = Vec::new();
+    let mut broken_target = false;
+    for root in &roots {
+        // The Root doctor was asked about, or one under the directory it was
+        // pointed at: either way, Graft cannot work on what was asked about.
+        let is_target = target.is_some_and(|target| {
+            root.path
+                .as_deref()
+                .is_some_and(|path| path.starts_with(target))
+        });
+        let _ = writeln!(out.text, "  root        {}", describe_root(root, supported));
+        let readable = matches!(
+            root.standing(),
+            Some(graft_store::Standing::Current | graft_store::Standing::Older)
+        );
+        if is_target && !readable {
+            broken_target = true;
+        }
+        fields.push(serde_json::json!({
+            "id": root.id.map(|id| id.to_string()),
+            "path": root.path.as_ref().map(|p| p.display().to_string()),
+            "schema_version": root.found,
+            "supported_schema_version": supported,
+            "standing": crate::diagnostics::standing(root.found),
+            "written_by": root.written_by(),
+            "written_at": root.writer.as_ref().and_then(|w| w.opened.clone()),
+            "error": root.error,
+            "database": root.database().display().to_string(),
+        }));
+    }
+    out.fields.insert("roots".to_owned(), fields.into());
+    broken_target
+}
+
+/// One Root's line, and how its schema compares with this graft.
+fn describe_root(root: &graft_store::RootSchema, supported: u32) -> String {
+    let name = root.path.as_ref().map_or_else(
+        || root.dir.display().to_string(),
+        |p| p.display().to_string(),
+    );
+    let writer = match root.written_by() {
+        Some(version) => format!("written by graft {version}"),
+        None => "no writing graft recorded".to_owned(),
+    };
+    let writer = match root.writer.as_ref().and_then(|w| w.opened.as_deref()) {
+        Some(opened) => format!("{writer}, last opened {opened}"),
+        None => writer,
+    };
+    match root.standing() {
+        Some(graft_store::Standing::Current) => {
+            format!("{name}: schema v{supported}, current ({writer})")
+        }
+        Some(graft_store::Standing::Older) => {
+            let found = root.found.unwrap_or_default();
+            let loses = match root.written_by() {
+                Some(v) if v != env!("CARGO_PKG_VERSION") => {
+                    format!("graft {v} will no longer be able to open it")
+                }
+                _ => "older grafts will no longer be able to open it".to_owned(),
+            };
+            format!(
+                "{name}: schema v{found}, older than this graft's v{supported}; the next command \
+                 that opens it migrates it, one way ({loses}): {writer}"
+            )
+        }
+        Some(graft_store::Standing::Newer) => {
+            let found = root.found.unwrap_or_default();
+            format!(
+                "{name}: schema v{found}, newer than this graft's v{supported}; this graft cannot \
+                 open it ({writer}); upgrade graft"
+            )
+        }
+        None => format!(
+            "{name}: cannot read {}: {}",
+            root.database().display(),
+            root.error.as_deref().unwrap_or("unknown error")
+        ),
+    }
 }
 
 fn report_fs(out: &mut Report, key: &str, path: &Path) -> Option<FsType> {

@@ -29,6 +29,7 @@ mod reflink_rings;
 mod rings;
 mod root;
 mod run;
+mod schema_note;
 mod shell;
 mod sidecars;
 mod stats;

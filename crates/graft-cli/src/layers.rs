@@ -511,6 +511,7 @@ pub(crate) struct TrustArgs {
 pub(crate) fn trust(args: &TrustArgs, env: &Environment) -> anyhow::Result<Output> {
     let home = env.require_home()?;
     let mut located = graft_store::registry::locate(home, env.start())?;
+    crate::schema_note::migrated(&located.store);
     let rev = args.from.as_deref().unwrap_or("HEAD");
     let base = located.repo.resolve_commit(rev)?;
     let Some(specs) = layers_at(&located.repo, &base)? else {
@@ -602,6 +603,7 @@ pub(crate) struct GcArgs {
 pub(crate) fn gc(args: &GcArgs, env: &Environment) -> anyhow::Result<Output> {
     let home = env.require_home()?;
     let mut located = graft_store::registry::locate(home, env.start())?;
+    crate::schema_note::migrated(&located.store);
     let cache = LayerCache::new(home.root_dir(&located.record.id).join("layers"));
     let store = &mut located.store;
 
