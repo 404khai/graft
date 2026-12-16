@@ -755,29 +755,169 @@ fn commit_pending(
     // A graft with uncommitted changes gets one final commit even when
     // those changes end up identical to what already merged (docs/mcp.md):
     // the commit is the record of the operation.
-    let staged = time("integrate: stage", || {
-        stage_changes(dir, pending.before_gate)
+    let head: graft_core::CommitId = git(dir, &["rev-parse", "HEAD"])?.parse()?;
+    // What the landing's tree must hold is `HEAD` with this checkout's state
+    // applied, so the comparison is against `HEAD` and not against the index:
+    // a path the index already has staged against `HEAD` is part of the
+    // change even when the working tree matches the index.
+    let changed = time("integrate: stage", || -> anyhow::Result<Vec<PathBuf>> {
+        let repo = GraftRepo::open(dir)?;
+        let mut changed: Vec<PathBuf> = repo
+            .changes_since(&head)?
+            .into_iter()
+            .map(|c| c.path)
+            .collect();
+        changed.extend(repo.touched_since(pending.before_gate)?);
+        changed.sort();
+        changed.dedup();
+        Ok(changed)
     })?;
-    let commit = if staged || pending.squash || !pending.diffs.is_empty() {
-        time("integrate: commit", || {
-            git(
-                dir,
-                &[
-                    "commit",
-                    "--allow-empty",
-                    "-q",
-                    "-F",
-                    &message.display().to_string(),
-                ],
-            )
-        })?;
-        Some(git(dir, &["rev-parse", "HEAD"])?)
-    } else {
+    let commit = if changed.is_empty() && !pending.squash && pending.diffs.is_empty() {
         None
+    } else {
+        time("integrate: commit", || {
+            commit_landing(dir, &changed, &message)
+        })?
     };
     Ok((message, commit))
 }
 
+/// Commits what the checkout holds over its `HEAD`: the changed paths as
+/// blobs, the tree those blobs make, and one commit over `HEAD`.
+///
+/// Staging the way `git add` does it rehashes the whole index whenever its
+/// entries fall in the index's own second, which every file of a fresh bay
+/// does — 300 ms on the 10 000-file fixture for a landing that touches two
+/// files. Writing the change as blobs and a tree costs only the files that
+/// changed, applies the same clean filters through
+/// [`graft_root::Repo::tree_with_edits`], and leaves one process
+/// (`commit-tree`) where there were two.
+///
+/// Returns the new commit, or `None` when the message is empty and nothing
+/// changed... (never: an empty change still gets its commit, which is the
+/// record of the operation).
+fn commit_landing(
+    dir: &Path,
+    changed: &[PathBuf],
+    message: &Path,
+) -> anyhow::Result<Option<String>> {
+    let head = git(dir, &["rev-parse", "HEAD"])?;
+    let tree = if changed.is_empty() {
+        git(dir, &["rev-parse", &format!("{head}^{{tree}}")])?
+    } else {
+        let edits = time("integrate: commit edits", || {
+            working_tree_edits(dir, changed)
+        })?;
+        let repo = graft_root::Repo::discover(dir)?;
+        let base: graft_core::CommitId = head.parse()?;
+        time("integrate: commit tree", || {
+            repo.tree_with_edits(&base, &edits)
+        })?
+    };
+    let new = time("integrate: commit tree-object", || {
+        git(
+            dir,
+            &[
+                "commit-tree",
+                tree.as_str(),
+                "-p",
+                head.as_str(),
+                "-F",
+                &message.display().to_string(),
+            ],
+        )
+    })?;
+    // `commit-tree` writes the commit without touching a ref or the index:
+    // the bay's HEAD has to follow it, or a queue's next landing builds on the
+    // commit before this one, and its index has to hold the new tree, or the
+    // checkout reads as dirty to anything that compares the two.
+    time("integrate: commit reset", || {
+        git(dir, &["update-ref", "HEAD", new.as_str(), head.as_str()])
+    })?;
+    Ok(Some(new))
+}
+
+/// The change in `dir`'s working tree for `paths`, as edits to its `HEAD`
+/// tree: each path's content as it is on disk, its mode, or its removal.
+///
+/// A path the index holds as a file may now be a directory (a gate that
+/// unpacks an archive over it); its files are added and the file removed.
+fn working_tree_edits(dir: &Path, paths: &[PathBuf]) -> anyhow::Result<Vec<graft_root::TreeEdit>> {
+    let mut edits = Vec::with_capacity(paths.len());
+    for rela in paths {
+        let full = dir.join(rela);
+        let Ok(meta) = std::fs::symlink_metadata(&full) else {
+            edits.push(graft_root::TreeEdit {
+                path: rela.clone(),
+                content: None,
+                mode: 0,
+            });
+            continue;
+        };
+        if meta.is_dir() {
+            edits.push(graft_root::TreeEdit {
+                path: rela.clone(),
+                content: None,
+                mode: 0,
+            });
+            let mut stack = vec![rela.clone()];
+            while let Some(base) = stack.pop() {
+                for entry in std::fs::read_dir(dir.join(&base))
+                    .with_context(|| format!("reading {}", dir.join(&base).display()))?
+                {
+                    let entry = entry?;
+                    let path = base.join(entry.file_name());
+                    let meta = std::fs::symlink_metadata(dir.join(&path))?;
+                    if meta.is_dir() {
+                        stack.push(path);
+                        continue;
+                    }
+                    edits.push(edit_of(dir, path, &meta)?);
+                }
+            }
+            continue;
+        }
+        edits.push(edit_of(dir, rela.clone(), &meta)?);
+    }
+    // A path that turns into a directory, or the reverse, edits both it and
+    // one below it: sorting puts the removal before what replaces it.
+    edits.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(edits)
+}
+
+fn edit_of(
+    dir: &Path,
+    path: PathBuf,
+    meta: &std::fs::Metadata,
+) -> anyhow::Result<graft_root::TreeEdit> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let full = dir.join(&path);
+    if meta.is_symlink() {
+        let target = std::fs::read_link(&full)
+            .with_context(|| format!("reading the link {}", full.display()))?;
+        return Ok(graft_root::TreeEdit {
+            path,
+            content: Some(target.as_os_str().as_bytes().to_vec()),
+            mode: 0o120_000,
+        });
+    }
+    let content = std::fs::read(&full).with_context(|| format!("reading {}", full.display()))?;
+    let mode = if meta.permissions().mode() & 0o111 != 0 {
+        0o100_755
+    } else {
+        0o100_644
+    };
+    Ok(graft_root::TreeEdit {
+        path,
+        content: Some(content),
+        mode,
+    })
+}
+
+// Kept from the `git add` staging path (#129): the landing no longer stages
+// that way, but the functions stay until the tree-edit path has a release of
+// evidence behind it, so a revert of #128 leaves #129's fix in place.
+#[allow(dead_code)]
 /// Stages everything in `dir` and says whether the index now differs from
 /// `HEAD`.
 ///
@@ -838,6 +978,10 @@ fn stage_changes(dir: &Path, before_gate: &ChangeTimes) -> anyhow::Result<bool> 
     }
 }
 
+// Kept from the `git add` staging path (#129): the landing no longer stages
+// that way, but the functions stay until the tree-edit path has a release of
+// evidence behind it, so a revert of #128 leaves #129's fix in place.
+#[allow(dead_code)]
 /// Drops the index's cached stat data for the changed paths that still exist,
 /// so that `git add` has nothing to compare and hashes them.
 ///
