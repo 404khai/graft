@@ -1,4 +1,4 @@
-//! `graft ref`, `graft compare` and `graft diff --against` (ADR 0073).
+//! `graft ref`, `graft compare` and `graft diff --against` (ADR 0081).
 //!
 //! Creating a ref graft, comparing against it and reading it need a virtual
 //! filesystem: Linux with `--features fuse-tests` and `GRAFT_TEST_FUSE=1`,

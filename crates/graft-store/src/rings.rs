@@ -118,8 +118,8 @@ impl Store {
         let now = Timestamp::now().as_millis();
         let tx = self.begin()?;
         let inserted = tx.execute(
-            "INSERT INTO grafts (graft_id, name, base_commit, state, created_at, updated_at, backend, budded_from)
-             SELECT ?2, ?3, base_commit, 'created', ?4, ?4, backend, graft_id
+            "INSERT INTO grafts (graft_id, name, base_commit, state, created_at, updated_at, backend, budded_from, base_ref)
+             SELECT ?2, ?3, base_commit, 'created', ?4, ?4, backend, graft_id, base_ref
              FROM grafts WHERE graft_id = ?1",
             params![sid, gid, name.as_str(), now],
         );

@@ -237,7 +237,7 @@ impl VirtualBackend {
             };
             let view = if spec.read_only {
                 // A ref graft: no journal, so every write the mount receives
-                // is refused with EROFS (ADR 0073). Its `.git` is still
+                // is refused with EROFS (ADR 0081). Its `.git` is still
                 // built once, under the graft's own directory, and then
                 // served read-only.
                 let git = registered.is_none().then(|| (dir.join("git"), git_init));

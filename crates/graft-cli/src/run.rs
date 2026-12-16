@@ -526,7 +526,7 @@ pub(crate) fn sandbox_writes(
 
 /// What one confined run gets beyond its graft: extra writable paths, a
 /// scratch home, and whether its output is captured instead of passed
-/// through (`graft compare` reads both sides' output, ADR 0073).
+/// through (`graft compare` reads both sides' output, ADR 0081).
 #[derive(Clone, Copy)]
 pub(crate) struct Confinement<'a> {
     /// Paths the command may write in addition to its graft.

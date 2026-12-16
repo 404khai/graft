@@ -176,3 +176,82 @@ fn clones_at_different_paths_get_different_root_ids() {
     assert_eq!(first_a, first_b);
     assert_ne!(a, b);
 }
+
+/// A clone of a bare `origin`, on `main`, with a `feat/x` branch that
+/// `main` has left three commits behind (ADR 0073 fixtures).
+fn clone_with_origin(dir: &Path) -> std::path::PathBuf {
+    git(dir, &["init", "-q", "-b", "main", "seed"]);
+    let seed = dir.join("seed");
+    commit(&seed, "a.txt", "init");
+    git(&seed, &["checkout", "-q", "-b", "feat/x"]);
+    commit(&seed, "b.txt", "feat");
+    git(&seed, &["checkout", "-q", "main"]);
+    for n in 0..3 {
+        commit(&seed, "a.txt", &format!("main {n}"));
+    }
+    git(dir, &["clone", "-q", "--bare", "seed", "origin.git"]);
+    git(dir, &["clone", "-q", "origin.git", "work"]);
+    dir.join("work")
+}
+
+#[test]
+fn default_branch_is_what_the_remote_head_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = clone_with_origin(dir.path());
+    let repo = Repo::discover(&work).unwrap();
+    let default = repo.default_branch().unwrap().unwrap();
+    assert_eq!(default.name, "origin/main");
+    let tip = git(&work, &["rev-parse", "origin/main"]);
+    assert_eq!(default.commit.as_str(), tip);
+}
+
+#[test]
+fn default_branch_falls_back_to_a_remote_main_then_a_local_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = clone_with_origin(dir.path());
+    // Without the remote's HEAD, `origin/main` still names it.
+    // `--no-deref`: a plain delete of a symbolic ref removes its target.
+    git(
+        &work,
+        &["update-ref", "--no-deref", "-d", "refs/remotes/origin/HEAD"],
+    );
+    let repo = Repo::discover(&work).unwrap();
+    assert_eq!(repo.default_branch().unwrap().unwrap().name, "origin/main");
+    // Without a remote at all, a local `main` is the default branch.
+    git(&work, &["remote", "remove", "origin"]);
+    assert_eq!(repo.default_branch().unwrap().unwrap().name, "main");
+    let _ = git(&work, &["rev-parse", "main"]);
+}
+
+#[test]
+fn default_branch_is_unknown_without_a_remote_or_a_main() {
+    let dir = tempfile::tempdir().unwrap();
+    git(dir.path(), &["init", "-q", "-b", "feature"]);
+    commit(dir.path(), "a.txt", "init");
+    let repo = Repo::discover(dir.path()).unwrap();
+    assert_eq!(repo.default_branch().unwrap(), None);
+}
+
+#[test]
+fn divergence_counts_the_commits_each_side_lacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = clone_with_origin(dir.path());
+    let repo = Repo::discover(&work).unwrap();
+    let main: CommitId = git(&work, &["rev-parse", "origin/main"]).parse().unwrap();
+    let feature: CommitId = git(&work, &["rev-parse", "origin/feat/x"]).parse().unwrap();
+    // `feat/x` forked after `init`: one commit of its own, three of main's.
+    assert_eq!(
+        repo.divergence(&feature, &main).unwrap(),
+        graft_root::Divergence {
+            ahead: 1,
+            behind: 3
+        }
+    );
+    assert_eq!(
+        repo.divergence(&main, &main).unwrap(),
+        graft_root::Divergence {
+            ahead: 0,
+            behind: 0
+        }
+    );
+}

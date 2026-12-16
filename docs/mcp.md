@@ -26,6 +26,7 @@ object ([ADR 0025](decisions/0025-mcp-errors-for-agents.md)):
 | `not_found` | No such graft (or ring). |
 | `layer_build_failed` | A `graft.toml` layer build failed; nothing was created. `message` ends with the build's output. |
 | `backend_unsupported` | The graft's backend cannot do this (bud, ring and rewind need a virtual graft). |
+| `root_holds_grafts` | `graft_forget` on a Root that still holds a graft. Prune them first: `graft_prune` is what proves a graft's work is landed or discarded. |
 | `work_would_be_lost` | `graft_prune` without `force` on a graft with work neither Root nor any branch has: uncommitted changes (including edits made in a landed graft's stale tree), or commits Root does not have. |
 | `checkout_would_fall_behind` | `graft_integrate` onto the branch Root has checked out, without `update_checkout: true` (a dry run reports it too). |
 | `root_not_clean` | `update_checkout` without `allow_dirty`, and Root has changes to tracked files. |
@@ -75,14 +76,14 @@ No parameters.
 
 ### `graft_new`
 
-Create a graft: a private copy-on-write workspace checked out from Root. Returns JSON {name, path, base, backend, layers: [{path, status: built|reused, key}]}. Layers declared in Root's graft.toml (e.g. node_modules) are built on the first create and shared after; if a build fails, nothing is created and the error (code layer_build_failed) shows the build's output.
+Create a graft: a private copy-on-write workspace checked out from Root. Returns JSON {name, path, base, base_ref, default_branch: {name, behind, ahead}, backend, layers: [{path, status: built|reused, key}]}. base_ref is the ref it was based on; default_branch is the branch pull requests target and how far base is from it, so behind > 0 or ahead > 0 means the graft's changes are not against what a pull request would merge into - pass from with that branch to base it there. Layers declared in Root's graft.toml (e.g. node_modules) are built on the first create and shared after; if a build fails, nothing is created and the error (code layer_build_failed) shows the build's output.
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `backend` | string (reflink \| fuse \| nfs) | no | Filesystem backend: reflink (a real working tree; the default unless config.toml or $GRAFT_FS says otherwise), or a virtual graft served by graftd: fuse on Linux, nfs on macOS. Only virtual grafts support graft_bud, graft_ring and graft_rewind. |
 | `blueprint` | string | no | Blueprint of graft.toml to provision: ports, services, env files. |
 | `clone_ignored` | array of string | no | Git-ignored directories to reflink from Root's working tree as they are, with no build, e.g. ["target", "web/node_modules"]. Reflink grafts only. |
-| `from` | string | no | Revision to start from (default: Root's HEAD). |
+| `from` | string | no | Revision to start from: a branch, tag or commit, e.g. origin/main to base the graft on what pull requests target. Defaults to new.from in config.toml, then Root's HEAD; a graft cut from Root's HEAD that is not the default branch reports it in default_branch and prints a warning. |
 | `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
 
 ### `graft_adopt`
@@ -98,7 +99,7 @@ Register a directory that already exists — a git worktree of Root, a checkout 
 
 ### `graft_list`
 
-List grafts as JSON {root, version, grafts: [...]}, one object per graft, all cheap except disk_bytes. Each has name, path, backend (reflink | fuse | nfs), state (created | live | integrated | pruned); base (what changed counts from: the newest published commit in HEAD's ancestry) and recorded_base (where the graft started), with published_on naming the reference that published base when it is not recorded_base; branch (HEAD's branch, e.g. graft/auth, null when detached) and head (its commit, null when unborn); ahead and ahead_of_recorded (commits in HEAD since each base); changed (file count vs base); stale (true when the record says live or integrated but the graft's files are unreachable now - its working tree is gone, or graftd is not serving its mount - with the reason in note, and branch, head and ahead null); and git_worktree (whether it is registered as a git worktree of Root). disk_bytes (blocks not shared with Root or the layer cache, so build outputs count) is measured only with disk: true, which walks every file and can take seconds for a large build tree; otherwise, or when unknown, it is null with the reason in note. (read-only)
+List grafts as JSON {root, root_id, second_roots, version, grafts: [...]}, one object per graft, all cheap except disk_bytes. Each has name, path, backend (reflink | fuse | nfs), state (created | live | integrated | pruned); base (what changed counts from: the newest published commit in HEAD's ancestry) and recorded_base (where the graft started), with base_ref naming the ref the graft was based on (null for a graft recorded before base_ref existed, or one whose base a rebase moved) and published_on naming the reference that published base when it is not recorded_base; default_branch ({name, behind, ahead}: the branch pull requests target and how far base is from it, null when the repository has no default branch to compare with); branch (HEAD's branch, e.g. graft/auth, null when detached) and head (its commit, null when unborn); ahead and ahead_of_recorded (commits in HEAD since each base); changed (file count vs base); stale (true when the record says live or integrated but the graft's files are unreachable now - its working tree is gone, or graftd is not serving its mount - with the reason in note, and branch, head and ahead null); and git_worktree (whether it is registered as a git worktree of Root). second_roots names any other Root registered for the same repository, whose grafts can never be integrated with these. disk_bytes (blocks not shared with Root or the layer cache, so build outputs count) is measured only with disk: true, which walks every file and can take seconds for a large build tree; otherwise, or when unknown, it is null with the reason in note. (read-only)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
@@ -279,3 +280,12 @@ Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes
 | `confirm` | boolean | no | Required (true) with force. |
 | `force` | boolean | no | Discard that work (the CLI also takes `--discard`). |
 | `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+
+### `graft_forget`
+
+Remove a Root's records under Graft's home without touching any file: a second Root left for one repository (`graft_list` names it in `second_roots`), or a Root whose checkout is gone. Refuses with code `root_holds_grafts` while the Root holds a graft, because `graft_prune` is what proves a graft's work is landed or that it was discarded: run `graft_prune` for each first. Returns JSON {root, path, path_state, forgotten, freed_bytes, left}. (destructive)
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `path` | string | no | Instead of an id: a path inside the repository whose Root to forget. |
+| `root` | string | no | The Root's id, or the first characters of it. Defaults to the Root this server runs in. |

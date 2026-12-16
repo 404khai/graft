@@ -35,7 +35,7 @@ pub(crate) fn sync(
 }
 
 /// As [`diffs`], with the graft's delta laid over `since` instead of its base
-/// commit: what `graft diff --against <ref>` shows (ADR 0073).
+/// commit: what `graft diff --against <ref>` shows (ADR 0081).
 pub(crate) fn diffs_since_commit(
     home: &graft_core::GraftHome,
     located: &Located,

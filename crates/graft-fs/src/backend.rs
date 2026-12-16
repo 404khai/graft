@@ -117,7 +117,7 @@ pub struct GraftSpec<'a> {
     pub base: &'a CommitId,
     /// Serve the tree read-only: the kernel refuses every write, rename,
     /// create and delete with `EROFS`, because there is no delta to journal
-    /// them into (ADR 0073).
+    /// them into (ADR 0081).
     pub read_only: bool,
 }
 

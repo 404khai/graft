@@ -7,6 +7,7 @@
 #![allow(clippy::unwrap_used)]
 
 mod adopt;
+mod base_ref;
 mod blueprints;
 mod cli;
 mod doctor;

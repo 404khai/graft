@@ -1,4 +1,4 @@
-# 0073: Ref grafts are read-only and keyed by their commit
+# 0081: Ref grafts are read-only and keyed by their commit
 Status: accepted
 
 ## Context
@@ -44,7 +44,7 @@ compared two runs: exit statuses and failing test names were read by eye.
   column is a closed set that older binaries parse strictly, so a new value
   is a breaking on-disk change for a distinction that is orthogonal to
   lifecycle. `kind` is a separate column with a default, so an older binary
-  reading a v12 database sees ordinary live grafts — wrong only in that it
+  reading a v13 database sees ordinary live grafts — wrong only in that it
   would let them be written, which is why the CLI and graftd both check
   `kind`.
 - **Compare by running both sides in place.** Rejected for the pristine
@@ -103,8 +103,8 @@ pre-existing.
 instead of its recorded base, for reviewing a delta against a pristine
 tree.
 
-Schema v12 adds `grafts.kind`, `grafts.ref` and `grafts.overlays`, and
-format version 23 records it; every migration is additive.
+Schema v13 adds `grafts.kind`, `grafts.ref` and `grafts.overlays`, and
+format version 24 records it; every migration is additive.
 
 ## Consequences
 

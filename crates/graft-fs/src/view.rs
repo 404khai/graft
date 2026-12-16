@@ -626,7 +626,7 @@ impl GraftView {
 
     /// A read-only view of `base` with `layers` overlaid and a `.git` of its
     /// own, built under `git_dir` the first time something asks for it
-    /// (ADR 0073).
+    /// (ADR 0081).
     ///
     /// The kernel enforces the read-only part: every write, rename, create
     /// and delete the mount receives is refused with `EROFS`, because the

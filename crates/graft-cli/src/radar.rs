@@ -205,7 +205,7 @@ fn collect(ctx: &Ctx, out: &mut Output) -> anyhow::Result<Vec<Live>> {
     let mut all = Vec::new();
     for g in ctx.located.store.grafts()? {
         // A ref graft is a view of one revision: it holds no changes, so it
-        // cannot overlap anyone (ADR 0073).
+        // cannot overlap anyone (ADR 0081).
         if g.state != GraftState::Live || g.is_ref() {
             continue;
         }

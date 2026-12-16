@@ -1,4 +1,4 @@
-//! `graft ref`: the read-only graft of one revision (ADR 0073).
+//! `graft ref`: the read-only graft of one revision (ADR 0081).
 //!
 //! `graft ref origin/main` serves the commit `origin/main` resolves to as a
 //! second tree to run beside the first one — to find out whether a failure

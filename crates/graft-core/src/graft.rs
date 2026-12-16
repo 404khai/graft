@@ -127,7 +127,7 @@ impl fmt::Display for GraftState {
 }
 
 /// What a workspace exists for: an agent's own work, or a read-only view of
-/// one revision (ADR 0073).
+/// one revision (ADR 0081).
 ///
 /// A ref graft serves a resolved commit so a second tree can be run beside
 /// the first one — to find out whether a failure is pre-existing, or to

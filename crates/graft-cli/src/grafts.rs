@@ -17,6 +17,7 @@ use graft_root::worktree::{BranchOutcome, BranchPolicy, Layout};
 use graft_store::registry::{Located, locate};
 use graft_store::{GraftRecord, Store};
 
+use crate::base;
 use crate::copy_warning::Gate;
 use crate::{Environment, Output};
 use crate::{layers, timing};
@@ -26,8 +27,9 @@ use crate::{layers, timing};
 pub(crate) struct NewArgs {
     /// Name of the graft: lowercase letters, digits and hyphens.
     name: String,
-    /// Revision to start from (branch, tag or commit). Defaults to Root's
-    /// HEAD.
+    /// Revision to start from (branch, tag or commit). Defaults to `[new]
+    /// from` in config.toml, then Root's HEAD; a graft cut from Root's HEAD
+    /// that is not the repository's default branch says so.
     #[arg(long, value_name = "REF")]
     from: Option<String>,
     /// Filesystem backend: `reflink` (a real working tree), or a virtual
@@ -54,8 +56,9 @@ pub(crate) struct NewArgs {
     /// (e.g. `graft new auth -- claude`). Its exit code is graft's.
     #[arg(last = true, value_name = "COMMAND")]
     command: Vec<std::ffi::OsString>,
-    /// Print JSON: `{name, path, base, backend, layers: [{path, status,
-    /// key}], cloned: [{path, reflinked, copied}]}`.
+    /// Print JSON: `{name, path, base, base_ref, default_branch: {name,
+    /// behind, ahead}, backend, layers: [{path, status, key}], cloned:
+    /// [{path, reflinked, copied}]}`.
     #[arg(long)]
     json: bool,
 }
@@ -349,7 +352,7 @@ pub(crate) fn needs_live(ctx: &Ctx, record: &GraftRecord, what: &str) -> anyhow:
 
 /// The refusal of a command that would change a graft, when the graft is a
 /// read-only ref graft: a view of one revision is never a workspace
-/// (ADR 0073).
+/// (ADR 0081).
 ///
 /// # Errors
 ///
@@ -411,6 +414,15 @@ fn choose_backend(args: &NewArgs, env: &Environment) -> anyhow::Result<BackendKi
         .and_then(|c| c.as_ref().ok())
         .and_then(|c| c.fs.backend)
         .unwrap_or_default())
+}
+
+/// The ref `graft new` bases a graft on when it is given no `--from`
+/// (`[new] from` in `config.toml`, ADR 0073).
+pub(crate) fn new_from(env: &Environment) -> Option<&str> {
+    env.config
+        .as_ref()
+        .and_then(|c| c.as_ref().ok())
+        .and_then(|c| c.new.from.as_deref())
 }
 
 /// Whether new grafts are registered as git worktrees of Root (`[git]
@@ -608,8 +620,8 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
     } = open(env)?;
     let gate = Gate::new(env, &home.root_dir(&located.record.id));
     let backend = backend.notify_copies(gate.notifier(None));
-    let rev = args.from.as_deref().unwrap_or("HEAD");
-    let base = located.repo.resolve_commit(rev)?;
+    let choice = base::Base::resolve(&located.repo, args.from.as_deref(), new_from(env))?;
+    let base = choice.commit.clone();
     let blueprint = blueprint_for(args, &located, &base)?;
     let seeds = check_clone_ignored(&located.record.path, &args.clone_ignored)?;
     let commands = layers::Commands::new(&located.repo, &base, &home.root_dir(&located.record.id))?;
@@ -631,6 +643,7 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
     let record = located
         .store
         .create_graft(name, &base, BackendKind::Reflink)?;
+    located.store.set_base_ref(record.id, choice.label())?;
     let spec = GraftSpec {
         id: record.id,
         name,
@@ -686,24 +699,31 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
     );
     report_layers(&applied, &mut out);
     report_cloned(&cloned, &mut out);
-    if !c.collisions.is_empty() {
-        let shown: Vec<_> = c.collisions.iter().take(5).map(String::as_str).collect();
-        out.warnings.push(format!(
-            "{} paths collide on this case-insensitive filesystem and were not checked out: {}{}",
-            c.collisions.len(),
-            shown.join(", "),
-            if c.collisions.len() > shown.len() {
-                ", ..."
-            } else {
-                ""
-            }
-        ));
-    }
+    out.warnings.extend(choice.warning(name));
+    warn_collisions(&c.collisions, &mut out);
     Ok(out.json_if(args.json, || {
-        let mut v = created_json(name, &report.path, &base, BackendKind::Reflink, &applied);
+        let mut v = created_json(name, &report.path, &choice, BackendKind::Reflink, &applied);
         add_tree_json(&mut v, &report.clone, &cloned);
         v
     }))
+}
+
+/// One warning for the paths a case-insensitive filesystem could not hold.
+fn warn_collisions(collisions: &[String], out: &mut Output) {
+    if collisions.is_empty() {
+        return;
+    }
+    let shown: Vec<_> = collisions.iter().take(5).map(String::as_str).collect();
+    out.warnings.push(format!(
+        "{} paths collide on this case-insensitive filesystem and were not checked out: {}{}",
+        collisions.len(),
+        shown.join(", "),
+        if collisions.len() > shown.len() {
+            ", ..."
+        } else {
+            ""
+        }
+    ));
 }
 
 /// A git-ignored directory `--clone-ignored` brought in from Root.
@@ -847,8 +867,8 @@ fn new_virtual(
         backend,
         layers: cache,
     } = open(env)?;
-    let rev = args.from.as_deref().unwrap_or("HEAD");
-    let base = located.repo.resolve_commit(rev)?;
+    let choice = base::Base::resolve(&located.repo, args.from.as_deref(), new_from(env))?;
+    let base = choice.commit.clone();
     let blueprint = blueprint_for(args, &located, &base)?;
     let commands = layers::Commands::new(&located.repo, &base, &home.root_dir(&located.record.id))?;
     let planned = timing::time("plan layers", || {
@@ -869,6 +889,7 @@ fn new_virtual(
     let was_running = Client::connect(&home).is_ok();
     let mut client = timing::time("reach graftd", || daemon(&home, &mut out))?;
     let record = located.store.create_graft(name, &base, kind)?;
+    located.store.set_base_ref(record.id, choice.label())?;
     // Layers that are not cached yet are built in a throwaway reflink
     // checkout of the same base (ADR 0006).
     let builder = ReflinkBackend::new(backend.mounts().join(".layer-build"));
@@ -939,8 +960,9 @@ fn new_virtual(
         base.short(7)
     );
     report_layers(&applied, &mut out);
+    out.warnings.extend(choice.warning(name));
     Ok(out.json_if(args.json, || {
-        created_json(name, &path, &base, kind, &applied)
+        created_json(name, &path, &choice, kind, &applied)
     }))
 }
 
@@ -986,14 +1008,16 @@ pub(crate) fn build_in_scratch_tree(
 fn created_json(
     name: &GraftName,
     path: &Path,
-    base: &graft_core::CommitId,
+    base: &base::Base,
     backend: BackendKind,
     applied: &[layers::Applied],
 ) -> serde_json::Value {
     serde_json::json!({
         "name": name.as_str(),
         "path": path,
-        "base": base.as_str(),
+        "base": base.commit.as_str(),
+        "base_ref": base.label(),
+        "default_branch": base.against.as_ref().map(base::Against::json),
         "backend": backend.to_string(),
         "layers": applied
             .iter()
@@ -1076,9 +1100,15 @@ fn measure(
 
 /// `graft ls --json` and `graft status --json`: the Root they describe,
 /// this binary's version, and one object per graft.
-fn listing_json(ctx: &Ctx, grafts: Vec<serde_json::Value>) -> serde_json::Value {
+fn listing_json(
+    ctx: &Ctx,
+    grafts: Vec<serde_json::Value>,
+    second: &[graft_store::registry::SecondRoot],
+) -> serde_json::Value {
     serde_json::json!({
         "root": ctx.located.record.path,
+        "root_id": ctx.located.record.id.to_string(),
+        "second_roots": crate::root::second_roots_json(second),
         "version": env!("CARGO_PKG_VERSION"),
         "grafts": serde_json::Value::Array(grafts),
     })
@@ -1167,6 +1197,7 @@ fn head_state(
 /// One graft's `graft ls` row and `graft ls --json` object.
 fn ls_row(
     ctx: &Ctx,
+    default: &base::Default,
     g: &GraftRecord,
     mounted: &[GraftName],
     want_disk: bool,
@@ -1202,6 +1233,10 @@ fn ls_row(
         "name": g.name.as_str(),
         "base": base.as_str(),
         "recorded_base": g.base_commit.as_str(),
+        "base_ref": g.base_ref,
+        "default_branch": default
+            .against(&ctx.located.repo, &base)
+            .map(|a| a.json()),
         "published_on": published_on,
         "branch": head.branch,
         "head": head.commit,
@@ -1225,6 +1260,14 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
     let ctx = open(env)?;
     let grafts = ctx.located.store.grafts()?;
     let mut out = Output::default();
+    // Grafts of two Roots for one repository can never be integrated with
+    // each other, and the second Root is easy to create by accident
+    // (ADR 0074): say so here, where a person looks first.
+    let second =
+        graft_store::registry::second_roots(&ctx.home, &ctx.located.repo, ctx.located.record.id)?;
+    if let Some(warning) = crate::root::second_roots_warning(&ctx.located.record, &second) {
+        out.warnings.push(warning);
+    }
     let mounted = if grafts
         .iter()
         .any(|g| g.backend.is_virtual() && g.state != GraftState::Created)
@@ -1243,6 +1286,7 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
         );
         return Ok(out);
     }
+    let default = base::Default::load(&ctx.located.repo);
     let mut listed = Vec::new();
     // A header only when there is something under it: a Root may hold only
     // ref grafts.
@@ -1258,26 +1302,20 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
         ]]
     };
     for g in &grafts {
-        let (row, json) = ls_row(&ctx, g, &mounted, !args.no_disk, &mut out.warnings);
+        let (row, json) = ls_row(
+            &ctx,
+            &default,
+            g,
+            &mounted,
+            !args.no_disk,
+            &mut out.warnings,
+        );
         rows.push(row);
         listed.push(json);
     }
     if args.json {
-        let mut json = listing_json(&ctx, listed);
-        json["refs"] = serde_json::Value::Array(
-            refs.iter()
-                .map(|g| {
-                    serde_json::json!({
-                        "name": g.name.as_str(),
-                        "ref": g.reference,
-                        "base": g.base_commit.as_str(),
-                        "path": ctx.dir(g),
-                        "read_only": true,
-                        "overlays": g.overlays,
-                    })
-                })
-                .collect(),
-        );
+        let mut json = listing_json(&ctx, listed, &second);
+        json["refs"] = serde_json::Value::Array(refs.iter().map(|g| refs_json(&ctx, g)).collect());
         out.json = Some(json);
         return Ok(out);
     }
@@ -1301,22 +1339,41 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
         out.stdout.push_str(line.trim_end());
         out.stdout.push('\n');
     }
-    if !refs.is_empty() {
-        out.stdout.push_str(
-            "\nRef grafts are read-only views of one revision, not workspaces; nothing is integrated from them.\n",
-        );
-        for g in &refs {
-            let _ = writeln!(
-                out.stdout,
-                "  {}  {}@{}  {}",
-                g.name,
-                g.reference.as_deref().unwrap_or("-"),
-                g.base_commit.short(7),
-                ctx.dir(g).display()
-            );
-        }
-    }
+    print_refs(&ctx, &refs, &mut out.stdout);
     Ok(out)
+}
+
+/// One ref graft in `graft ls --json` (ADR 0081).
+fn refs_json(ctx: &Ctx, g: &GraftRecord) -> serde_json::Value {
+    serde_json::json!({
+        "name": g.name.as_str(),
+        "ref": g.reference,
+        "base": g.base_commit.as_str(),
+        "path": ctx.dir(g),
+        "read_only": true,
+        "overlays": g.overlays,
+    })
+}
+
+/// The ref grafts, under the graft table: they are views of one revision,
+/// not workspaces, so they get their own list (ADR 0081).
+fn print_refs(ctx: &Ctx, refs: &[GraftRecord], stdout: &mut String) {
+    if refs.is_empty() {
+        return;
+    }
+    stdout.push_str(
+        "\nRef grafts are read-only views of one revision, not workspaces; nothing is integrated from them.\n",
+    );
+    for g in refs {
+        let _ = writeln!(
+            stdout,
+            "  {}  {}@{}  {}",
+            g.name,
+            g.reference.as_deref().unwrap_or("-"),
+            g.base_commit.short(7),
+            ctx.dir(g).display()
+        );
+    }
 }
 
 /// Prints a graft's working-tree path. Only a live graft has a working tree
@@ -1642,10 +1699,12 @@ pub(crate) fn status(args: &StatusArgs, env: &Environment) -> anyhow::Result<Out
         None => ctx.located.inside_graft.clone(),
     };
     let mut out = Output::default();
+    let second =
+        graft_store::registry::second_roots(&ctx.home, &ctx.located.repo, ctx.located.record.id)?;
     let grafts = match name {
         Some(name) => vec![find(&ctx.located.store, &name)?],
         // A ref graft holds no changes, so it is not in the summary; `graft
-        // ls` lists it (ADR 0073).
+        // ls` lists it (ADR 0081).
         None => ctx
             .located
             .store
@@ -1656,7 +1715,7 @@ pub(crate) fn status(args: &StatusArgs, env: &Environment) -> anyhow::Result<Out
     };
     if grafts.is_empty() {
         return Ok(Output::stdout("No grafts.\n".to_owned())
-            .json_if(args.json, || listing_json(&ctx, Vec::new())));
+            .json_if(args.json, || listing_json(&ctx, Vec::new(), &second)));
     }
     // Reaching graftd remounts virtual grafts after a crash.
     if grafts.iter().any(|g| g.backend.is_virtual()) {
@@ -1668,7 +1727,7 @@ pub(crate) fn status(args: &StatusArgs, env: &Environment) -> anyhow::Result<Out
     }
     out.stdout = views.iter().map(StatusView::text).collect();
     Ok(out.json_if(args.json, || {
-        listing_json(&ctx, views.iter().map(StatusView::json).collect())
+        listing_json(&ctx, views.iter().map(StatusView::json).collect(), &second)
     }))
 }
 

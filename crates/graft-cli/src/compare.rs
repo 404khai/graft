@@ -1,4 +1,4 @@
-//! `graft compare`: is this failure mine? (ADR 0073)
+//! `graft compare`: is this failure mine? (ADR 0081)
 //!
 //! One command runs the same command in a graft and in a ref graft of a
 //! pristine base, captures both exit statuses and a normalised failure

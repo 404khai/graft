@@ -236,7 +236,7 @@ fn mount_graft(state: &State, root: RootId, name: &GraftName) -> Result<PathBuf,
     let mut layers =
         graft_fs::layer_mounts(&store, &root_dir, graft.id).map_err(|e| e.to_string())?;
     // A git-ignored directory of Root's working tree a ref graft serves
-    // read-only, overlaid like a layer (ADR 0073). One Root no longer has
+    // read-only, overlaid like a layer (ADR 0081). One Root no longer has
     // is left out, and the next `graft compare` says so.
     for path in &graft.overlays {
         let source = repo.workdir().join(path);
