@@ -16,7 +16,7 @@ use graft_root::Repo;
 use graft_sandbox::Policy;
 use graft_store::GraftRecord;
 
-use crate::grafts::{Ctx, daemon, find, open, parse_name};
+use crate::grafts::{Ctx, daemon, open_named, parse_name};
 use crate::{Environment, Output};
 
 /// Arguments for `graft run`.
@@ -24,6 +24,11 @@ use crate::{Environment, Output};
 pub(crate) struct RunArgs {
     /// The graft to run in.
     name: String,
+    /// Run in this directory instead of the current one. A relative path is
+    /// inside the graft; an absolute path must be inside it too, and any
+    /// path that leaves the graft is refused.
+    #[arg(long, value_name = "DIR")]
+    cwd: Option<PathBuf>,
     /// Also allow writes below this absolute path, for this run only.
     #[arg(long, value_name = "PATH")]
     write: Vec<PathBuf>,
@@ -45,6 +50,7 @@ impl RunArgs {
     pub(crate) fn start(name: &str, command: Vec<OsString>) -> Self {
         Self {
             name: name.to_owned(),
+            cwd: None,
             write: Vec::new(),
             dev_caches: false,
             command,
@@ -101,8 +107,7 @@ fn exit_code(status: std::process::ExitStatus) -> ExitCode {
 /// Runs a command confined to a graft and returns its exit code.
 pub(crate) fn run(args: &RunArgs, env: &Environment) -> anyhow::Result<(Output, ExitCode)> {
     let name = parse_name(&args.name)?;
-    let ctx = open(env)?;
-    let record = find(&ctx.located.store, &name)?;
+    let (ctx, record) = open_named(env, &name)?;
     if record.state != GraftState::Live {
         return Err(crate::grafts::needs_live(&ctx, &record, "run commands"));
     }
@@ -113,7 +118,15 @@ pub(crate) fn run(args: &RunArgs, env: &Environment) -> anyhow::Result<(Output, 
     }
     let started = std::time::Instant::now();
     let command = command_or_shell(&args.command);
-    let ended = run_in(&ctx, &record, &write, &command, &mut out, None)?;
+    let ended = run_in(
+        &ctx,
+        &record,
+        &write,
+        args.cwd.as_deref(),
+        &command,
+        &mut out,
+        None,
+    )?;
     let took = started.elapsed();
     let sandbox = report_sandbox(&ended, &command, started);
     out.warnings.extend(sandbox.note());
@@ -522,6 +535,7 @@ pub(crate) fn run_in(
     ctx: &Ctx,
     record: &GraftRecord,
     extra_write: &[PathBuf],
+    cwd: Option<&Path>,
     command: &[OsString],
     out: &mut Output,
     scratch: Option<&ScratchHome>,
@@ -554,11 +568,7 @@ pub(crate) fn run_in(
         .with_create_only(&git.create_only)?
         .tagged(&format!("graft-run-{session}"));
 
-    let cwd = std::env::current_dir()
-        .ok()
-        .and_then(|d| d.canonicalize().ok())
-        .filter(|d| d.starts_with(&policy.writable()[0]))
-        .unwrap_or_else(|| policy.writable()[0].clone());
+    let cwd = started_in(&graft_dir, name, cwd)?;
     let blueprint_env = crate::blueprints::environment(ctx, record, &graft_dir)?;
     let (program, rest) = command
         .split_first()
@@ -602,6 +612,58 @@ pub(crate) fn run_in(
         status,
         tag: policy.tag().map(str::to_owned),
     })
+}
+
+/// Where the command starts: `--cwd`, resolved inside the graft, or the
+/// current directory when it is inside the graft, else the graft's root.
+///
+/// `--cwd` is relative to the graft, so an agent never needs
+/// `sh -c "cd web && ..."` to work in a subdirectory, and a path that leaves
+/// the graft is refused rather than run in Root or outside every graft: the
+/// files there are not the ones this run may write (ADR 0076).
+fn started_in(
+    graft_dir: &Path,
+    name: &graft_core::GraftName,
+    given: Option<&Path>,
+) -> anyhow::Result<PathBuf> {
+    let root = graft_dir
+        .canonicalize()
+        .with_context(|| format!("resolving graft {name}'s working tree"))?;
+    let Some(given) = given else {
+        return Ok(std::env::current_dir()
+            .ok()
+            .and_then(|d| d.canonicalize().ok())
+            .filter(|d| d.starts_with(&root))
+            .unwrap_or(root));
+    };
+    let wanted = if given.is_absolute() {
+        given.to_owned()
+    } else {
+        root.join(given)
+    };
+    let resolved = wanted.canonicalize().map_err(|e| {
+        anyhow::anyhow!(
+            "graft run --cwd {}: {} ({e}); paths are relative to graft {name} at {}",
+            given.display(),
+            if e.kind() == std::io::ErrorKind::NotFound {
+                "no such directory in the graft"
+            } else {
+                "cannot be resolved"
+            },
+            root.display()
+        )
+    })?;
+    if !resolved.starts_with(&root) {
+        bail!(
+            "graft run --cwd {}: outside graft {name} ({}); a run only sees the graft",
+            given.display(),
+            root.display()
+        );
+    }
+    if !resolved.is_dir() {
+        bail!("graft run --cwd {}: not a directory", given.display());
+    }
+    Ok(resolved)
 }
 
 /// A writable home and temp area for one scratch run: Integrate's test
