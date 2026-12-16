@@ -18,7 +18,7 @@ use gix::bstr::ByteSlice;
 use graft_core::{CommitId, GraftName};
 
 use crate::graft::{Unintegrated, layer_exclude_lines};
-use crate::{Repo, Result, RootError, git_err, to_commit_id};
+use crate::{RefExpect, Repo, Result, RootError, git_err, to_commit_id};
 
 /// Prefix of the branch a registered graft checks out in Root.
 pub const LIVE_BRANCH_PREFIX: &str = "graft-live/";
@@ -114,11 +114,6 @@ fn boxed(
     e: impl std::error::Error + Send + Sync + 'static,
 ) -> Box<dyn std::error::Error + Send + Sync> {
     Box::new(e)
-}
-
-fn oid(id: &CommitId) -> Result<gix::ObjectId> {
-    gix::ObjectId::from_hex(id.as_str().as_bytes())
-        .map_err(|e| git_err("parsing a commit id")(boxed(e)))
 }
 
 /// The path git records for `workdir`'s `.git`: `workdir` with its parent
@@ -293,6 +288,7 @@ impl Repo {
             self.set_ref(
                 &branch,
                 base,
+                RefExpect::Any,
                 &format!("graft: create {}", live_branch(name)),
             )?;
             std::fs::create_dir_all(&admin).map_err(io_err(&admin))?;
@@ -340,7 +336,12 @@ impl Repo {
             let _ = std::fs::remove_dir_all(&admin);
             match previous {
                 Some(old) => {
-                    let _ = self.set_ref(&branch, &old, "graft: restore after a failed graft new");
+                    let _ = self.set_ref(
+                        &branch,
+                        &old,
+                        RefExpect::Any,
+                        "graft: restore after a failed graft new",
+                    );
                 }
                 None => {
                     let _ = self.delete_ref(&branch);
@@ -408,6 +409,7 @@ impl Repo {
         self.set_ref(
             &live_ref(name),
             commit,
+            RefExpect::Any,
             &format!("graft: rebase {}", live_branch(name)),
         )
     }
@@ -572,39 +574,6 @@ impl Repo {
             )),
             None => Ok(None),
         }
-    }
-
-    fn set_ref(&self, name: &str, commit: &CommitId, message: &str) -> Result<()> {
-        // A branch's reflog entry needs a committer. Like git, which falls
-        // back to a default identity for reflogs, use one when the user has
-        // none configured (as on a fresh CI runner).
-        let fallback;
-        let repo = if self.repo.committer().is_some() {
-            &self.repo
-        } else {
-            let mut r = self.repo.clone();
-            {
-                let mut config = r.config_snapshot_mut();
-                for (key, value) in [
-                    ("committer.name", "Graft"),
-                    ("committer.email", "graft@localhost"),
-                ] {
-                    config
-                        .set_raw_value(key, value)
-                        .map_err(|e| git_err("setting a fallback committer")(boxed(e)))?;
-                }
-            }
-            fallback = r;
-            &fallback
-        };
-        repo.reference(
-            name,
-            oid(commit)?,
-            gix::refs::transaction::PreviousValue::Any,
-            message,
-        )
-        .map_err(|e| git_err("writing a graft branch")(boxed(e)))?;
-        Ok(())
     }
 
     fn delete_ref(&self, name: &str) -> Result<()> {
