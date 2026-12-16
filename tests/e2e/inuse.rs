@@ -186,23 +186,22 @@ fn prune_says_so_when_in_use_cannot_be_checked() {
         ));
 }
 
-/// The `lsof` reading on this platform (`/proc` on Linux, `lsof` on macOS),
-/// chosen explicitly.
+/// The `lsof` reading, which every other test here reaches only through the
+/// `/proc` one on Linux. On macOS `lsof` is the only reading, so the tests
+/// above already run it.
 #[test]
-fn prune_names_a_process_found_by_the_other_scanner() {
-    let system = if cfg!(target_os = "macos") {
-        "proc"
-    } else {
-        "lsof"
-    };
-    if Command::new(if system == "lsof" { "lsof" } else { "true" })
+fn prune_names_a_process_found_by_lsof() {
+    if cfg!(target_os = "macos") {
+        return;
+    }
+    if Command::new("lsof")
         .arg("-v")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
         .is_err()
     {
-        // Nothing to compare on a machine without the other reading.
+        // Nothing to compare on a machine without it.
         return;
     }
     let s = Setup::new();
@@ -211,7 +210,7 @@ fn prune_names_a_process_found_by_the_other_scanner() {
     let holder = Alive::spawn(&path, "exec sleep 60");
 
     s.cmd(&["prune", "busy"])
-        .env("GRAFT_INUSE_SCANNER", system)
+        .env("GRAFT_INUSE_SCANNER", "lsof")
         .assert()
         .failure()
         .stderr(predicate::str::contains("graft busy is in use"))

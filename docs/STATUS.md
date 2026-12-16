@@ -133,7 +133,7 @@ Tests: `prune_refuses_while_a_process_works_in_the_graft`,
 `prune_discards_a_graft_a_process_is_working_in`,
 `prune_of_a_graft_nothing_holds_is_unchanged`,
 `prune_says_so_when_in_use_cannot_be_checked`,
-`prune_names_a_process_found_by_the_other_scanner` (e2e `inuse`),
+`prune_names_a_process_found_by_lsof` (e2e `inuse`),
 `graft_prune_refuses_while_a_process_works_in_the_graft` (mcp).
 
 ## Phase 0 — Foundation
