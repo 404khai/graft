@@ -964,3 +964,51 @@ fn telemetry_over_mcp_needs_confirmation_to_turn_on() {
         serde_json::from_str(&c.ok("graft_telemetry", json!({"action": "off"}))).unwrap();
     assert_eq!(v["consent"], false, "{v}");
 }
+
+/// A process working in the graft blocks the prune with its own code, and the
+/// hint names the MCP argument rather than the CLI flag (GRAF-40).
+#[test]
+fn graft_prune_refuses_while_a_process_works_in_the_graft() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let mut c = Client::start(home.path(), repo.path());
+    c.ok("graft_init", json!({}));
+    c.ok("graft_new", json!({"name": "busy"}));
+    let out = Command::new(env!("CARGO_BIN_EXE_graft"))
+        .args(["path", "busy"])
+        .current_dir(repo.path())
+        .env("GRAFT_HOME", home.path())
+        .output()
+        .unwrap();
+    let path = std::path::PathBuf::from(String::from_utf8(out.stdout).unwrap().trim_end());
+    let mut holder = Command::new("sh")
+        .arg("-c")
+        .arg("exec sleep 60")
+        .current_dir(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+
+    let e = error_of(&mut c, "graft_prune", json!({"name": "busy"}));
+    assert_eq!(e["code"], "graft_in_use", "{e}");
+    assert!(
+        e["message"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("pid {}", holder.id())),
+        "{e}"
+    );
+    let hint = e["hint"].as_str().unwrap();
+    assert!(
+        hint.contains("force: true and confirm: true") && !hint.contains("--force"),
+        "{e}"
+    );
+    assert!(path.exists(), "a refused prune must not touch anything");
+
+    let _ = holder.kill();
+    let _ = holder.wait();
+    c.ok("graft_prune", json!({"name": "busy"}));
+}

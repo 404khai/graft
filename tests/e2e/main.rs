@@ -14,6 +14,7 @@ mod exec;
 mod fsck;
 mod grafts;
 mod integrate;
+mod inuse;
 mod land;
 mod layers;
 mod materialize;

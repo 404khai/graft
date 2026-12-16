@@ -120,6 +120,22 @@ Tests: `prune_refuses_uncommitted_edits_in_a_landed_graft`,
 `prune_refuses_to_forget_a_landed_adopted_tree_with_later_work`,
 `prune_refuses_writes_made_to_a_landed_graft` (virtual).
 
+Prune in use (GRAF-40, ADR 0073): prune also refuses while a process is
+working in the tree it would delete — its working directory, executable or an
+open file is inside — with code `graft_in_use`, naming each pid, command and
+path, and taking `--discard` as the override. Linux reads
+`/proc/<pid>/{cwd,exe,fd}`, macOS one `lsof -F pcfn` pass; `graftd` serving a
+virtual mount is not a holder, an adopted graft's directory is not touched,
+and a scan that cannot look warns that nothing was checked instead of claiming
+the tree is free (`GRAFT_INUSE_SCANNER` forces a reading).
+Tests: `prune_refuses_while_a_process_works_in_the_graft`,
+`prune_refuses_while_a_process_holds_a_file_open_in_the_graft`,
+`prune_discards_a_graft_a_process_is_working_in`,
+`prune_of_a_graft_nothing_holds_is_unchanged`,
+`prune_says_so_when_in_use_cannot_be_checked`,
+`prune_names_a_process_found_by_the_other_scanner` (e2e `inuse`),
+`graft_prune_refuses_while_a_process_works_in_the_graft` (mcp).
+
 ## Phase 0 — Foundation
 
 Status: done (#1)
