@@ -48,7 +48,12 @@ pub(crate) struct RadarArgs {
     /// Seconds between scans with --watch.
     #[arg(long, default_value_t = 1.0, value_name = "SECS")]
     interval: f64,
-    /// Print JSON (one object per line with --watch).
+    /// List every path each live graft changes, instead of the first few
+    /// with a count of the rest.
+    #[arg(long, visible_alias = "verbose")]
+    paths: bool,
+    /// Print JSON (one object per line with --watch). `work` lists each
+    /// live graft's changed paths in full.
     #[arg(long)]
     json: bool,
 }
@@ -63,12 +68,30 @@ pub(crate) struct Row {
     pub(crate) detail: String,
 }
 
-/// A whole report: rows, highest level first, and notes.
+/// What one live graft would touch: its changed paths, so `graft radar`
+/// answers "what is each of them doing" and not only "do any two overlap".
+/// Paths are listed in full in JSON; the text report bounds them.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+pub(crate) struct Work {
+    pub(crate) name: String,
+    pub(crate) base: String,
+    /// How many paths it changes, even when fewer are listed.
+    pub(crate) changed: usize,
+    pub(crate) paths: Vec<PathBuf>,
+}
+
+/// A whole report: rows, highest level first, what each graft touches, and
+/// notes.
 #[derive(Debug, Default, PartialEq, Eq, serde::Serialize)]
 struct Report {
     overlaps: Vec<Row>,
+    work: Vec<Work>,
     notes: Vec<String>,
 }
+
+/// How many paths the text report lists per graft before counting the rest
+/// (`--paths` lists them all).
+const PATHS_SHOWN: usize = 5;
 
 /// The `[radar]` table at `base`, and whether its command is approved.
 fn radar_spec(repo: &Repo, store: &Store, base: &CommitId) -> anyhow::Result<(RadarSpec, bool)> {
@@ -588,8 +611,24 @@ fn report(ctx: &mut Ctx, run: bool, out: &mut Output) -> anyhow::Result<Report> 
     }
     notes.dedup();
     rows.sort_by(|x, y| y.level.cmp(&x.level).then_with(|| x.cmp(y)));
+    let mut work: Vec<Work> = live
+        .iter()
+        .map(|l| {
+            let mut paths = l.paths.clone();
+            paths.sort();
+            paths.dedup();
+            Work {
+                name: l.record.name.to_string(),
+                base: l.record.base_commit.to_string(),
+                changed: paths.len(),
+                paths,
+            }
+        })
+        .collect();
+    work.sort();
     Ok(Report {
         overlaps: rows,
+        work,
         notes,
     })
 }
@@ -610,7 +649,58 @@ pub(crate) fn row_text(r: &Row) -> String {
     .to_owned()
 }
 
-fn print_report(r: &Report, json: bool) -> anyhow::Result<String> {
+/// What each live graft touches, one row per graft: its changed paths, or
+/// the first [`PATHS_SHOWN`] and a count of the rest unless `all`.
+fn work_text(work: &[Work], all: bool) -> String {
+    let mut s = String::new();
+    if work.is_empty() {
+        return s;
+    }
+    let names = work
+        .iter()
+        .map(|w| w.name.chars().count())
+        .max()
+        .unwrap_or(0)
+        .max("GRAFT".len());
+    let counts = work
+        .iter()
+        .map(|w| w.changed.to_string().len())
+        .max()
+        .unwrap_or(0)
+        .max("CHANGED".len());
+    let _ = writeln!(s, "{:<names$}  {:>counts$}  TOUCHES", "GRAFT", "CHANGED");
+    let indent = " ".repeat(names + 2 + counts + 2);
+    for w in work {
+        if w.paths.is_empty() {
+            let _ = writeln!(
+                s,
+                "{:<names$}  {:>counts$}  nothing changed",
+                w.name, w.changed
+            );
+            continue;
+        }
+        let shown = if all { w.paths.len() } else { PATHS_SHOWN };
+        let listed: Vec<String> = w.paths[..shown.min(w.paths.len())]
+            .iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        let more = w.changed.saturating_sub(listed.len());
+        let mut first = format!("{:<names$}  {:>counts$}  {}", w.name, w.changed, listed[0]);
+        if more > 0 {
+            let _ = write!(
+                first,
+                " (+{more} more; `graft radar --paths` lists every path)"
+            );
+        }
+        let _ = writeln!(s, "{first}");
+        for path in &listed[1..] {
+            let _ = writeln!(s, "{indent}{path}");
+        }
+    }
+    s
+}
+
+fn print_report(r: &Report, json: bool, all_paths: bool) -> anyhow::Result<String> {
     if json {
         return Ok(serde_json::to_string(r)? + "\n");
     }
@@ -622,6 +712,12 @@ fn print_report(r: &Report, json: bool) -> anyhow::Result<String> {
         for row in &r.overlaps {
             let _ = writeln!(s, "{}", row_text(row));
         }
+    }
+    if !r.work.is_empty() {
+        if !r.overlaps.is_empty() {
+            s.push('\n');
+        }
+        s.push_str(&work_text(&r.work, all_paths));
     }
     for n in &r.notes {
         let _ = writeln!(s, "note: {n}");
@@ -682,7 +778,7 @@ pub(crate) fn radar(args: &RadarArgs, env: &Environment) -> anyhow::Result<Outpu
     }
     if !args.watch {
         let r = report(&mut ctx, args.check, &mut out)?;
-        out.stdout = print_report(&r, args.json)?;
+        out.stdout = print_report(&r, args.json, args.paths)?;
         return Ok(out);
     }
     watch(args, env, &mut ctx)

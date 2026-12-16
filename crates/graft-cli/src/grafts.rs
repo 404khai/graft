@@ -256,6 +256,91 @@ pub(crate) fn find(store: &Store, name: &GraftName) -> anyhow::Result<GraftRecor
     })
 }
 
+/// Where a landed graft's delta went: the branch and commit of the newest
+/// request that landed it, as the integrate queue recorded them.
+pub(crate) struct Landed {
+    pub(crate) target: Option<String>,
+    pub(crate) commit: Option<String>,
+    pub(crate) at: Option<graft_core::Timestamp>,
+}
+
+impl Landed {
+    /// `" into land at ee8f6fd"`, or empty when the queue has no record.
+    fn place(&self) -> Option<String> {
+        let target = self.target.as_deref()?;
+        Some(match self.commit.as_deref() {
+            Some(commit) => format!(" into {target} at {}", short(commit)),
+            None => format!(" into {target}"),
+        })
+    }
+
+    /// `" on 2026-12-16"` for the day it landed.
+    fn when(&self) -> Option<String> {
+        let at = self.at?.to_string();
+        Some(format!(" on {}", at.get(..10)?))
+    }
+}
+
+/// The landed integration of `record`, when it has one. A graft is only
+/// `Integrated` after a request landed, so this is the graft's own record
+/// of where its work went; `None` when the queue no longer holds it.
+pub(crate) fn landed(ctx: &Ctx, record: &GraftRecord) -> anyhow::Result<Option<Landed>> {
+    if record.state != GraftState::Integrated {
+        return Ok(None);
+    }
+    let Some(request) = ctx.located.store.last_landed(record.id)? else {
+        return Ok(Some(Landed {
+            target: None,
+            commit: None,
+            at: None,
+        }));
+    };
+    Ok(Some(Landed {
+        target: Some(request.target),
+        commit: request.commit,
+        at: Some(request.updated_at),
+    }))
+}
+
+/// How a landed graft is picked up again, in the words of the surface the
+/// operator is using. `graft reopen` is the supported way (ADR 0052): it
+/// makes the graft live on the branch it landed on, so the next
+/// `graft integrate` lands only what changed since.
+pub(crate) fn continue_landed(name: &str) -> String {
+    if crate::agent::is_mcp() {
+        format!("call graft_reopen with name: \"{name}\" (or graft_prune to remove it)")
+    } else {
+        format!("`graft reopen {name}`, or `graft prune {name}` to remove it")
+    }
+}
+
+/// The refusal of a command that needs a live workspace but got a graft in
+/// another state. A landed graft keeps its mount and still looks like a
+/// checkout, but nothing done there is integrated again, so handing its
+/// path out sends an agent into code that will never land (GRAF-26).
+pub(crate) fn needs_live(ctx: &Ctx, record: &GraftRecord, what: &str) -> anyhow::Error {
+    let name = &record.name;
+    let mut message = format!("graft {name} is {}", record.state);
+    let mut hint = None;
+    if record.state == GraftState::Integrated {
+        let place = landed(ctx, record)
+            .ok()
+            .flatten()
+            .and_then(|l| l.place())
+            .unwrap_or_default();
+        let _ = write!(
+            message,
+            "{place}: it has landed, and nothing done in its working tree is integrated again"
+        );
+        hint = Some(format!(
+            "continue it with {}",
+            continue_landed(name.as_str())
+        ));
+    }
+    let _ = write!(message, "; only live grafts can {what}");
+    crate::agent::coded("graft_not_live", message, hint)
+}
+
 fn display_base(
     ctx: &Ctx,
     record: &GraftRecord,
@@ -1155,11 +1240,16 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
     Ok(out)
 }
 
-/// Prints a graft's working-tree path.
+/// Prints a graft's working-tree path. Only a live graft has a working tree
+/// worth handing out: a landed graft's mount still exists, but nothing done
+/// there is integrated again (GRAF-26, ADR 0057).
 pub(crate) fn path(args: &PathArgs, env: &Environment) -> anyhow::Result<Output> {
     let name = parse_name(&args.name)?;
     let ctx = open(env)?;
     let record = find(&ctx.located.store, &name)?;
+    if record.state == GraftState::Integrated {
+        return Err(needs_live(&ctx, &record, "print a working-tree path"));
+    }
     let path = ctx.dir(&record);
     Ok(Output::stdout(format!("{}\n", path.display())).json_if(
         args.json,
@@ -1176,6 +1266,10 @@ struct StatusView {
     recorded_base: String,
     /// The reference that published `base`, when it is not the recorded base.
     published_on: Option<String>,
+    /// Where a landed graft's delta went. `Some` for an integrated graft:
+    /// it is not live, and `graft status` says so instead of describing a
+    /// working tree that will never be integrated again (ADR 0057).
+    landed: Option<Landed>,
     committed: Option<usize>,
     uncommitted: Option<usize>,
     /// Commits in HEAD's ancestry since `base` and since `recorded_base`.
@@ -1241,6 +1335,9 @@ impl StatusView {
     }
 
     fn text(&self) -> String {
+        if let Some(landed) = &self.landed {
+            return self.landed_text(landed);
+        }
         let base = short(&self.base);
         let recorded = short(&self.recorded_base);
         let mut out = format!(
@@ -1313,6 +1410,47 @@ impl StatusView {
         out
     }
 
+    /// The report for a graft that has landed: where its delta went, how to
+    /// pick it up again, and what it landed. Its working tree is no longer
+    /// a delta, so none of the live counters apply to it.
+    fn landed_text(&self, landed: &Landed) -> String {
+        let mut out = format!(
+            "graft {} ({}) at {}\n",
+            self.name,
+            self.state,
+            self.path.display(),
+        );
+        let place = landed.place().unwrap_or_default();
+        let when = landed.when().unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "  landed{place}{when}; it is not live: its working tree is stale, and nothing done there is integrated again"
+        );
+        let _ = writeln!(out, "  continue it with {}", continue_landed(&self.name));
+        if let Some(note) = self.note {
+            let _ = writeln!(out, "  {note}");
+        } else if self.changes.is_empty() {
+            out.push_str("  nothing changed since its recorded base\n");
+        }
+        if !self.changes.is_empty() {
+            let _ = writeln!(
+                out,
+                "  what it landed: {}",
+                plural(self.changes.len(), "file", "files")
+            );
+            for (code, path) in &self.changes {
+                let _ = writeln!(out, "  {code} {path}");
+            }
+        }
+        if let Some(uncommitted) = self.uncommitted.filter(|n| *n > 0) {
+            let _ = writeln!(
+                out,
+                "  {uncommitted} uncommitted in the stale tree: they are not part of what landed"
+            );
+        }
+        out
+    }
+
     fn json(&self) -> serde_json::Value {
         serde_json::json!({
             "name": self.name,
@@ -1321,6 +1459,11 @@ impl StatusView {
             "base": self.base,
             "recorded_base": self.recorded_base,
             "published_on": self.published_on,
+            "landed": self.landed.as_ref().map(|l| serde_json::json!({
+                "target": l.target,
+                "commit": l.commit,
+                "at": l.at.map(|at| at.to_string()),
+            })),
             "committed": self.committed,
             "uncommitted": self.uncommitted,
             "ahead": self.ahead,
@@ -1353,6 +1496,7 @@ fn status_one(
         base: base.to_string(),
         recorded_base: record.base_commit.to_string(),
         published_on,
+        landed: landed(ctx, record)?,
         committed: None,
         uncommitted: None,
         ahead: None,
@@ -1378,6 +1522,18 @@ fn status_one(
     }
     if !path.is_dir() {
         view.note = Some("working tree is missing; `graft prune --force` removes the record");
+        return Ok(view);
+    }
+    if view.landed.is_some() {
+        // A landed graft's delta is what it landed: changes against the
+        // base it started from, not against the commit that landed it.
+        let repo = GraftRepo::open(&path)?;
+        view.changes = repo
+            .changes_since(&record.base_commit)?
+            .into_iter()
+            .map(|c| (c.kind.code(), c.path.display().to_string()))
+            .collect();
+        view.uncommitted = Some(repo.uncommitted_paths()?.len());
         return Ok(view);
     }
     let repo = GraftRepo::open(&path)?;

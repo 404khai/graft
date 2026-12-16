@@ -116,7 +116,12 @@ branch instead.
 
 To stay in the graft for several commands, use `cd "$(graft path auth)"`.
 Keep the quotes: older macOS installs may still use
-`~/Library/Application Support/graft` instead of `~/.graft`.
+`~/Library/Application Support/graft` instead of `~/.graft`. `graft path`
+hands out a path only while the graft is live: a graft that has landed keeps
+its mount, but nothing done there is integrated again, so `graft path`
+refuses it and says so instead of letting an agent `cd` into a stale
+checkout (and so does `graft run`, `graft exec`). `graft status` reports
+such a graft as landed, with the branch and commit it landed on.
 
 Checkpoint a graft and go back to it; a rewind can itself be undone:
 
@@ -153,7 +158,9 @@ See overlapping work while agents work, not at merge time: `graft radar`
 lists grafts that changed the same file or the same function, type or
 export (tree-sitter: Rust, TypeScript, Python, Go), and with a `[radar]
 test` command it merges overlapping grafts in scratch checkouts and reports
-tests that fail only when combined (`graft init --radar` writes one for
+tests that fail only when combined. It also says what each live graft would
+touch — the paths it changed, with a count, every path with `--paths` — so a
+scan answers "what is each of them doing", not only "do any two collide" (`graft init --radar` writes one for
 Cargo, Go, npm/pnpm/yarn/bun and pytest projects). `graft radar --watch`
 keeps it current. Before integrating a batch, `graft radar --forecast a b c`
 merges the set onto the target's head in memory, in that order, and names
@@ -177,6 +184,9 @@ a live graft up to date. A graft that has landed can be opened again for a
 review round: `graft reopen b` returns it to `live` on the branch it landed
 on, so the fix commits land on top of what already landed instead of needing
 a new graft ([ADR 0052](docs/decisions/0052-reopen-landed-graft.md)).
+Until it is reopened, `graft status b` and `graft ls` say it is landed, and
+the commands that would hand out its working tree refuse it
+([ADR 0057](docs/decisions/0057-a-landed-graft-is-not-a-workspace.md)).
 
 ### Adopt a workspace that already exists
 
