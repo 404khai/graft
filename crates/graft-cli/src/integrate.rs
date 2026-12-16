@@ -2271,39 +2271,6 @@ fn dirty_paths(dir: &Path, untracked: bool) -> anyhow::Result<Vec<PathBuf>> {
     Ok(graft_root::Repo::discover(dir)?.dirty_paths(untracked)?)
 }
 
-#[allow(dead_code)]
-fn dirty_paths_with_git(dir: &Path, untracked: bool) -> anyhow::Result<Vec<PathBuf>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "status",
-            "--porcelain",
-            "-z",
-            if untracked {
-                "--untracked-files=all"
-            } else {
-                "--untracked-files=no"
-            },
-            "--no-renames",
-        ])
-        .output()
-        .context("running git status")?;
-    if !out.status.success() {
-        bail!(
-            "git status failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    // Porcelain -z: `XY <path>` records, NUL-terminated.
-    Ok(out
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|r| r.len() > 3)
-        .map(|r| PathBuf::from(OsStr::from_bytes(&r[3..])))
-        .collect())
-}
-
 /// The paths landing `new` on `head` would write in Root: `dir` is a
 /// checkout that holds both commits.
 fn landing_paths(dir: &Path, head: &str, new: &str) -> anyhow::Result<Vec<PathBuf>> {
