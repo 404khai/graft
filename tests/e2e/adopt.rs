@@ -310,9 +310,12 @@ fn prune_refuses_to_forget_an_adopted_tree_with_unlanded_work() {
     std::fs::write(wt.join("src/a.txt"), "a\nwork\n").unwrap();
     f.ok(&["adopt", wt.to_str().unwrap()]);
 
+    // The message names the directory as graft canonicalised it (macOS
+    // temp dirs live under /private).
+    let shown = wt.canonicalize().unwrap();
     let err = f.fails(&["prune", "api"]);
     assert!(
-        err.contains(&format!("was adopted at {}", wt.display())),
+        err.contains(&format!("was adopted at {}", shown.display())),
         "{err}"
     );
     assert!(err.contains("src/a.txt"), "{err}");
@@ -342,9 +345,10 @@ fn prune_refuses_to_forget_a_landed_adopted_tree_with_later_work() {
     f.ok(&["integrate", "api", "--onto", "land"]);
 
     std::fs::write(wt.join("src/a.txt"), "a\nwork\nreview\n").unwrap();
+    let shown = wt.canonicalize().unwrap();
     let err = f.fails(&["prune", "api"]);
     assert!(err.contains("has landed"), "{err}");
-    assert!(err.contains(&wt.display().to_string()), "{err}");
+    assert!(err.contains(&shown.display().to_string()), "{err}");
     assert!(err.contains("--discard"), "{err}");
 
     let report = f.ok(&["prune", "api", "--discard"]);
