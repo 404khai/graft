@@ -104,6 +104,22 @@ and `graft init` there reports the existing Root. Tests:
 `registering_a_worktree_finds_the_root_it_belongs_to` (Andre/CAPY-1 report,
 items 7 and 8).
 
+Prune safety (GRAF-26, GRAF-29, ADR 0060): a graft that is not already pruned
+is refused when its working tree holds work in no commit, whatever its state.
+A landed graft is measured against the commit it landed, so the ordinary
+`land`/`integrate` → `prune` flow needs no flag while edits left in its stale
+tree are named; an adopted graft names what forgetting would drop and leaves
+its files; a virtual graft is measured from the landed commit rather than its
+base. `--discard` is the visible alias of `--force` that throws the work away.
+Tests: `prune_refuses_uncommitted_edits_in_a_landed_graft`,
+`prune_prunes_a_landed_graft_that_holds_only_what_landed`,
+`prune_refuses_commits_made_in_a_landed_graft`,
+`prune_after_reopen_is_refused_until_it_lands_again`,
+`prune_refuses_edits_left_in_a_landed_grafts_tree` (graft land),
+`prune_refuses_to_forget_an_adopted_tree_with_unlanded_work`,
+`prune_refuses_to_forget_a_landed_adopted_tree_with_later_work`,
+`prune_refuses_writes_made_to_a_landed_graft` (virtual).
+
 ## Phase 0 — Foundation
 
 Status: done (#1)

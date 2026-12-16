@@ -299,3 +299,58 @@ fn adopt_dry_run_writes_nothing() {
         "a dry run recorded one"
     );
 }
+
+/// Prune forgets an adopted graft but never removes its directory, so its
+/// unlanded work stays; the record is what would go, and that is named
+/// before it happens (GRAF-29, ADR 0060).
+#[test]
+fn prune_refuses_to_forget_an_adopted_tree_with_unlanded_work() {
+    let f = Fixture::new(&[("src/a.txt", "a\n")]);
+    let wt = f.worktree("api");
+    std::fs::write(wt.join("src/a.txt"), "a\nwork\n").unwrap();
+    f.ok(&["adopt", wt.to_str().unwrap()]);
+
+    let err = f.fails(&["prune", "api"]);
+    assert!(
+        err.contains(&format!("was adopted at {}", wt.display())),
+        "{err}"
+    );
+    assert!(err.contains("src/a.txt"), "{err}");
+    assert!(err.contains("--discard"), "{err}");
+    assert!(f.ok(&["ls"]).contains("api"), "the record was dropped");
+
+    // --discard forgets the graft and leaves every file alone.
+    let report = f.ok(&["prune", "api", "--discard"]);
+    assert!(report.contains("left"), "{report}");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("src/a.txt")).unwrap(),
+        "a\nwork\n"
+    );
+    assert!(f.ok(&["ls"]).contains("No grafts"));
+}
+
+/// The same rule for an adopted graft that has landed: what it holds beyond
+/// the landed commit is not lost from disk, but pruning drops it from the
+/// graft, so it is named first.
+#[test]
+fn prune_refuses_to_forget_a_landed_adopted_tree_with_later_work() {
+    let f = Fixture::new(&[("src/a.txt", "a\n")]);
+    let wt = f.worktree("api");
+    std::fs::write(wt.join("src/a.txt"), "a\nwork\n").unwrap();
+    git(&wt, &["commit", "-qam", "work"]);
+    f.ok(&["adopt", wt.to_str().unwrap()]);
+    f.ok(&["integrate", "api", "--onto", "land"]);
+
+    std::fs::write(wt.join("src/a.txt"), "a\nwork\nreview\n").unwrap();
+    let err = f.fails(&["prune", "api"]);
+    assert!(err.contains("has landed"), "{err}");
+    assert!(err.contains(&wt.display().to_string()), "{err}");
+    assert!(err.contains("--discard"), "{err}");
+
+    let report = f.ok(&["prune", "api", "--discard"]);
+    assert!(report.contains("left"), "{report}");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("src/a.txt")).unwrap(),
+        "a\nwork\nreview\n"
+    );
+}

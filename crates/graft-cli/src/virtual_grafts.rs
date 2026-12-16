@@ -41,12 +41,36 @@ pub(crate) fn diffs(
     record: &GraftRecord,
     warnings: &mut Vec<String>,
 ) -> anyhow::Result<Vec<FileDiff>> {
+    diffs_since(
+        home,
+        located,
+        root_dir,
+        mount,
+        record,
+        &record.base_commit,
+        warnings,
+    )
+}
+
+/// What graft `record` holds beyond the tree of `since`, the graft's delta
+/// laid over that commit instead of its base. For a landed graft `since` is
+/// the commit it landed, so what landed is not counted as work pruning
+/// would lose.
+fn diffs_since(
+    home: &graft_core::GraftHome,
+    located: &Located,
+    root_dir: &Path,
+    mount: &Path,
+    record: &GraftRecord,
+    since: &graft_core::CommitId,
+    warnings: &mut Vec<String>,
+) -> anyhow::Result<Vec<FileDiff>> {
     sync(home, located, record, warnings);
     let objects = ObjectStore::open(&located.repo);
     let layers = graft_fs::layer_mounts(&located.store, root_dir, record.id)?;
     let delta = located.store.delta(record.id)?;
     let blobs = BlobStore::new(root_dir.join("blobs"));
-    let diffs = graft_fs::virtual_diffs(&objects, &record.base_commit, layers, &delta, &blobs)?;
+    let diffs = graft_fs::virtual_diffs(&objects, since, layers, &delta, &blobs)?;
     let added: Vec<PathBuf> = diffs
         .iter()
         .filter(|d| d.change.kind == ChangeKind::Added)
@@ -80,31 +104,40 @@ pub(crate) fn disk(
     )?)
 }
 
-/// Why pruning would lose work, if it would: changes against the base, or
-/// commits in the graft's `.git` that Root does not have.
+/// Why pruning would lose work, if it would: what the graft holds beyond
+/// `since` (its base, or the commit a landed graft landed), or commits in
+/// the graft's `.git` that Root does not have.
 pub(crate) fn work_at_risk(
     home: &graft_core::GraftHome,
     located: &Located,
     root_dir: &Path,
     mount: &Path,
     record: &GraftRecord,
+    since: &graft_core::CommitId,
 ) -> anyhow::Result<Option<String>> {
     let mut why = String::new();
     let mut warnings = Vec::new();
-    let changes = diffs(home, located, root_dir, mount, record, &mut warnings)?;
+    let changes = diffs_since(home, located, root_dir, mount, record, since, &mut warnings)?;
     if !changes.is_empty() {
         let shown: Vec<_> = changes
             .iter()
             .take(5)
             .map(|d| d.change.path.display().to_string())
             .collect();
-        let _ = write!(why, "  changes since base: {}", shown.join(", "));
+        let what = if since == &record.base_commit {
+            "changes since base".to_owned()
+        } else {
+            format!("changes since it landed at {}", since.short(7))
+        };
+        let _ = write!(why, "  {what}: {}", shown.join(", "));
         if changes.len() > shown.len() {
             let _ = write!(why, " (and {} more)", changes.len() - shown.len());
         }
         why.push('\n');
     }
-    if has_git(located, root_dir, mount, record) {
+    if since == &record.base_commit && has_git(located, root_dir, mount, record) {
+        // A landed graft's delta already holds what its own commits changed,
+        // so comparing it with the landed commit covers them (ADR 0060).
         match GraftRepo::open(mount).and_then(|g| g.unintegrated(&located.repo)) {
             Ok(lost) => {
                 for l in lost {
