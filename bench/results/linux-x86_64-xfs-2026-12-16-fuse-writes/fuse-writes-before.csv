@@ -1,0 +1,6 @@
+run,fixture,method,workload,median_s,p95_s,min_s,max_s,samples,status
+1,tree-10k,graft-fuse,write-10k-small,5.4571,5.4571,5.4571,5.4571,1,ok
+1,tree-10k,graft-fuse,graft-status,0.0059,0.0059,0.0059,0.0059,1,ok
+1,tree-10k,graft-fuse,graft-diff,0.0065,0.0065,0.0065,0.0065,1,ok
+1,tree-10k,graft-fuse,graft-radar,0.0043,0.0043,0.0043,0.0043,1,ok
+1,tree-10k,graft-fuse,graft-ls,0.0083,0.0083,0.0083,0.0083,1,ok
