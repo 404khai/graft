@@ -10,7 +10,7 @@ use graft_core::{RootId, Timestamp};
 use graft_store::{RootRecord, SCHEMA_VERSION, Standing, Store, StoreError};
 use rusqlite::Connection;
 
-const MIGRATIONS: [&str; 12] = [
+const MIGRATIONS: [&str; 13] = [
     include_str!("../src/schema/v1.sql"),
     include_str!("../src/schema/v2.sql"),
     include_str!("../src/schema/v3.sql"),
@@ -23,6 +23,7 @@ const MIGRATIONS: [&str; 12] = [
     include_str!("../src/schema/v10.sql"),
     include_str!("../src/schema/v11.sql"),
     include_str!("../src/schema/v12.sql"),
+    include_str!("../src/schema/v13.sql"),
 ];
 
 fn record() -> RootRecord {
