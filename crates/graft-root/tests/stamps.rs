@@ -1,6 +1,8 @@
 //! What each platform's `stat` says about a file that was rewritten in place:
 //! printed, then asserted, so a landing's staging rests on a stamp that moves.
 
+#![allow(clippy::unwrap_used, clippy::print_stdout, clippy::print_stderr)]
+
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
 use std::time::Duration;

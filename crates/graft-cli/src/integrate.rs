@@ -788,6 +788,7 @@ fn commit_pending(
 /// written in is rehashed, and a checkout that was just created has all of
 /// its files in that second. On a 10 000-file tree that is 400-650 ms of
 /// hashing per landing; here it is the handful of files that differ.
+#[allow(clippy::print_stderr)] // diagnostics
 fn stage_changes(dir: &Path, before_gate: &ChangeTimes) -> anyhow::Result<bool> {
     let changed = GraftRepo::open(dir)?.changed_paths_after(Some(before_gate))?;
     if std::env::var_os("GRAFT_STAGE_DEBUG").is_some() {

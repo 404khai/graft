@@ -1488,6 +1488,7 @@ impl GraftRepo {
     /// # Errors
     ///
     /// Git and I/O errors.
+    #[allow(clippy::print_stderr, clippy::unnecessary_debug_formatting)] // diagnostics
     pub fn changed_paths_after(&self, before: Option<&ChangeTimes>) -> Result<Vec<PathBuf>> {
         let index = self
             .repo
@@ -1503,6 +1504,9 @@ impl GraftRepo {
             if std::fs::symlink_metadata(self.workdir.join(&rela)).is_ok()
                 || index.entry_by_path(path.as_bstr()).is_some()
             {
+                if std::env::var_os("GRAFT_STAGE_DEBUG").is_some() {
+                    eprintln!("stamp-debug status found {rela:?}");
+                }
                 paths.insert(rela);
             }
         }
@@ -1542,6 +1546,7 @@ impl GraftRepo {
     /// # Errors
     ///
     /// Git and I/O errors.
+    #[allow(clippy::print_stderr, clippy::unnecessary_debug_formatting)] // diagnostics
     pub fn change_times(&self) -> Result<ChangeTimes> {
         let index = self
             .repo
@@ -1562,7 +1567,7 @@ impl GraftRepo {
                 }
                 times.insert(rela, changed_at(&meta));
             } else if std::env::var_os("GRAFT_STAGE_DEBUG").is_some() {
-                eprintln!("stamp-debug snapshot {:?}: no stat", rela);
+                eprintln!("stamp-debug snapshot {rela:?}: no stat");
             }
         }
         Ok(ChangeTimes(times))
