@@ -186,6 +186,7 @@ pub fn tools() -> Vec<Tool> {
                 "properties": {
                     "name": {"type": "string", "description": NAME},
                     "command": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "Program and arguments, e.g. [\"cargo\", \"test\"]."},
+                    "cwd": {"type": "string", "description": "Run in this directory instead of the graft's root: a relative path is inside the graft, and a path that leaves the graft is refused."},
                     "timeout_secs": {"type": "integer", "minimum": 1, "maximum": 86400, "description": "Kill it after this many seconds (default 600)."},
                     "write": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths outside the graft to make writable for this run only, e.g. a tool's cache."},
                     "dev_caches": {"type": "boolean", "description": "Also make toolchain caches writable: on macOS the per-user cache and temp directories (clang module cache, xcrun) and SwiftPM's caches; on Linux ~/.cache. Shared with other runs, so off by default."}
@@ -578,6 +579,9 @@ pub fn invocation(name: &str, args: &JsonObject) -> Result<Invocation, String> {
         }
         "graft_run" => {
             a.extend(["run".to_owned(), required(args, "name")?]);
+            if let Some(dir) = word(args, "cwd")? {
+                a.push(format!("--cwd={dir}"));
+            }
             if args.contains_key("write") {
                 for p in strings(args, "write")? {
                     if !p.starts_with('/') {
@@ -775,6 +779,14 @@ mod tests {
         assert_eq!(
             call("graft_path", json!({"name": "a"})).unwrap(),
             ["path", "--json", "a"]
+        );
+        assert_eq!(
+            call(
+                "graft_run",
+                json!({"name": "a", "command": ["npm", "test"], "cwd": "web"})
+            )
+            .unwrap(),
+            ["run", "a", "--cwd=web", "--", "npm", "test"]
         );
         assert_eq!(
             call("graft_list", json!({})).unwrap(),

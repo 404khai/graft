@@ -1,4 +1,4 @@
-# 0075: Prune refuses a graft a process is working in
+# 0077: Prune refuses a graft a process is working in
 
 Status: accepted
 

@@ -1135,7 +1135,7 @@ mod fuse {
         let path = new_fuse(home.path(), repo.path(), "busy");
         let open = std::fs::File::open(path.join("README.md")).unwrap();
         // This process holds the file, so prune refuses and names it
-        // (ADR 0075); `--discard` is what takes it to the busy unmount.
+        // (ADR 0077); `--discard` is what takes it to the busy unmount.
         graft_d(home.path())
             .current_dir(repo.path())
             .args(["prune", "busy"])
