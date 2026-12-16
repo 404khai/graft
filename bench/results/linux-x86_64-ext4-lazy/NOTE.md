@@ -15,6 +15,9 @@ Files here:
   stored, reading every file once, random 4 KiB reads and `find -type f`.
 - `workloads.csv`, `workloads.md`, `workloads-header.md` —
   `graft-bench workloads --backends reflink,fuse --runs 2 --samples 3`.
+- `workloads-rerun.csv`, `workloads-rerun.md` — the same command again on the
+  merged tree, as a check that the table below did not depend on one day's
+  machine (see "Confirmation run").
 - `build.csv` — `build.sh` here: a real `cargo build --release -p graft-cli`,
   the graft repo's sources copied into a workspace of the fixture with a
   cold `target/`, two runs each.
@@ -62,6 +65,10 @@ load average started at 2.3 and 12 of 20 values are within ±10% over the
 two runs, so treat the small differences as noise and the ratios as the
 signal.
 
+The small-write loss is the least stable number here: across the two tables it
+is 12.0 s / 12.8 s on the first run and 9.0 s on the confirmation run, so it is
+35–55× a copy rather than a fixed 52×.
+
 The 1 GiB write is marked ⚠: on this volume it is dominated by writeback and
 moved between 2.3 s and 14 s across samples, so only the request count behind
 it (1 024 for a gibibyte instead of 8 192) is a result. The lazy backend still
@@ -70,3 +77,28 @@ on nothing but create time and disk. What is left
 is one FUSE request round trip per operation, which costs 5–15 µs here; a
 `git status`, `rg` or `find` over 30 000 entries issues tens of thousands
 of them.
+
+## Confirmation run
+
+`workloads-rerun.*` repeats `graft-bench workloads` on the branch merged with
+`main` after the fixes, at load average 4.1 (busier than the run above).
+Medians over two runs of three samples:
+
+| workload | copy graft | lazy after | worktree |
+| --- | ---: | ---: | ---: |
+| build-cold | 842 ms | 2.10 s | 807 ms |
+| test | 157 ms | 169 ms | 146 ms |
+| git-status | 49 ms | 80 ms | 47 ms |
+| git-diff | 26 ms | 26 ms | 41 ms |
+| git-commit | 46 ms | 57 ms | 66 ms |
+| rg | 60 ms | 284 ms | 52 ms |
+| find | 24 ms | 124 ms | 19 ms |
+| ls-R | 220 ms | 278 ms | 191 ms |
+| write-10k-small | 259 ms | 8.99 s | 234 ms |
+| write-1gib | 3.19 s | 3.31 s | 3.17 s |
+
+Every ratio in the main table reproduces within its spread: `ls -R` is 1.3× a
+worktree here and 1.7× there, `rg` 4.7× against 5.8×, `find` 6.5× against
+5.1×, the cold build 2.6× against 2.3×. The one number that moved in the
+graft's favour is the 1 GiB write, which is the writeback-dominated one: on a
+quiet volume it is not distinguishable from the copy.

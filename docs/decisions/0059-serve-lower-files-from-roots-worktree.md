@@ -101,6 +101,15 @@ The write path got two changes that survived measurement:
 - A 1 MiB maximum write, so a large sequential write costs 1 024 requests
   per GiB instead of 8 192.
 
+One more was taken out for a reason that is not yet understood: counting the
+`getxattr`/`listxattr` requests in the shared operation table (the table
+`graft stats` reads) made `conformance::concurrent_writers` return zeroed file
+contents about three runs in five, with every other change in this branch
+disabled. Removing the two counters and keeping the `ENOTSUP` answers makes the
+suite pass on repeated runs. Two atomic increments should not be able to do
+that, so the mechanism is unexplained rather than fixed; the counters bought
+nothing, so they are gone.
+
 Two others were measured and taken out again, because they put a guarantee at
 risk for a gain the benchmark could not see:
 
@@ -136,3 +145,11 @@ risk for a gain the benchmark could not see:
 - `FUSE_PASSTHROUGH` remains the way to remove the per-request cost entirely;
   it is worth a phase once 6.9 is common, and the daemon already logs the
   negotiated capabilities.
+- This does not make the lazy backend the default on a filesystem without
+  reflinks. It closes most of the read gap and none of the metadata gap: a
+  copy is still 5–6× faster at `rg`, `ls -R` and `find`, and 45× faster at
+  10 000 small writes, because each of those writes is still two SQLite
+  transactions and two FUSE requests. Choosing between the two is a per-Root
+  decision (`graft new --backend fuse` where disk binds, the copy where
+  latency does), and turning lazy on by default belongs to a later
+  default-backend decision once small writes are cheap.
