@@ -39,8 +39,16 @@ pub fn probe_reflink(dir: &Path) -> io::Result<bool> {
     let dst = scratch.path().join("dst");
     std::fs::write(&src, PROBE_CONTENTS)?;
 
-    let supported = match sys::reflink(&src, &dst) {
-        Ok(()) => {
+    let source = std::fs::File::open(&src)?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt as _;
+        source.metadata()?.permissions().mode() & 0o7777
+    };
+    #[cfg(not(unix))]
+    let mode = 0o644;
+    let supported = match sys::reflink(&src, &source, &dst, mode) {
+        Ok(_) => {
             if std::fs::read(&dst)? != PROBE_CONTENTS {
                 return Err(io::Error::other("reflinked file has different contents"));
             }
