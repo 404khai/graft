@@ -1288,6 +1288,9 @@ mod fuse {
         let home = tempfile::tempdir().unwrap();
         let _daemon = Daemon(home.path());
         let repo = crate::git_repo();
+        // A landing that needs a commit in Root runs git without our env.
+        git_ok(repo.path(), &["config", "user.name", "Graft Test"]);
+        git_ok(repo.path(), &["config", "user.email", "test@graft.invalid"]);
         init(home.path(), repo.path());
 
         // Only what landed is in its delta: nothing to ask about.
