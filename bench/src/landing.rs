@@ -504,7 +504,7 @@ fn render_tables(rows: &[LandRow], fixtures: &[&str], methods: &[&str]) -> Strin
     for fixture in fixtures {
         let _ = write!(
             out,
-            "\n## {fixture}\n\n| operation | {} |\n| --- |{}\\n",
+            "\n## {fixture}\n\n| operation | {} |\n| --- |{}\n",
             methods.join(" | "),
             " ---: |".repeat(methods.len())
         );
@@ -651,6 +651,39 @@ mod tests {
             ..row.clone()
         };
         assert_eq!(LandRow::from_csv(&failed.to_csv()).unwrap(), failed);
+    }
+
+    #[test]
+    fn tables_put_a_real_newline_after_the_separator() {
+        let rows = [
+            LandRow {
+                run: 1,
+                fixture: "rust".into(),
+                method: "graft".into(),
+                op: LandOp::Land.name().into(),
+                median_s: 0.4,
+                min_s: 0.4,
+                max_s: 0.4,
+                samples: 1,
+                tree: "abc".into(),
+                status: "ok".into(),
+            },
+            LandRow {
+                run: 1,
+                fixture: "rust".into(),
+                method: "worktree".into(),
+                op: LandOp::Land.name().into(),
+                median_s: 0.5,
+                min_s: 0.5,
+                max_s: 0.5,
+                samples: 1,
+                tree: "abc".into(),
+                status: "ok".into(),
+            },
+        ];
+        let md = summary(&rows, "# L\n");
+        assert!(!md.contains(r"\n"), "escaped newline in table: {md}");
+        assert!(md.contains("| --- | ---: | ---: |\n| "), "{md}");
     }
 
     #[test]
