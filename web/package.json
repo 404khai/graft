@@ -8,6 +8,7 @@
     "build": "tsc --noEmit && vite build && vite build --ssr src/entry-server.tsx --outDir dist-ssr && node scripts/prerender.mjs",
     "preview": "vite preview",
     "figures": "node scripts/build-figures.mjs",
+    "cli": "node scripts/build-cli-reference.mjs",
     "og": "sh scripts/og.sh"
   },
   "dependencies": {

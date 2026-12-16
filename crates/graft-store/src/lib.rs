@@ -106,6 +106,11 @@ pub struct GraftRecord {
     /// for a graft whose working tree graft created under its mounts
     /// directory (ADR 0051).
     pub workdir: Option<PathBuf>,
+    /// The ref the graft was based on, as `graft new` was told to read it:
+    /// the branch Root's HEAD was on, the `--from` ref, or `[new] from`
+    /// (ADR 0073). `None` for grafts recorded before schema v12 and for a
+    /// graft whose base a rebase or reopen moved.
+    pub base_ref: Option<String>,
 }
 
 /// A layer recorded in the layer cache.
@@ -413,6 +418,7 @@ impl Store {
             budded_from: None,
             blueprint: None,
             workdir: None,
+            base_ref: None,
         };
         let result = self.conn.execute(
             "INSERT INTO grafts (graft_id, name, base_commit, state, created_at, updated_at, backend)
@@ -466,6 +472,7 @@ impl Store {
             budded_from: None,
             blueprint: None,
             workdir: Some(workdir.to_owned()),
+            base_ref: None,
         };
         let result = self.conn.execute(
             "INSERT INTO grafts (graft_id, name, base_commit, state, created_at, updated_at, backend, workdir)
@@ -503,7 +510,7 @@ impl Store {
         self.query_grafts("WHERE state <> 'pruned' AND workdir IS NOT NULL", [])
     }
 
-    const GRAFT_COLUMNS: &'static str = "graft_id, name, base_commit, state, created_at, updated_at, backend, budded_from, blueprint, workdir";
+    const GRAFT_COLUMNS: &'static str = "graft_id, name, base_commit, state, created_at, updated_at, backend, budded_from, blueprint, workdir, base_ref";
 
     fn decode_graft(&self, row: &rusqlite::Row<'_>) -> rusqlite::Result<Result<GraftRecord>> {
         let id: String = row.get(0)?;
@@ -516,6 +523,7 @@ impl Store {
         let budded_from: Option<String> = row.get(7)?;
         let blueprint: Option<String> = row.get(8)?;
         let workdir: Option<Vec<u8>> = row.get(9)?;
+        let base_ref: Option<String> = row.get(10)?;
         Ok((|| {
             Ok(GraftRecord {
                 id: id
@@ -541,6 +549,7 @@ impl Store {
                     .map_err(|e| self.corrupt(format!("grafts.budded_from: {e}")))?,
                 blueprint,
                 workdir: workdir.map(graft_core::path_from_bytes),
+                base_ref,
             })
         })())
     }
@@ -791,7 +800,8 @@ impl Store {
 
     /// Moves a graft to `next`, enforcing [`GraftState::can_become`].
     ///
-    /// Moves graft `id` to a new base commit (`graft rebase`).
+    /// Moves graft `id` to a new base commit (`graft rebase`). The ref it
+    /// was based on no longer names its base, so it is dropped.
     ///
     /// # Errors
     ///
@@ -799,8 +809,25 @@ impl Store {
     pub fn set_base(&mut self, id: GraftId, base: &CommitId) -> Result<()> {
         self.conn
             .execute(
-                "UPDATE grafts SET base_commit = ?2, updated_at = ?3 WHERE graft_id = ?1",
+                "UPDATE grafts SET base_commit = ?2, base_ref = NULL, updated_at = ?3
+                 WHERE graft_id = ?1",
                 (id.to_string(), base.as_str(), Timestamp::now().as_millis()),
+            )
+            .map_err(|e| self.sql(e))?;
+        Ok(())
+    }
+
+    /// Records the ref graft `id` was based on, as `graft new` was told to
+    /// read it (ADR 0073).
+    ///
+    /// # Errors
+    ///
+    /// SQLite errors, including a ref longer than 255 bytes.
+    pub fn set_base_ref(&mut self, id: GraftId, base_ref: &str) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE grafts SET base_ref = ?2, updated_at = ?3 WHERE graft_id = ?1",
+                (id.to_string(), base_ref, Timestamp::now().as_millis()),
             )
             .map_err(|e| self.sql(e))?;
         Ok(())

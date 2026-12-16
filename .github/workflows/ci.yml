@@ -259,6 +259,13 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
       - run: cargo doc --workspace --no-deps --document-private-items --locked
+      # The site's command reference is generated from `graft --help`, so a new
+      # command or flag has to be regenerated with it rather than documented twice.
+      - name: cli reference matches the binary
+        run: |
+          cargo build --locked -p graft-cli
+          node web/scripts/build-cli-reference.mjs
+          git diff --exit-code -- web/src/generated/cli.ts
 
   privileged-fs:
     name: privileged fs tests (linux)

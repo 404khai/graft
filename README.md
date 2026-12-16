@@ -84,6 +84,7 @@ graft status auth         # what changed since the base
 graft diff auth           # as a unified diff; --stat for a summary
 graft diff                # in a graft, its diff; in Root, a summary of every live graft
 graft prune auth          # refuses if work would be lost; --discard throws it away
+graft forget              # remove this Root's records; no file is touched
 ```
 
 From outside the repository, use `graft exec auth --root /path/to/repo --
@@ -263,6 +264,35 @@ its own repository into. See
 [ADR 0051](docs/decisions/0051-adopt-existing-checkout.md).
 
 
+### One repository is one Root
+
+A repository is registered as a Root once. A `git worktree` of it, or any
+checkout sharing its git directory, is that Root: `graft init` there says
+so rather than registering a second one. `graft root` prints the
+repository's git directory next to the Root, so two Roots for one
+repository are visible (both print the same `repository`), `graft ls` warns
+about it, and `graft root --json` lists them under `second_roots`.
+
+That happens when a Root was registered from a checkout that was removed or
+moved, and the repository was registered again somewhere else. The old
+record is no longer anything you can use, and `graft forget` removes it:
+
+```sh
+graft root --json                  # second_roots names the other Root, if any
+graft forget 3cc34069              # its id, or the first characters of it
+graft forget --path /work/wt       # or the repository it was registered from
+```
+
+`graft forget` deletes a Root's records under `$GRAFT_HOME` — its database,
+blobs and layers — and touches no file outside it: the repository stays
+where it is, and `graft init` registers it again if you need it back. It
+refuses while the Root holds a graft, since a graft's work has to be landed
+or discarded by `graft prune` first, which is the command that knows how to
+tell. Prune also removes the graft's refs in the repository, so forgetting
+normally leaves nothing behind; a prune or land that was killed can leave one
+`refs/graft/*` entry that `graft forget` does not look for (KHA-10). See
+[ADR 0074](docs/decisions/0074-one-repository-one-root.md).
+
 Split a task before agents start: `graft plan task.md` reads the files and
 symbols the task names, partitions them along the code's dependency graph
 so tightly coupled files stay together, puts changes to shared hub files in
@@ -290,6 +320,37 @@ remove` leaves them to `graft prune`. Because they are ordinary worktrees,
 git's rule applies: two worktrees cannot have the same branch checked out.
 Existing grafts keep their layout; see
 [ADR 0036](docs/decisions/0036-grafts-as-git-worktrees.md).
+
+### Base grafts on the default branch
+
+`graft new` starts a graft from Root's HEAD, and Root is usually on the
+branch you were last working on, not the one pull requests target. When
+that branch is not the repository's default branch (`origin/HEAD`, else
+`origin/main`), `graft new` says so and how far apart they are, so a wrong
+base is noticed before it becomes a wrong pull request:
+
+```
+graft: warning: graft auth was cut from Root's HEAD on feat/login at 1f3c9ab,
+1 commit ahead of and 3 commits behind origin/main; so its pull request would
+carry 1 commit origin/main does not have and miss 3 it has; create the next one
+with `graft new <name> --from origin/main`, or set `[new] from = "origin/main"`
+in config.toml
+```
+
+Pass `--from origin/main` to base one graft there, or set the base once
+for every graft:
+
+```toml
+# $GRAFT_HOME/config.toml
+[new]
+from = "origin/main"
+```
+
+`graft ls --json` reports each graft's `base_ref` and its distance from the
+default branch (`default_branch: {name, behind, ahead}`), so a stale graft
+is visible without recreating it. An explicitly chosen base is never
+warned about. See
+[ADR 0073](docs/decisions/0073-warn-when-a-grafts-base-is-not-the-default-branch.md).
 
 ### Use it from an agent (MCP)
 

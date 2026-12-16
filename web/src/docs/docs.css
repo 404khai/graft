@@ -176,6 +176,7 @@
 .doc-prose p { font-size: 15px; line-height: 1.75; color: var(--ink-2); margin-bottom: 16px; }
 .doc-prose b { color: var(--ink); font-weight: 600; }
 .doc-prose a { color: var(--green); text-decoration: underline; text-underline-offset: 3px; }
+.doc-prose h3 { font: 600 18px/1.3 var(--font-mono); color: var(--ink); margin: 36px 0 8px; scroll-margin-top: 96px; }
 .doc-prose :not(pre) > code, .doc-terms code, .doc-table code {
   font: 13px var(--font-mono); padding: 2px 6px; border-radius: 4px; background: var(--panel); border: 1px solid var(--rule); color: var(--ink);
 }
@@ -191,6 +192,7 @@
   font-size: 11px; letter-spacing: .1em; text-transform: uppercase; color: var(--night-muted);
 }
 .doc-code code { font: inherit; }
+.doc-code.doc-help { white-space: pre-wrap; word-break: break-word; }
 .doc-code-note { color: var(--night-muted); }
 
 .doc-terms { display: grid; grid-template-columns: 120px 1fr; gap: 14px 24px; margin: 0; }
