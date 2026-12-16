@@ -1,4 +1,4 @@
-# 0073: Say which graft wrote a Root, and whether this binary can open it
+# 0079: Say which graft wrote a Root, and whether this binary can open it
 Status: accepted
 
 ## Context

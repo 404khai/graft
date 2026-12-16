@@ -348,7 +348,7 @@ impl Store {
     /// What this open migrated, when it migrated: the schema version the
     /// database was at, and the graft recorded as having written it before.
     /// Migrations are one-way, so a caller that gets `Some` here is the one
-    /// that made the Root unreadable to older grafts (ADR 0073).
+    /// that made the Root unreadable to older grafts (ADR 0079).
     #[must_use]
     pub fn schema_upgraded(&self) -> Option<(u32, Option<&str>)> {
         self.upgraded

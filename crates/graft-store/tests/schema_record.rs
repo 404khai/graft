@@ -1,5 +1,5 @@
 //! What a Root says about the graft that wrote it, and what a build says
-//! about a Root it cannot read (ADR 0073).
+//! about a Root it cannot read (ADR 0079).
 //!
 //! Fixture helpers outside #[test] fns: panicking on setup failure is the point.
 #![allow(clippy::unwrap_used)]
@@ -35,14 +35,6 @@ fn record() -> RootRecord {
 
 /// Leaves the database in `dir` as a graft at `version` would have.
 fn database_at(dir: &Path, version: u32) {
-<<<<<<< HEAD
-=======
-    assert_eq!(
-        u32::try_from(MIGRATIONS.len()).unwrap(),
-        SCHEMA_VERSION,
-        "add every new migration here"
-    );
->>>>>>> c8cb7cc (test(store): keep the migration list tied to the schema version)
     std::fs::create_dir_all(dir).unwrap();
     let db = Store::db_path(dir);
     let conn = Connection::open(&db).unwrap();

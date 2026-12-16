@@ -210,7 +210,7 @@ pub fn locate(home: &GraftHome, start: &Path) -> Result<Located> {
         return Ok(found);
     }
     // A Root this build cannot open is still this repository's Root: saying
-    // so beats sending the user to `graft init` (ADR 0073).
+    // so beats sending the user to `graft init` (ADR 0079).
     if let Some(e) = unreadable_root(home, &repo) {
         return Err(e);
     }

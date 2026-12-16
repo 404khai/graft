@@ -4,7 +4,7 @@
 //! and migrations are one-way: the older graft can no longer open that Root
 //! afterwards. On a machine where several agents share one Root, the command
 //! that moved it should say so rather than leave the next agent to hit a
-//! refusal with no explanation (ADR 0073). `graft doctor` always reports it.
+//! refusal with no explanation (ADR 0079). `graft doctor` always reports it.
 //!
 //! Said once per process, on stderr, so scripts that read stdout are
 //! unaffected.

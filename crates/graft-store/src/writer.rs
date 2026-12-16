@@ -5,7 +5,7 @@
 //! person guessing whether the binary in front of them is the one that moved
 //! the Root forward. Graft records that in a sidecar next to the database
 //! rather than inside it, so recording it can never make a Root unreadable
-//! to an older graft (ADR 0073).
+//! to an older graft (ADR 0079).
 //!
 //! The file is UTF-8 text, one `key=value` per line, mode 0600:
 //!

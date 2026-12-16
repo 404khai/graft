@@ -6,7 +6,7 @@
 //! connection: `PRAGMA user_version`, the `roots` row when there is one, and
 //! the [`crate::writer`] record next to the file. Nothing here takes
 //! the write lock, so a Root whose graft is running is inspected as it is
-//! (ADR 0073).
+//! (ADR 0079).
 
 use std::path::{Path, PathBuf};
 
