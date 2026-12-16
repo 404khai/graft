@@ -7,7 +7,7 @@ use anyhow::Context;
 use graft_blueprint::{BLUEPRINT_FILE, append_radar_test, parse_radar, suggest_radar_test};
 use graft_core::GraftState;
 use graft_root::Repo;
-use graft_store::{Registration, registry};
+use graft_store::{Registration, RootRecord, Store, registry};
 
 use crate::{Environment, Output};
 
@@ -36,6 +36,28 @@ pub(crate) struct InitArgs {
 pub(crate) struct RootArgs {
     /// A path inside the repository. Defaults to the current directory.
     path: Option<PathBuf>,
+    /// Print JSON: `{root, path, repository, first_commit, head: {commit,
+    /// branch}, registered, grafts, schema, database, second_roots:
+    /// [{root, path, path_state, why}]}`. Two Roots for one repository have
+    /// the same `repository` (git's common directory); `second_roots` names
+    /// the others.
+    #[arg(long)]
+    json: bool,
+}
+
+/// Arguments for `graft forget`.
+#[derive(Debug, clap::Args)]
+pub(crate) struct ForgetArgs {
+    /// The Root to unregister: its id, the first few characters of it, or a
+    /// path inside its repository. Defaults to the Root of the current
+    /// directory.
+    target: Option<String>,
+    /// Forget the Root whose repository holds this path.
+    #[arg(long, value_name = "PATH", conflicts_with = "target")]
+    path: Option<PathBuf>,
+    /// Print JSON: `{root, path, path_state, forgotten, freed_bytes, left}`.
+    #[arg(long)]
+    json: bool,
 }
 
 fn discover(path: Option<&PathBuf>, env: &Environment) -> anyhow::Result<Repo> {
@@ -74,7 +96,17 @@ pub(crate) fn init(args: &InitArgs, env: &Environment) -> anyhow::Result<Output>
     };
     let radar = radar_setup(repo.workdir(), args.radar.as_deref())?;
     let text = text + &radar.text;
-    Ok(Output::stdout(text).json_if(args.json, || {
+    let mut out = Output::stdout(text);
+    // A Root registered from a checkout that has since gone is left behind
+    // by the registration that just happened, and nothing integrates across
+    // two Roots (ADR 0073).
+    if created
+        && let Ok(second) = registry::second_roots(home, &repo, record.id)
+        && let Some(warning) = second_roots_warning(&record, &second)
+    {
+        out.warnings.push(warning);
+    }
+    Ok(out.json_if(args.json, || {
         serde_json::json!({
             "root": record.id.to_string(),
             "path": record.path,
@@ -182,7 +214,7 @@ fn radar_setup(top: &Path, write: Option<&str>) -> anyhow::Result<RadarSetup> {
 }
 
 /// Prints the Root for the repository.
-pub(crate) fn show(args: &RootArgs, env: &Environment) -> anyhow::Result<String> {
+pub(crate) fn show(args: &RootArgs, env: &Environment) -> anyhow::Result<Output> {
     let home = env.require_home()?;
     let start = args.path.as_deref().unwrap_or_else(|| env.start());
     let registry::Located {
@@ -192,32 +224,244 @@ pub(crate) fn show(args: &RootArgs, env: &Environment) -> anyhow::Result<String>
         ..
     } = registry::locate(home, start)?;
 
-    let head = match (repo.head_commit(), repo.head_ref()) {
+    let (head, branch, head_text) = match (repo.head_commit(), repo.head_ref()) {
         (Ok(commit), Ok(Some(name))) => {
-            let branch = name.strip_prefix("refs/heads/").unwrap_or(&name);
-            format!("{commit} ({branch})")
+            let branch = name.strip_prefix("refs/heads/").unwrap_or(&name).to_owned();
+            let text = format!("{commit} ({branch})");
+            (Some(commit), Some(branch), text)
         }
-        (Ok(commit), Ok(None)) => format!("{commit} (detached)"),
-        (Err(e), _) | (_, Err(e)) => format!("unknown ({e})"),
+        (Ok(commit), Ok(None)) => (Some(commit.clone()), None, format!("{commit} (detached)")),
+        (Err(e), _) | (_, Err(e)) => (None, None, format!("unknown ({e})")),
     };
     let grafts = store
         .grafts()?
         .into_iter()
         .filter(|g| g.state != GraftState::Pruned)
         .count();
+    // Git's common directory is the repository: a worktree of this repository,
+    // or a checkout graft can never integrate with, shares it (ADR 0073).
+    let repository = repo.common_dir().canonicalize().ok();
+    let second = registry::second_roots(home, &repo, record.id)?;
 
-    let mut out = String::new();
-    row(&mut out, "root", record.id);
-    row(&mut out, "path", record.path.display());
-    row(&mut out, "first commit", &record.first_commit);
-    row(&mut out, "head", head);
-    row(&mut out, "registered", record.registered_at);
-    row(&mut out, "grafts", grafts);
+    let mut out = Output::default();
+    row(&mut out.stdout, "root", record.id);
+    row(&mut out.stdout, "path", record.path.display());
     row(
-        &mut out,
+        &mut out.stdout,
+        "repository",
+        repository
+            .as_deref()
+            .map_or_else(|| "unknown".to_owned(), |p| p.display().to_string()),
+    );
+    row(&mut out.stdout, "first commit", &record.first_commit);
+    row(&mut out.stdout, "head", head_text);
+    row(&mut out.stdout, "registered", record.registered_at);
+    row(&mut out.stdout, "grafts", grafts);
+    row(
+        &mut out.stdout,
         "schema",
         format_args!("v{}", store.schema_version()?),
     );
-    row(&mut out, "database", store.path().display());
-    Ok(out)
+    row(&mut out.stdout, "database", store.path().display());
+    if let Some(warning) = second_roots_warning(&record, &second) {
+        out.warnings.push(warning);
+    }
+    Ok(out.json_if(args.json, || {
+        serde_json::json!({
+            "root": record.id.to_string(),
+            "path": record.path,
+            "repository": repository,
+            "first_commit": record.first_commit,
+            "head": {"commit": head, "branch": branch},
+            "registered": record.registered_at.to_string(),
+            "grafts": grafts,
+            "schema": store.schema_version().ok(),
+            "database": store.path(),
+            "second_roots": second_roots_json(&second),
+        })
+    }))
+}
+
+/// The JSON of the Roots other than this one that are the same repository.
+pub(crate) fn second_roots_json(second: &[registry::SecondRoot]) -> serde_json::Value {
+    serde_json::Value::Array(
+        second
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "root": s.record.id.to_string(),
+                    "path": s.record.path,
+                    "path_state": s.path.as_str(),
+                    "why": s.why.as_str(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// What a command says when another Root is registered for this repository:
+/// which Roots there are, and the one command that removes a record without
+/// touching a file.
+pub(crate) fn second_roots_warning(
+    this: &RootRecord,
+    second: &[registry::SecondRoot],
+) -> Option<String> {
+    if second.is_empty() {
+        return None;
+    }
+    let ids: Vec<String> = second.iter().map(|s| s.record.id.to_string()).collect();
+    let mut warning = format!(
+        "{} for this repository, and graft integrates within one Root: {} ({}, this one)",
+        crate::grafts::plural(
+            second.len() + 1,
+            "Root is registered",
+            "Roots are registered"
+        ),
+        this.id,
+        this.path.display()
+    );
+    for s in second {
+        let _ = write!(
+            warning,
+            "; {} ({}, {})",
+            s.record.id,
+            s.record.path.display(),
+            s.why.as_str()
+        );
+    }
+    let _ = write!(
+        warning,
+        ". Remove another one's records with `graft forget {}`, which touches no files",
+        ids[0]
+    );
+    Some(warning)
+}
+
+/// `graft forget`: removes a Root's records under `$GRAFT_HOME` and leaves
+/// every file where it is.
+///
+/// Refuses while the Root holds a graft that is not pruned: proving a graft's
+/// work is landed or empty is `graft prune`'s job (ADR 0060), and forget does
+/// not repeat it (ADR 0073).
+pub(crate) fn forget(args: &ForgetArgs, env: &Environment) -> anyhow::Result<Output> {
+    let home = env.require_home()?;
+    let (record, store) = match (&args.target, &args.path) {
+        (Some(given), _) => find_root(home, given)?,
+        (None, Some(path)) => {
+            let located = registry::locate(home, path)
+                .with_context(|| format!("finding the Root that holds {}", path.display()))?;
+            (located.record, located.store)
+        }
+        (None, None) => {
+            let located = registry::locate(home, env.start())?;
+            (located.record, located.store)
+        }
+    };
+    let held: Vec<_> = store
+        .grafts()?
+        .into_iter()
+        .filter(|g| g.state != GraftState::Pruned)
+        .collect();
+    if !held.is_empty() {
+        let mut listed = String::new();
+        for g in &held {
+            let _ = writeln!(listed, "  graft {} ({})", g.name, g.state.as_str());
+        }
+        return Err(crate::agent::coded(
+            "root_holds_grafts",
+            format!(
+                "Root {} ({}) holds grafts, and forgetting it would forget their work too:
+{listed}",
+                record.id,
+                record.path.display()
+            ),
+            Some(format!(
+                "prune them first, each of which refuses when work would be lost and `--discard` throws it away: {}; then `graft forget {}`",
+                held.iter()
+                    .map(|g| format!("`graft prune {}`", g.name))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                record.id
+            )),
+        ));
+    }
+    let state = registry::path_state(&record);
+    let dir = home.root_dir(&record.id);
+    let freed = graft_fs::unshared_bytes(&dir).ok();
+    drop(store);
+    std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))?;
+
+    let mut out = Output::default();
+    let freed_text = freed.map_or_else(String::new, |bytes| {
+        format!("; {} freed", graft_fs::human_bytes(bytes))
+    });
+    let _ = writeln!(
+        out.stdout,
+        "Forgot Root {} ({}){freed_text}",
+        record.id,
+        record.path.display()
+    );
+    let left = match state {
+        registry::PathState::Present => {
+            let _ = writeln!(
+                out.stdout,
+                "  left {} and every file in it untouched; `graft init` there registers it again",
+                record.path.display()
+            );
+            vec![record.path.clone()]
+        }
+        registry::PathState::Replaced | registry::PathState::Missing => {
+            let _ = writeln!(
+                out.stdout,
+                "  left {} untouched: it no longer holds that repository",
+                record.path.display()
+            );
+            vec![record.path.clone()]
+        }
+    };
+    Ok(out.json_if(args.json, || {
+        serde_json::json!({
+            "root": record.id.to_string(),
+            "path": record.path,
+            "path_state": state.as_str(),
+            "forgotten": true,
+            "freed_bytes": freed,
+            "left": left,
+        })
+    }))
+}
+
+/// The Root `given` names: its id or the first characters of it, else a path
+/// inside its repository.
+fn find_root(home: &graft_core::GraftHome, given: &str) -> anyhow::Result<(RootRecord, Store)> {
+    let roots = registry::list_roots(home)?;
+    let by_id: Vec<_> = roots
+        .iter()
+        .filter(|(record, _)| record.id.to_string().starts_with(given))
+        .collect();
+    match by_id.as_slice() {
+        [(record, _)] => return Ok(((*record).clone(), Store::open(&home.root_dir(&record.id))?)),
+        [] => {}
+        _ => {
+            let listed = by_id
+                .iter()
+                .map(|(record, _)| format!("  {}  {}", record.id, record.path.display()))
+                .collect::<Vec<_>>()
+                .join("\n");
+            anyhow::bail!("{given} is the start of more than one Root:\n{listed}");
+        }
+    }
+    if Path::new(given).exists() {
+        let located = registry::locate(home, Path::new(given))?;
+        return Ok((located.record, located.store));
+    }
+    let listed = roots
+        .iter()
+        .map(|(record, _)| format!("  {}  {}", record.id, record.path.display()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if roots.is_empty() {
+        anyhow::bail!("no Roots are registered in {}", home.roots_dir().display());
+    }
+    anyhow::bail!("no Root starts with {given}; registered Roots are:\n{listed}");
 }

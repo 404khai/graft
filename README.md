@@ -84,6 +84,7 @@ graft status auth         # what changed since the base
 graft diff auth           # as a unified diff; --stat for a summary
 graft diff                # in a graft, its diff; in Root, a summary of every live graft
 graft prune auth          # refuses if work would be lost; --discard throws it away
+graft forget              # remove this Root's records; no file is touched
 ```
 
 From outside the repository, use `graft exec auth --root /path/to/repo --
@@ -262,6 +263,32 @@ Root's `.git`), so commit with `graft exec` or use a directory graft wrote
 its own repository into. See
 [ADR 0051](docs/decisions/0051-adopt-existing-checkout.md).
 
+
+### One repository is one Root
+
+A repository is registered as a Root once. A `git worktree` of it, or any
+checkout sharing its git directory, is that Root: `graft init` there says
+so rather than registering a second one. `graft root` prints the
+repository's git directory next to the Root, so two Roots for one
+repository are visible (both print the same `repository`), `graft ls` warns
+about it, and `graft root --json` lists them under `second_roots`.
+
+That happens when a Root was registered from a checkout that was removed or
+moved, and the repository was registered again somewhere else. The old
+record is no longer anything you can use, and `graft forget` removes it:
+
+```sh
+graft root --json                  # second_roots names the other Root, if any
+graft forget 3cc34069              # its id, or the first characters of it
+graft forget --path /work/wt       # or the repository it was registered from
+```
+
+`graft forget` deletes a Root's records under `$GRAFT_HOME` — its database,
+blobs and layers — and touches no file outside it: the repository stays
+where it is, and `graft init` registers it again if you need it back. It
+refuses while the Root holds a graft, since a graft's work has to be landed
+or discarded by `graft prune` first, which is the command that knows how to
+tell. See [ADR 0073](docs/decisions/0073-one-repository-one-root.md).
 
 Split a task before agents start: `graft plan task.md` reads the files and
 symbols the task names, partitions them along the code's dependency graph

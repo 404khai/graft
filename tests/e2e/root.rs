@@ -398,3 +398,324 @@ fn a_directory_with_no_root_below_it_is_still_not_a_repository() {
         .failure()
         .stderr(predicate::str::starts_with("graft: not a git repository: "));
 }
+
+/// The id `graft root --json` reports for `dir`.
+fn root_of(home: &Path, dir: &Path) -> String {
+    let json: serde_json::Value = serde_json::from_str(&stdout_of(
+        graft(home).args(["root", "--json"]).current_dir(dir),
+    ))
+    .unwrap();
+    json["root"].as_str().unwrap().to_owned()
+}
+
+/// A Root registered from inside one of its own worktrees, whose checkout is
+/// then removed: the second Root the next registration leaves behind
+/// (ADR 0073). Returns the stale Root's id and the live one's.
+fn root_left_behind(home: &Path, repo: &Path, worktree: &Path) -> (String, String) {
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            worktree.to_str().unwrap(),
+            "-b",
+            "feat",
+        ],
+    );
+    graft(home)
+        .arg("init")
+        .current_dir(worktree)
+        .assert()
+        .success();
+    let stale = root_of(home, worktree);
+    git(
+        repo,
+        &["worktree", "remove", "--force", worktree.to_str().unwrap()],
+    );
+    graft(home).arg("init").current_dir(repo).assert().success();
+    (stale, root_of(home, repo))
+}
+
+fn add_worktree(repo: &Path, worktree: &Path) {
+    git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            worktree.to_str().unwrap(),
+            "-b",
+            "feat",
+        ],
+    );
+}
+
+#[test]
+fn a_worktree_of_a_registered_repository_is_that_root() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    graft(home.path())
+        .arg("init")
+        .current_dir(repo.path())
+        .assert()
+        .success();
+    let root = root_of(home.path(), repo.path());
+    let worktree = tempfile::tempdir().unwrap();
+    let worktree = worktree.path().join("wt");
+    add_worktree(repo.path(), &worktree);
+
+    let out = stdout_of(graft(home.path()).arg("init").current_dir(&worktree));
+    assert!(out.contains("is part of Root"), "{out}");
+    assert!(out.contains(&root), "{out}");
+    let roots: Vec<_> = std::fs::read_dir(home.path().join("roots"))
+        .unwrap()
+        .collect();
+    assert_eq!(roots.len(), 1, "a worktree must not become a second Root");
+}
+
+#[test]
+fn a_clone_that_shares_objects_is_a_root_of_its_own() {
+    // Legitimately a separate repository: it has its own branches and can
+    // diverge, so graft must not fold it into the Root it was cloned from.
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    graft(home.path())
+        .arg("init")
+        .current_dir(repo.path())
+        .assert()
+        .success();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let clone = elsewhere.path().join("clone");
+    git(
+        repo.path(),
+        &["clone", "-q", "--shared", ".", clone.to_str().unwrap()],
+    );
+
+    let out = stdout_of(graft(home.path()).arg("init").current_dir(&clone));
+    assert!(out.starts_with("Registered Root "), "{out}");
+    let shown = stdout_of(graft(home.path()).arg("root").current_dir(&clone));
+    assert!(
+        shown.contains(&clone.canonicalize().unwrap().display().to_string()),
+        "{shown}"
+    );
+    graft(home.path())
+        .arg("root")
+        .current_dir(&clone)
+        .assert()
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn an_adopted_worktree_is_a_graft_of_its_root() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    graft(home.path())
+        .arg("init")
+        .current_dir(repo.path())
+        .assert()
+        .success();
+    let root = root_of(home.path(), repo.path());
+    let elsewhere = tempfile::tempdir().unwrap();
+    let worktree = elsewhere.path().join("wt");
+    add_worktree(repo.path(), &worktree);
+
+    graft(home.path())
+        .args(["adopt", worktree.to_str().unwrap()])
+        .current_dir(repo.path())
+        .assert()
+        .success();
+
+    // Commands inside the adopted checkout act on its graft, not on a Root
+    // of its own.
+    std::fs::write(worktree.join("README.md"), "changed\n").unwrap();
+    let status = stdout_of(
+        graft(home.path())
+            .args(["status", "wt"])
+            .current_dir(repo.path()),
+    );
+    assert!(status.contains("README.md"), "{status}");
+    // `graft root` names the Root the adopted checkout belongs to.
+    let shown = stdout_of(graft(home.path()).arg("root").current_dir(&worktree));
+    assert!(shown.contains(&root), "{shown}");
+}
+
+#[test]
+fn a_root_left_behind_by_a_removed_checkout_is_named_and_warned_about() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (stale, root) = root_left_behind(home.path(), repo.path(), &elsewhere.path().join("wt"));
+    assert_ne!(stale, root);
+
+    let json: serde_json::Value = serde_json::from_str(&stdout_of(
+        graft(home.path())
+            .args(["root", "--json"])
+            .current_dir(repo.path()),
+    ))
+    .unwrap();
+    assert_eq!(json["root"], root);
+    assert_eq!(
+        json["repository"].as_str().unwrap(),
+        repo.path()
+            .canonicalize()
+            .unwrap()
+            .join(".git")
+            .to_str()
+            .unwrap()
+    );
+    assert_eq!(json["second_roots"][0]["root"], stale);
+    assert_eq!(json["second_roots"][0]["path_state"], "missing");
+    assert_eq!(
+        json["second_roots"][0]["why"],
+        "the checkout it was registered from is gone"
+    );
+
+    graft(home.path())
+        .arg("root")
+        .current_dir(repo.path())
+        .assert()
+        .stderr(predicate::str::contains(
+            "2 Roots are registered for this repository",
+        ))
+        .stderr(predicate::str::contains(format!(
+            "`graft forget {stale}`, which touches no files"
+        )));
+    let ls: serde_json::Value = serde_json::from_str(&stdout_of(
+        graft(home.path())
+            .args(["ls", "--json"])
+            .current_dir(repo.path()),
+    ))
+    .unwrap();
+    assert_eq!(ls["root_id"], root);
+    assert_eq!(ls["second_roots"][0]["root"], stale);
+}
+
+#[test]
+fn forget_removes_an_empty_roots_records_and_leaves_every_file() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let (stale, root) = root_left_behind(home.path(), repo.path(), &elsewhere.path().join("wt"));
+    let before = std::fs::read_to_string(repo.path().join("README.md")).unwrap();
+
+    let json: serde_json::Value = serde_json::from_str(&stdout_of(
+        graft(home.path()).args(["forget", &stale, "--json"]),
+    ))
+    .unwrap();
+    assert_eq!(json["root"], stale);
+    assert_eq!(json["forgotten"], true);
+    assert_eq!(json["path_state"], "missing");
+    assert!(json["freed_bytes"].as_u64().unwrap() > 0, "{json}");
+    assert!(
+        !home.path().join("roots").join(&stale).exists(),
+        "the Root's directory is gone"
+    );
+    assert!(
+        home.path().join("roots").join(&root).exists(),
+        "the other Root stays"
+    );
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("README.md")).unwrap(),
+        before
+    );
+
+    // The remaining Root is alone again.
+    let out = stdout_of(graft(home.path()).arg("root").current_dir(repo.path()));
+    assert!(!out.contains(&stale), "{out}");
+    graft(home.path())
+        .arg("root")
+        .current_dir(repo.path())
+        .assert()
+        .stderr(predicate::str::is_empty());
+}
+
+#[test]
+fn forget_takes_a_path_or_the_current_directory_and_names_an_unknown_root() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let worktree = elsewhere.path().join("wt");
+    add_worktree(repo.path(), &worktree);
+    graft(home.path())
+        .arg("init")
+        .current_dir(repo.path())
+        .assert()
+        .success();
+    let root = root_of(home.path(), repo.path());
+
+    graft(home.path())
+        .arg("forget")
+        .arg("0123456789abcdef0123456789abcdef")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no Root starts with"))
+        .stderr(predicate::str::contains(&root));
+
+    // From inside a worktree, `graft forget` removes the record of the Root
+    // it is part of, since that is the one the user sees.
+    let out = stdout_of(graft(home.path()).arg("forget").current_dir(&worktree));
+    assert!(out.contains(&format!("Forgot Root {root}")), "{out}");
+    assert!(out.contains("untouched"), "{out}");
+    assert!(worktree.is_dir(), "the worktree's files stay");
+
+    // `--path` names the repository instead.
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = other_dir.path().join("other");
+    registered_repo(home.path(), &other);
+    let out = stdout_of(graft(home.path()).args(["forget", "--path", other.to_str().unwrap()]));
+    assert!(out.contains("Forgot Root "), "{out}");
+    assert!(other.join("README.md").is_file());
+
+    graft(home.path())
+        .args(["forget", "--path", repo.path().to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is not registered as a Root"));
+}
+
+#[test]
+fn forget_refuses_a_root_that_holds_grafts() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    graft(home.path())
+        .arg("init")
+        .current_dir(repo.path())
+        .assert()
+        .success();
+    let root = root_of(home.path(), repo.path());
+    graft(home.path())
+        .args(["new", "a"])
+        .current_dir(repo.path())
+        .assert()
+        .success();
+
+    graft(home.path())
+        .args(["forget", &root])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("holds grafts"))
+        .stderr(predicate::str::contains("graft a (live)"))
+        .stderr(predicate::str::contains("`graft prune a`"));
+    assert!(
+        home.path()
+            .join("roots")
+            .join(&root)
+            .join("graft.db")
+            .is_file()
+    );
+
+    // Pruning the graft is what proves its work is landed or discarded, and
+    // then forget goes through.
+    graft(home.path())
+        .args(["prune", "a"])
+        .current_dir(repo.path())
+        .assert()
+        .success();
+    graft(home.path())
+        .args(["forget", &root])
+        .assert()
+        .success();
+    assert!(!home.path().join("roots").join(&root).exists());
+    assert!(repo.path().join("README.md").is_file());
+}
