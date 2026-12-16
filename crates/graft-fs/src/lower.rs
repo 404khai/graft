@@ -20,7 +20,7 @@ use crate::view::{Errno, LayerMount};
 pub const DEFAULT_CACHE_BYTES: usize = 64 << 20;
 
 /// How many working-tree files may be remembered as matching their blob
-/// before the table is dropped (ADR 0057).
+/// before the table is dropped (ADR 0059).
 const MAX_VERIFIED: usize = 1 << 17;
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -177,7 +177,7 @@ pub(crate) struct LowerTree {
     /// Mask applied to modes of git entries, as `git checkout` does.
     umask: u32,
     /// Whether a lower file may be served from Root's working tree when that
-    /// file has been proven to hold the blob's contents (ADR 0057).
+    /// file has been proven to hold the blob's contents (ADR 0059).
     backing: bool,
     /// Root's working tree, the source of backing files.
     workdir: Option<PathBuf>,

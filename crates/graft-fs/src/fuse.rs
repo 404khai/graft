@@ -30,7 +30,7 @@ use crate::write::{OpenMode, SetAttr};
 const TTL: Duration = Duration::from_secs(60);
 
 /// The largest single read or write the kernel may send, when it allows it
-/// (ADR 0057). Bigger requests amortise one round trip over more bytes.
+/// (ADR 0059). Bigger requests amortise one round trip over more bytes.
 const MAX_WRITE: u32 = 1 << 20;
 
 /// Requests the kernel may have in flight beyond the callers waiting on
@@ -57,7 +57,7 @@ fn negotiate(config: &mut KernelConfig, writable: bool) {
         InitFlags::FUSE_ASYNC_DIO,
         // An `O_TRUNC` open arrives as the open it is, instead of as a
         // separate `setattr` that journals an empty file before the bytes
-        // that replace it (ADR 0057).
+        // that replace it (ADR 0059).
         InitFlags::FUSE_ATOMIC_O_TRUNC,
     ] {
         // `Err` only means this kernel is too old for that one capability.
@@ -566,15 +566,10 @@ impl Filesystem for FuseFs {
         _size: u32,
         reply: ReplyXattr,
     ) {
-        // A graft carries no extended attributes: git does not store them.
-        // Saying so once (`ENOTSUP`) lets the kernel stop asking, instead of
-        // spending a round trip per file on `ls -l`, which lists them.
-        stats::record(FsOp::Getxattr, Duration::ZERO, false);
         reply.error(FuseErrno::from_i32(libc::ENOTSUP));
     }
 
     fn listxattr(&self, _req: &Request, _ino: INodeNo, _size: u32, reply: ReplyXattr) {
-        stats::record(FsOp::Listxattr, Duration::ZERO, false);
         reply.error(FuseErrno::from_i32(libc::ENOTSUP));
     }
 

@@ -166,7 +166,7 @@ static BACKED: AtomicU64 = AtomicU64::new(0);
 static BACKING_CHECKS: AtomicU64 = AtomicU64::new(0);
 
 /// Counts one working-tree file hashed against a lower blob, and whether it
-/// matched (ADR 0057).
+/// matched (ADR 0059).
 pub(crate) fn backing(matched: bool) {
     BACKING_CHECKS.fetch_add(1, Ordering::Relaxed);
     if matched {

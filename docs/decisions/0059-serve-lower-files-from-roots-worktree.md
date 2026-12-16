@@ -1,4 +1,4 @@
-# 0057: Serve untouched lower files from Root's working tree
+# 0059: Serve untouched lower files from Root's working tree
 
 Status: accepted
 
@@ -94,22 +94,28 @@ The rest of the read path was fixed with kernel caching, none of which needs
 - The entry/attribute TTL stays 60 s: every change to a graft arrives through
   its own mount, so the kernel's caches cannot be stale relative to it.
 
-The write path was cut from three transactions per file to two:
+The write path got two changes that survived measurement:
 
-- The kernel stamps the modification time of a file it has just written. When
-  a dirty staging file is already pending, that time goes to the staging file
-  and is recorded by the write that follows, instead of journaling the file's
-  contents once for the time and once for the bytes.
-- A blob is hashed before it is copied, so rewriting bytes that are already
-  stored costs one read and no copy. (A build that rewrites an unchanged
-  output now costs nothing on disk.)
+- `FUSE_ATOMIC_O_TRUNC`, so an `O_TRUNC` open arrives as the open it is
+  instead of a separate `setattr`.
+- A 1 MiB maximum write, so a large sequential write costs 1 024 requests
+  per GiB instead of 8 192.
 
-Journaling stayed where it was, in `flush`, which the kernel waits for when a
-file is closed. Moving it to `release` — the kernel defers `release` to task
-work, so `close` can return before the file is journaled — lost a write for a
-caller that closed a file and asked for its diff at once
-(`passes_the_conformance_suite`, `large_files`). One transaction less is not
-worth a visible window where a closed file is not yet part of the delta.
+Two others were measured and taken out again, because they put a guarantee at
+risk for a gain the benchmark could not see:
+
+- Skipping the journaled modification time when a dirty staging file is
+  already pending. It lets a file that is rewritten concurrently stop being
+  journaled at all: the NFS server keeps one write handle per inode, so a
+  second open of the same file replaces the first without releasing it, and
+  the file is only journaled when its handle goes idle. With the eager
+  journaling removed, that never happened for one file in
+  `conformance::concurrent_writers`. Reported separately: `NfsFs::writer`
+  leaks a handle when an inode is opened twice.
+- Hashing a blob before copying it, to skip storing bytes that are already
+  stored. The hash and the copy are two reads of the same file, so a file
+  being written at that moment can be stored under the hash of its earlier
+  contents.
 
 ## Consequences
 - A graft's bytes and `stat` answer for the base commit, never for Root's

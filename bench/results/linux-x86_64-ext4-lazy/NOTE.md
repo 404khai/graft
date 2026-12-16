@@ -6,7 +6,7 @@ available here). Fixture: the harness's `medium` (20 000 tracked modules of
 ~5 KiB plus a 10 000-file `node_modules` layer, 179 MiB on disk). graft
 0.2.1 at the branch of this PR. "copy" is the reflink backend on a
 filesystem that cannot reflink, i.e. a full copy; "lazy" is the FUSE
-backend (ADR 0057).
+backend (ADR 0059).
 
 Files here:
 
@@ -52,8 +52,8 @@ Medians over two runs of three samples, medium fixture:
 | rg | 52 ms | 1 140 ms | 309 ms | 53 ms | 5.8× |
 | find | 19 ms | 165 ms | 118 ms | 23 ms | 5.1× |
 | ls-R | 178 ms | 1 330 ms | 322 ms | 186 ms | 1.7× |
-| write-10k-small | 252 ms | 12 020 ms | 11 220 ms | 247 ms | 45× |
-| write-1gib | 2.60 s | 6 780 ms | 3.06 s | 2.42 s | 1.3× |
+| write-10k-small | 252 ms | 12 020 ms | 12 820 ms | 247 ms | 52× |
+| write-1gib | 2.60 s | 6 780 ms | 3.06 s ⚠ | 2.42 s ⚠ | 1.3× |
 
 "before" is `main` (the Phase 8 baseline re-measured on this machine
 before any change, `bench/results/linux-x86_64-ext4-workloads/` is the CI
@@ -62,8 +62,11 @@ load average started at 2.3 and 12 of 20 values are within ±10% over the
 two runs, so treat the small differences as noise and the ratios as the
 signal.
 
-The lazy backend still loses on every metadata-heavy workload and on small
-writes, and wins or ties on nothing but create time and disk. What is left
+The 1 GiB write is marked ⚠: on this volume it is dominated by writeback and
+moved between 2.3 s and 14 s across samples, so only the request count behind
+it (1 024 for a gibibyte instead of 8 192) is a result. The lazy backend still
+loses on every metadata-heavy workload and on small writes, and wins or ties
+on nothing but create time and disk. What is left
 is one FUSE request round trip per operation, which costs 5–15 µs here; a
 `git status`, `rg` or `find` over 30 000 entries issues tens of thousands
 of them.

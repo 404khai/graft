@@ -27,7 +27,7 @@
 use std::sync::OnceLock;
 
 /// Whether a virtual graft may serve an unchanged file from Root's working
-/// tree instead of from Root's object store (ADR 0057). On unless
+/// tree instead of from Root's object store (ADR 0059). On unless
 /// `GRAFT_FS_BACKING=off`, which serves every file from the object store.
 #[must_use]
 pub fn backing_enabled() -> bool {
