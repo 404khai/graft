@@ -435,3 +435,111 @@ fn kept_page_cache_never_hides_a_write() {
     backend.prune(&a_name, a_id).unwrap();
     backend.prune(&b_name, b_id).unwrap();
 }
+
+/// A file closed in a graft is in its delta, byte for byte, while seven
+/// other writers are closing theirs (ADR 0061). graftd journals a file when
+/// its close arrives, so the kernel may not acknowledge a write before the
+/// daemon has its bytes: with `FUSE_WRITEBACK_CACHE` a close could journal a
+/// file whose data was still on its way, and the delta kept the old bytes.
+/// A write to a file that is still open is in graftd's staging file and not
+/// in the delta. Anything that decides on a whole change set — a landing, a
+/// prune's safety check — syncs first, and a sync must journal what an open
+/// file holds (ADR 0068). Without it, landing a graft while a writer still
+/// has the file open writes the file as empty.
+#[test]
+fn a_sync_journals_a_write_to_an_open_file() {
+    require_fuse();
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new_in(tmp.path());
+    let backend = backend_in(tmp.path());
+    let g = create(&backend, &fixture, "open");
+    let mut open = std::fs::File::create(g.path.join("pending.txt")).unwrap();
+    std::io::Write::write_all(&mut open, b"still open\n").unwrap();
+    let journaled = || {
+        backend
+            .diffs(&g.name)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.change.path.to_string_lossy() == "pending.txt")
+            .and_then(|d| d.new)
+    };
+    backend.sync(&g.name).unwrap();
+    assert_eq!(
+        journaled().as_deref(),
+        Some(&b"still open\n"[..]),
+        "the delta must hold what an open file was written with"
+    );
+    // The file is still usable afterwards: the sync journals, it does not
+    // close.
+    std::io::Write::write_all(&mut open, b"and more\n").unwrap();
+    backend.sync(&g.name).unwrap();
+    assert_eq!(
+        journaled().as_deref(),
+        Some(&b"still open\nand more\n"[..]),
+        "writing after a sync must still reach the delta"
+    );
+    drop(open);
+    backend.prune(&g.name, g.id).unwrap();
+}
+
+/// The writers check from the shared conformance suite, repeated with other
+/// shapes in one run: the lost writes it covers (ADR 0061, ADR 0067) were
+/// timing-dependent, so one pass was a coin toss rather than a test.
+#[test]
+fn concurrent_writers_hold_over_repetition() {
+    require_fuse();
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new_in(tmp.path());
+    let backend = backend_in(tmp.path());
+    for (round, (threads, files)) in [(8, 50), (16, 25), (4, 100), (12, 34), (8, 50)]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("conc-{round}");
+        conformance::concurrent_writers_with(&backend, &fixture, &name, threads, files);
+    }
+}
+
+#[test]
+fn closing_a_file_journals_every_byte() {
+    const WRITERS: usize = 8;
+    const FILES: usize = 200;
+    require_fuse();
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new_in(tmp.path());
+    let backend = backend_in(tmp.path());
+    let g = create(&backend, &fixture, "closed");
+    std::thread::scope(|scope| {
+        for t in 0..WRITERS {
+            let path = g.path.clone();
+            scope.spawn(move || {
+                for i in 0..FILES {
+                    std::fs::write(path.join(format!("t{t}-{i}.txt")), format!("{t}:{i}")).unwrap();
+                }
+            });
+        }
+    });
+    let diffs = backend.diffs(&g.name).unwrap();
+    let mut lost: Vec<String> = Vec::new();
+    for t in 0..WRITERS {
+        for i in 0..FILES {
+            let rel = format!("t{t}-{i}.txt");
+            let want = format!("{t}:{i}");
+            let got = diffs
+                .iter()
+                .find(|d| d.change.path.to_string_lossy() == rel)
+                .and_then(|d| d.new.clone());
+            if got.as_deref() != Some(want.as_bytes()) {
+                lost.push(rel);
+            }
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "{} of {} closed files are not in the delta (first: {:?})",
+        lost.len(),
+        WRITERS * FILES,
+        lost.iter().take(5).collect::<Vec<_>>()
+    );
+    backend.prune(&g.name, g.id).unwrap();
+}

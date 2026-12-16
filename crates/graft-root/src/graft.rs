@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -197,36 +197,34 @@ impl Repo {
             None => Ok(None),
         }
     }
-
-    /// Paths of tracked files whose working-tree contents differ from
-    /// Root's index (stat comparison, hashing racy entries).
-    fn dirty_paths(&self) -> Result<HashSet<BString>> {
-        let iter = self
-            .repo
-            .status(gix::progress::Discard)
-            .map_err(|e| git_err("starting a status of Root")(boxed(e)))?
-            .untracked_files(gix::status::UntrackedFiles::None)
-            .index_worktree_submodules(None)
-            .index_worktree_rewrites(None)
-            .into_index_worktree_iter(Vec::new())
-            .map_err(|e| git_err("running a status of Root")(boxed(e)))?;
-        let mut dirty = HashSet::new();
-        for item in iter {
-            let item = item.map_err(|e| git_err("running a status of Root")(boxed(e)))?;
-            dirty.insert(item.rela_path().to_owned());
-        }
-        Ok(dirty)
-    }
 }
 
 /// One file of the base tree, and where its contents will come from.
-struct Job {
-    path: BString,
+///
+/// The path is borrowed from the index the plan was built from: a graft of a
+/// large tree has one of these per file, so owning the path (and Root's
+/// working-tree path) would cost a heap allocation and a `PathBuf` per file,
+/// which is most of a large graft's peak memory.
+struct Job<'a> {
+    path: &'a BStr,
     mode: Mode,
     id: gix::ObjectId,
-    /// Root's working-tree file and the stat Root's index has for it, when
-    /// that file is known to hold exactly this blob.
-    clone_from: Option<(PathBuf, Stat)>,
+    /// Root's working-tree copy, when Root's index says it holds exactly
+    /// this blob. `None` writes the file from the object store instead.
+    clone_from: Option<RootCopy>,
+}
+
+/// What Root's index says about a file a graft may copy from Root.
+#[derive(Clone, Copy)]
+struct RootCopy {
+    /// The stat Root's index recorded for it.
+    stat: Stat,
+    /// Its modification time is at or after the index's own timestamp, so a
+    /// match proves nothing about the contents (git's racy-git rule, see
+    /// `Documentation/technical/racy-git.txt`). Such a file is hashed before
+    /// it is copied; one with a clean filter hashes to something else and is
+    /// written from the object store.
+    racy: bool,
 }
 
 fn validate_path(path: &BStr) -> Result<()> {
@@ -247,6 +245,18 @@ fn rel_to_path(rela: &BStr) -> Result<PathBuf> {
     gix::path::from_bstr(rela)
         .map(std::borrow::Cow::into_owned)
         .map_err(|e| git_err("converting a tree path")(boxed(e)))
+}
+
+/// The inode change time of every tracked path, taken before something runs in
+/// a checkout so that what it wrote can be found afterwards.
+#[derive(Debug, Default)]
+pub struct ChangeTimes(HashMap<PathBuf, (u64, u32)>);
+
+/// The inode's last change time, which no process can set back.
+fn changed_at(meta: &std::fs::Metadata) -> (u64, u32) {
+    let secs = u64::try_from(meta.ctime()).unwrap_or_default();
+    let nsecs = u32::try_from(meta.ctime_nsec().max(0)).unwrap_or_default();
+    (secs, nsecs)
 }
 
 fn write_config(root: &Repo, git_dir: &Path) -> Result<()> {
@@ -457,18 +467,15 @@ pub fn create_worktree(
 
     lap("initial index written");
     let jobs = plan(root, &index)?;
-    lap("planned (Root status done)");
+    lap("planned");
     let (files, bytes) = jobs
         .iter()
         .filter_map(|j| j.clone_from.as_ref())
-        .fold((0, 0), |(n, b), (_, stat)| {
-            (n + 1, b + u64::from(stat.size))
+        .fold((0, 0), |(n, b), copy| {
+            (n + 1, b + u64::from(copy.stat.size))
         });
     cloner.will_clone(files, bytes);
-    let (stats, file_stats) = materialize(&graft, dest, &jobs, cloner)?;
-    // One stat slot per entry: `jobs` is built in index order, and the
-    // stats are matched to entries below by position.
-    debug_assert_eq!(file_stats.len(), index.entries().len());
+    let (stats, mut file_stats) = materialize(&graft, &root.workdir, dest, &jobs, cloner)?;
     lap("files materialized");
 
     // Record real stats so `git status` in the graft is clean without
@@ -476,61 +483,75 @@ pub fn create_worktree(
     // descriptor it wrote through, so only files it did not create (a
     // collision, a symlink, a skipped special file) are stat'd here.
     let skipped: HashSet<&str> = stats.collisions.iter().map(String::as_str).collect();
+    let mut made = file_stats.drain(..).peekable();
     for (i, (entry, path)) in index.entries_mut_with_paths().enumerate() {
         if skipped.contains(path.to_str_lossy().as_ref()) {
             continue;
         }
-        if let Some(stat) = file_stats.get(i).copied().flatten() {
+        while made.next_if(|&(at, _)| at < i).is_some() {}
+        if let Some(&(at, stat)) = made.peek()
+            && at == i
+        {
             entry.stat = stat;
+            made.next();
             continue;
         }
         let file = dest.join(rel_to_path(path)?);
         let meta = gix::index::fs::Metadata::from_path_no_follow(&file).map_err(io_err(&file))?;
         entry.stat = Stat::from_fs(&meta).map_err(|e| git_err("reading file times")(boxed(e)))?;
     }
+    debug_assert!(made.next().is_none(), "every stat belongs to an entry");
     lap("stats collected");
-    let mut index = with_cache_tree(&graft, &index, tree)?;
-    lap("cache tree built");
-    index
-        .write(gix::index::write::Options::default())
-        .map_err(|e| git_err("writing the graft index")(boxed(e)))?;
+    write_index_with_cache_tree(&graft, &index, tree)?;
     lap("final index written");
     Ok(stats)
 }
 
-fn plan(root: &Repo, index: &gix::index::File) -> Result<Vec<Job>> {
-    let dirty = root.dirty_paths()?;
+fn plan<'a>(root: &Repo, index: &'a gix::index::File) -> Result<Vec<Job<'a>>> {
     let root_index = root
         .repo
         .index_or_empty()
         .map_err(|e| git_err("reading Root's index")(boxed(e)))?;
-    let mut clean: HashMap<&BStr, (gix::ObjectId, Mode, Stat)> = HashMap::new();
-    for entry in root_index.entries() {
-        let path = entry.path(&root_index);
-        if entry.stage() == Stage::Unconflicted && !dirty.contains(path) {
-            clean.insert(path, (entry.id, entry.mode, entry.stat));
-        }
-    }
+    // git's racy-git rule: an entry modified in the same second the index was
+    // written cannot be trusted on its stat alone.
+    let index_time = root_index.timestamp().unix_seconds();
+    let racy = |stat: &Stat| i64::from(stat.mtime.secs) >= index_time;
+    let changed_attributes = changed_attribute_dirs(root, &root_index, index);
 
-    let changed_attributes = changed_attribute_dirs(&root_index, &dirty, index);
-
+    // Both indexes are in path order, so a single walk over Root's entries
+    // matches every graft entry without a per-file map (Root's index is as
+    // large as the tree: a map of it is several megabytes on a large graft).
     let mut jobs = Vec::with_capacity(index.entries().len());
+    let mut roots = root_index.entries().iter().peekable();
     for entry in index.entries() {
         let path = entry.path(index);
         validate_path(path)?;
-        let clone_from = match clean.get(path) {
-            Some(&(id, mode, stat))
-                if id == entry.id
-                    && mode == entry.mode
-                    && matches!(mode, Mode::FILE | Mode::FILE_EXECUTABLE)
+        while let Some(candidate) = roots.peek() {
+            match candidate.path(&root_index).cmp(path) {
+                std::cmp::Ordering::Less => {
+                    roots.next();
+                }
+                _ => break,
+            }
+        }
+        let clone_from = match roots.peek() {
+            Some(candidate)
+                if candidate.path(&root_index) == path
+                    && candidate.stage() == Stage::Unconflicted
+                    && candidate.id == entry.id
+                    && candidate.mode == entry.mode
+                    && matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE)
                     && !changed_attributes.iter().any(|dir| path.starts_with(dir)) =>
             {
-                Some((root.workdir.join(rel_to_path(path)?), stat))
+                Some(RootCopy {
+                    stat: candidate.stat,
+                    racy: racy(&candidate.stat),
+                })
             }
             _ => None,
         };
         jobs.push(Job {
-            path: path.to_owned(),
+            path,
             mode: entry.mode,
             id: entry.id,
             clone_from,
@@ -539,16 +560,67 @@ fn plan(root: &Repo, index: &gix::index::File) -> Result<Vec<Job>> {
     Ok(jobs)
 }
 
+/// Whether Root's working-tree copy of `job` can be copied: its stat must
+/// still be the one Root's index recorded, and an entry git calls racy — one
+/// whose modification time is at or after the index's own timestamp, so the
+/// stat proves nothing (racy-git.txt) — must hash to the blob the entry names.
+///
+/// This is the question a status walk of Root's whole tree used to answer
+/// before planning (ADR 0066). Asked here, it costs one stat per file, on the
+/// worker that would copy it, alongside the copy instead of before it.
+///
+/// A racy file is hashed as it is on disk. When a clean filter or eol
+/// conversion applies, that hash differs from the blob, so such a file is
+/// written from the object store: never a false match, occasionally a copy
+/// that was possible.
+fn root_copy_is_intact(root: &Path, job: &Job<'_>, copy: &RootCopy) -> bool {
+    let Ok(path) = rel_to_path(job.path) else {
+        return false;
+    };
+    let source = root.join(path);
+    if !stat_of_path(&source).is_ok_and(|now| now.matches(&copy.stat, stat_options())) {
+        return false;
+    }
+    !copy.racy || hash_file(&source, job.id.kind()).is_ok_and(|id| id == job.id)
+}
+
+/// The object id git would give a blob holding this file's bytes as they are.
+fn hash_file(path: &Path, hash: gix::hash::Kind) -> std::io::Result<gix::ObjectId> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut progress = gix::progress::Discard;
+    let interrupted = std::sync::atomic::AtomicBool::new(false);
+    // `blob <len>\0` and the bytes: the object id, not a bare content hash.
+    let id = gix::objs::compute_stream_hash(
+        hash,
+        gix::objs::Kind::Blob,
+        &mut file,
+        len,
+        &mut progress,
+        &interrupted,
+    )
+    .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut extra = [0u8; 1];
+    if file.read(&mut extra)? != 0 {
+        return Err(std::io::Error::other("a file grew while it was hashed"));
+    }
+    Ok(id)
+}
+
 /// Directories whose `.gitattributes` differs between Root's working tree
 /// and `index`. Root's copies of files below them were converted under
 /// other attributes, so they may not hold what `index` checks out. Each
 /// directory is empty for the top level or ends in `/`.
 fn changed_attribute_dirs<'a>(
+    root: &Repo,
     root_index: &'a gix::index::File,
-    dirty: &HashSet<BString>,
     index: &'a gix::index::File,
 ) -> Vec<&'a BStr> {
-    let attributes = |index: &'a gix::index::File| -> HashMap<&'a BStr, gix::ObjectId> {
+    // The whole-tree status walk this used to take is gone (ADR 0066): only
+    // the attribute files are asked about their working-tree copy, which is
+    // a handful of stats instead of one per file.
+    let attributes = |index: &'a gix::index::File| -> HashMap<&'a BStr, (gix::ObjectId, Stat)> {
         index
             .entries()
             .iter()
@@ -557,14 +629,27 @@ fn changed_attribute_dirs<'a>(
                 e.stage() == Stage::Unconflicted
                     && (*path == ".gitattributes" || path.ends_with(b"/.gitattributes"))
             })
-            .map(|(path, e)| (path, e.id))
+            .map(|(path, e)| (path, (e.id, e.stat)))
             .collect()
     };
     let in_root = attributes(root_index);
     let in_base = attributes(index);
+    // Root's copy was converted under its index's attributes, unless the
+    // file itself has been rewritten since (or cannot be trusted on its stat).
+    let modified = |path: &BStr, stat: &Stat| -> bool {
+        let Ok(file) = rel_to_path(path) else {
+            return true;
+        };
+        match stat_of_path(&root.workdir.join(file)) {
+            Ok(now) => !now.matches(stat, stat_options()),
+            Err(_) => true,
+        }
+    };
     in_root
         .iter()
-        .filter(|&(path, id)| dirty.contains(*path) || in_base.get(path) != Some(id))
+        .filter(|&(path, (id, stat))| {
+            modified(path, stat) || in_base.get(path).map(|b| &b.0) != Some(id)
+        })
         .map(|(path, _)| *path)
         .chain(
             in_base
@@ -578,11 +663,16 @@ fn changed_attribute_dirs<'a>(
 
 /// Jobs paired with the position of their entry in the graft's index, so a
 /// stat produced while creating one lands in the right entry.
-type IndexedJobs<'a> = Vec<(usize, &'a Job)>;
+type IndexedJobs<'a, 'j> = Vec<(usize, &'a Job<'j>)>;
 
 /// Files per group ceiling, so one huge flat directory still spreads
 /// across workers.
 const FILES_PER_GROUP: usize = 256;
+
+/// Buffer for writing one file from an object: large enough to keep syscalls
+/// down on a big blob, small enough that peak memory does not follow the
+/// file's size.
+const COPY_BUFFER: usize = 64 * 1024;
 
 /// Splits `files` (in index order, which is path order) into runs of at
 /// most [`FILES_PER_GROUP`] files that stay inside one directory.
@@ -591,8 +681,8 @@ const FILES_PER_GROUP: usize = 256;
 /// filesystems that serialize dentry inserts per directory (ext4): two
 /// threads creating files in the same directory contend, and the copy
 /// loses most of the parallelism it was given.
-fn directory_groups(files: &IndexedJobs<'_>) -> Vec<std::ops::Range<usize>> {
-    let parent = |i: usize| files[i].1.path.as_bstr().rfind_byte(b'/');
+fn directory_groups(files: &IndexedJobs<'_, '_>) -> Vec<std::ops::Range<usize>> {
+    let parent = |i: usize| files[i].1.path.rfind_byte(b'/');
     let mut groups = Vec::new();
     let mut start = 0;
     for i in 1..=files.len() {
@@ -604,7 +694,7 @@ fn directory_groups(files: &IndexedJobs<'_>) -> Vec<std::ops::Range<usize>> {
     groups
 }
 
-fn create_dirs(dest: &Path, jobs: &[Job]) -> Result<()> {
+fn create_dirs(dest: &Path, jobs: &[Job<'_>]) -> Result<()> {
     let mut dirs: Vec<&BStr> = Vec::new();
     let mut seen: HashSet<&BStr> = HashSet::new();
     for job in jobs {
@@ -678,19 +768,29 @@ fn write_from_object(
     let blob = repo
         .find_blob(job.id)
         .map_err(|e| git_err("reading a blob")(boxed(e)))?;
-    let mut converted = pipeline
-        .convert_to_worktree(&blob.data, job.path.as_bstr(), ToWorktreeOptions::default())
+    let converted = pipeline
+        .convert_to_worktree(&blob.data, job.path, ToWorktreeOptions::default())
         .map_err(|e| git_err("applying git filters")(boxed(e)))?;
-    let mut data = Vec::new();
-    converted.read_to_end(&mut data).map_err(io_err(dst))?;
     let mut file = match open_new_file(dst, job.mode == Mode::FILE_EXECUTABLE) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(Outcome::Collision),
         Err(e) => return Err(io_err(dst)(e)),
     };
-    std::io::Write::write_all(&mut file, &data).map_err(io_err(dst))?;
+    // Streamed through fixed buffers, so a graft's peak memory does not grow
+    // with the size of the largest file it writes from an object.
+    let mut reader = std::io::BufReader::with_capacity(COPY_BUFFER, converted);
+    let mut writer = std::io::BufWriter::with_capacity(COPY_BUFFER, &mut file);
+    std::io::copy(&mut reader, &mut writer).map_err(io_err(dst))?;
+    std::io::Write::flush(&mut writer).map_err(io_err(dst))?;
+    drop(writer);
     let stat = stat_of(&file, dst)?;
     Ok(Outcome::Written(stat))
+}
+
+/// The index stat of a path, as Root's index records one.
+fn stat_of_path(path: &Path) -> Result<Stat> {
+    let meta = gix::index::fs::Metadata::from_path_no_follow(path).map_err(io_err(path))?;
+    Stat::from_fs(&meta).map_err(|e| git_err("reading file times")(boxed(e)))
 }
 
 /// The index stat of an open file.
@@ -703,11 +803,15 @@ fn run_job(
     pipeline: &mut gix::filter::Pipeline<'_>,
     repo: &gix::Repository,
     cloner: &dyn FileCloner,
+    root: &Path,
     dest: &Path,
-    job: &Job,
+    job: &Job<'_>,
 ) -> Result<Outcome> {
-    let target = dest.join(rel_to_path(job.path.as_bstr())?);
-    if let Some((source, expected)) = &job.clone_from {
+    let target = dest.join(rel_to_path(job.path)?);
+    if let Some(expected) = &job.clone_from
+        && root_copy_is_intact(root, job, expected)
+    {
+        let source = &root.join(rel_to_path(job.path)?);
         match cloner.clone_file(source, &target) {
             Ok(clone) => {
                 // Stats come from the descriptors the copy itself used, so
@@ -716,7 +820,7 @@ fn run_job(
                 // rewrite the file while it was being copied.
                 let dest_stat = stat_of(&clone.dest, &target);
                 let source_changed = stat_of(&clone.source, source)
-                    .map_or(true, |now| !now.matches(expected, stat_options()));
+                    .map_or(true, |now| !now.matches(&expected.stat, stat_options()));
                 drop(clone);
                 if let (Ok(stat), false) = (dest_stat, source_changed) {
                     return Ok(Outcome::Cloned(stat));
@@ -738,8 +842,8 @@ fn run_job(
 
 /// Creates symlinks and submodule directories. Runs after every regular
 /// file exists, so no file write can traverse a symlink from the tree.
-fn run_late_job(repo: &gix::Repository, dest: &Path, job: &Job) -> Result<Outcome> {
-    let target = dest.join(rel_to_path(job.path.as_bstr())?);
+fn run_late_job(repo: &gix::Repository, dest: &Path, job: &Job<'_>) -> Result<Outcome> {
+    let target = dest.join(rel_to_path(job.path)?);
     let exists = |e: &std::io::Error| e.kind() == std::io::ErrorKind::AlreadyExists;
     if job.mode == Mode::COMMIT {
         return match std::fs::create_dir(&target) {
@@ -768,22 +872,21 @@ fn run_late_job(repo: &gix::Repository, dest: &Path, job: &Job) -> Result<Outcom
 
 fn materialize(
     graft: &gix::Repository,
+    root_workdir: &Path,
     dest: &Path,
-    jobs: &[Job],
+    jobs: &[Job<'_>],
     cloner: &dyn FileCloner,
-) -> Result<(CheckoutStats, Vec<Option<Stat>>)> {
+) -> Result<(CheckoutStats, Vec<(usize, Stat)>)> {
     create_dirs(dest, jobs)?;
     // Regular files keep their job index so the stat each one produces
     // lands in the index entry it belongs to.
-    let (files, late): (IndexedJobs, IndexedJobs) = jobs
+    let (files, late): (IndexedJobs<'_, '_>, IndexedJobs<'_, '_>) = jobs
         .iter()
         .enumerate()
         .partition(|(_, j)| matches!(j.mode, Mode::FILE | Mode::FILE_EXECUTABLE));
-    let mut file_stats: Vec<Option<Stat>> =
-        std::iter::repeat_with(|| None).take(jobs.len()).collect();
 
     let stats = Mutex::new(CheckoutStats::default());
-    let record = |job: &Job, outcome: Outcome| {
+    let record = |job: &Job<'_>, outcome: Outcome| {
         let mut s = stats
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -797,9 +900,11 @@ fn materialize(
     };
 
     let groups = directory_groups(&files);
-    for (at, stat) in create_files(graft, dest, cloner, &files, &groups, &record)? {
-        file_stats[at] = Some(stat);
-    }
+    let mut file_stats = create_files(graft, root_workdir, dest, cloner, &files, &groups, &record)?;
+    // Workers finish groups out of order; the caller walks entries in
+    // index order, so the stats are sorted once here instead of being
+    // scattered into a per-entry vector first.
+    file_stats.sort_unstable_by_key(|&(at, _)| at);
     for (_, job) in late {
         let outcome = run_late_job(graft, dest, job)?;
         record(job, outcome);
@@ -817,16 +922,17 @@ fn materialize(
 /// made. Stops at the first error.
 fn create_files(
     graft: &gix::Repository,
+    root_workdir: &Path,
     dest: &Path,
     cloner: &dyn FileCloner,
-    files: &IndexedJobs<'_>,
+    files: &IndexedJobs<'_, '_>,
     groups: &[std::ops::Range<usize>],
-    record: &(impl Fn(&Job, Outcome) + Sync),
+    record: &(impl Fn(&Job<'_>, Outcome) + Sync),
 ) -> Result<Vec<(usize, Stat)>> {
     let next = AtomicUsize::new(0);
     let failed = AtomicBool::new(false);
     let first_error: Mutex<Option<RootError>> = Mutex::new(None);
-    let found: Mutex<Vec<(usize, Stat)>> = Mutex::new(Vec::new());
+    let found: Mutex<Vec<(usize, Stat)>> = Mutex::new(Vec::with_capacity(files.len()));
     let workers = std::thread::available_parallelism()
         .map_or(4, std::num::NonZero::get)
         .min(8)
@@ -855,7 +961,7 @@ fn create_files(
                     };
                     let mut stopped = false;
                     for &(at, job) in &files[range.clone()] {
-                        match run_job(&mut pipeline, &repo, cloner, dest, job) {
+                        match run_job(&mut pipeline, &repo, cloner, root_workdir, dest, job) {
                             Ok(outcome @ (Outcome::Cloned(stat) | Outcome::Written(stat))) => {
                                 record(job, outcome);
                                 made.push((at, stat));
@@ -1363,11 +1469,31 @@ impl GraftRepo {
     ///
     /// Git and I/O errors.
     pub fn changed_paths(&self) -> Result<Vec<PathBuf>> {
+        self.changed_paths_after(None)
+    }
+
+    /// [`GraftRepo::changed_paths`], plus every tracked path whose inode
+    /// changed since `before` was taken.
+    ///
+    /// The stat comparison above sees what the index recorded, and this crate
+    /// records an entry's `ctime` from the file's birth time: a process that
+    /// rewrites a file to the same length and puts its modification time back
+    /// leaves size, mtime and birth time as they were, so it reads as clean.
+    /// The form a gate's edit can take is exactly that (a generated file
+    /// rewritten in place with `touch -r`), and the inode's change time is the
+    /// one stamp no process can set, so a caller that knows writes it must not
+    /// miss happened after a point takes [`GraftRepo::change_times`] there and
+    /// passes it here. Nothing about the caller's clock enters the comparison.
+    ///
+    /// # Errors
+    ///
+    /// Git and I/O errors.
+    pub fn changed_paths_after(&self, before: Option<&ChangeTimes>) -> Result<Vec<PathBuf>> {
         let index = self
             .repo
             .index_or_empty()
             .map_err(|e| git_err("reading the graft index")(boxed(e)))?;
-        let mut paths = Vec::new();
+        let mut paths = HashSet::new();
         for path in self.status_paths(None)? {
             let rela = rel_to_path(path.as_bstr())?;
             // The status also lists what the index already holds against
@@ -1377,11 +1503,51 @@ impl GraftRepo {
             if std::fs::symlink_metadata(self.workdir.join(&rela)).is_ok()
                 || index.entry_by_path(path.as_bstr()).is_some()
             {
-                paths.push(rela);
+                paths.insert(rela);
             }
         }
+        if let Some(before) = before {
+            for (path, ()) in index.entries_with_paths_by_filter_map(|_, _| Some(())) {
+                let rela = rel_to_path(path)?;
+                if paths.contains(&rela) {
+                    continue;
+                }
+                // A tracked file that cannot be stat'd is a deletion, which
+                // the status above already reported.
+                let Ok(meta) = std::fs::symlink_metadata(self.workdir.join(&rela)) else {
+                    continue;
+                };
+                if before.0.get(&rela) != Some(&changed_at(&meta)) {
+                    paths.insert(rela);
+                }
+            }
+        }
+        let mut paths: Vec<PathBuf> = paths.into_iter().collect();
         paths.sort();
         Ok(paths)
+    }
+
+    /// The inode change time of every tracked path, for [`changed_paths_after`]
+    /// to compare against once something has run in the checkout.
+    ///
+    /// [`changed_paths_after`]: GraftRepo::changed_paths_after
+    ///
+    /// # Errors
+    ///
+    /// Git and I/O errors.
+    pub fn change_times(&self) -> Result<ChangeTimes> {
+        let index = self
+            .repo
+            .index_or_empty()
+            .map_err(|e| git_err("reading the graft index")(boxed(e)))?;
+        let mut times = HashMap::new();
+        for (path, ()) in index.entries_with_paths_by_filter_map(|_, _| Some(())) {
+            let rela = rel_to_path(path)?;
+            if let Ok(meta) = std::fs::symlink_metadata(self.workdir.join(&rela)) {
+                times.insert(rela, changed_at(&meta));
+            }
+        }
+        Ok(ChangeTimes(times))
     }
 
     /// Every path that differs between `base` and the working tree,
@@ -1868,20 +2034,7 @@ fn with_cache_tree(
     index: &gix::index::File,
     tree: gix::ObjectId,
 ) -> Result<gix::index::File> {
-    let cache = cache_tree(repo, tree)?;
-    cache
-        .verify(true, &repo.objects)
-        .map_err(|e| git_err("verifying the cache tree")(boxed(e)))?;
-    if cache.num_entries != u32::try_from(index.entries().len()).ok() {
-        return Err(git_err("building the cache tree")(
-            format!(
-                "it counts {:?} entries but the index has {}",
-                cache.num_entries,
-                index.entries().len()
-            )
-            .into(),
-        ));
-    }
+    let cache = checked_cache_tree(repo, index, tree)?;
     let kind = index.object_hash();
     let mut bytes = Vec::new();
     // `State::write_to`, not `File::write_to`: the checksum is added below,
@@ -1919,17 +2072,128 @@ fn with_cache_tree(
     Ok(gix::index::File::from_state(state, index.path().to_owned()))
 }
 
+/// Writes `index` to its own path with the cache tree of `tree` attached,
+/// in one pass.
+///
+/// The same bytes [`with_cache_tree`] builds, streamed into the index lock
+/// file through a hasher instead of into a buffer and back out of a decode.
+/// A checkout has no use for the decoded `File` (nothing else changes the
+/// index afterwards), so the second copy of every entry - the largest single
+/// allocation of a large graft's creation - is not needed there.
+fn write_index_with_cache_tree(
+    repo: &gix::Repository,
+    index: &gix::index::File,
+    tree: gix::ObjectId,
+) -> Result<()> {
+    let cache = checked_cache_tree(repo, index, tree)?;
+    let path = index.path();
+    let lock = gix::lock::File::acquire_to_update_resource(
+        path,
+        gix::lock::acquire::Fail::Immediately,
+        None,
+        0,
+    )
+    .map_err(|e| git_err("locking the graft index")(boxed(e)))?;
+    let mut out = HashingWriter {
+        inner: std::io::BufWriter::with_capacity(64 * 1024, lock),
+        hasher: gix::hash::hasher(index.object_hash()),
+    };
+    gix::index::State::write_to(
+        index,
+        &mut out,
+        gix::index::write::Options {
+            extensions: gix::index::write::Extensions::None,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| git_err("serialising the graft index")(boxed(e)))?;
+    cache
+        .write_to(&mut out)
+        .map_err(|e| git_err("serialising the cache tree")(boxed(e)))?;
+    let (mut out, checksum) = out
+        .into_parts()
+        .map_err(|e| git_err("hashing the graft index")(boxed(e)))?;
+    std::io::Write::write_all(&mut out, checksum.as_bytes()).map_err(io_err(path))?;
+    std::io::Write::flush(&mut out).map_err(io_err(path))?;
+    out.into_inner()
+        .map_err(|e| git_err("flushing the graft index")(format!("{}", e.error()).into()))?
+        .commit()
+        .map_err(|e| git_err("committing the graft index")(format!("{e}").into()))?;
+    Ok(())
+}
+
+/// The cache tree of `tree`, checked against the object store and `index`.
+fn checked_cache_tree(
+    repo: &gix::Repository,
+    index: &gix::index::File,
+    tree: gix::ObjectId,
+) -> Result<gix::index::extension::Tree> {
+    let cache = cache_tree(repo, tree)?;
+    cache
+        .verify(true, &repo.objects)
+        .map_err(|e| git_err("verifying the cache tree")(boxed(e)))?;
+    if cache.num_entries != u32::try_from(index.entries().len()).ok() {
+        return Err(git_err("building the cache tree")(
+            format!(
+                "it counts {:?} entries but the index has {}",
+                cache.num_entries,
+                index.entries().len()
+            )
+            .into(),
+        ));
+    }
+    Ok(cache)
+}
+
+/// Writes through to `inner` while hashing what it is given, so the index
+/// file's trailing checksum is produced without holding the serialised
+/// index in memory.
+struct HashingWriter<W> {
+    inner: W,
+    hasher: gix::hash::Hasher,
+}
+
+impl<W: std::io::Write> HashingWriter<W> {
+    /// The inner writer, with buffered bytes flushed, and the hash of
+    /// everything written through it.
+    fn into_parts(mut self) -> Result<(W, gix::ObjectId)> {
+        self.inner
+            .flush()
+            .map_err(|e| git_err("flushing a graft's index")(boxed(e)))?;
+        let checksum = self
+            .hasher
+            .try_finalize()
+            .map_err(|e| git_err("hashing the graft index")(boxed(e)))?;
+        Ok((self.inner, checksum))
+    }
+}
+
+impl<W: std::io::Write> std::io::Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // Hash what the sink accepted, not what it was offered: the hash
+        // must cover the file exactly.
+        let written = self.inner.write(buf)?;
+        self.hasher.update(&buf[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// A job for `path` that clones nothing, so grouping can be tested
-    /// without a repository.
-    fn jobs(paths: &[&str]) -> Vec<Job> {
+    /// Jobs for `paths` that clone nothing, so grouping can be tested
+    /// without a repository. The paths are the test's own strings: in a real
+    /// plan they are borrowed from the index the same way.
+    fn jobs<'a>(paths: &'a [&'a str]) -> Vec<Job<'a>> {
         paths
             .iter()
             .map(|p| Job {
-                path: BString::from(*p),
+                path: p.as_bytes().as_bstr(),
                 mode: Mode::FILE,
                 id: gix::ObjectId::null(gix::hash::Kind::Sha1),
                 clone_from: None,
@@ -1937,7 +2201,7 @@ mod tests {
             .collect()
     }
 
-    fn file_indexes(jobs: &[Job]) -> Vec<(usize, &Job)> {
+    fn file_indexes<'a, 'j>(jobs: &'a [Job<'j>]) -> Vec<(usize, &'a Job<'j>)> {
         jobs.iter().enumerate().collect()
     }
 
@@ -1984,7 +2248,7 @@ mod tests {
 
     #[test]
     fn an_empty_plan_has_no_groups() {
-        let none: IndexedJobs<'_> = Vec::new();
+        let none: IndexedJobs<'_, '_> = Vec::new();
         let groups: Vec<std::ops::Range<usize>> = directory_groups(&none);
         assert!(groups.is_empty(), "no files, no groups");
     }

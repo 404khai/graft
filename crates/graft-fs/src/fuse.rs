@@ -38,7 +38,13 @@ const MAX_WRITE: u32 = 1 << 20;
 const MAX_BACKGROUND: u16 = 64;
 
 /// Negotiated in `init` before any other call.
-fn negotiate(config: &mut KernelConfig, writable: bool) {
+///
+/// `FUSE_WRITEBACK_CACHE` is deliberately not among the capabilities: it
+/// lets the kernel acknowledge a write before graftd has its bytes, so a
+/// close can reach the daemon first and journal the file without them
+/// (ADR 0061). Every other capability here is safe for a daemon that keeps
+/// its own copy of the tree.
+fn negotiate(config: &mut KernelConfig) {
     for cap in [
         // One reply per directory entry: name, inode and `stat` together,
         // which is what `ls -R`, `find` and `rg` otherwise spend two
@@ -62,9 +68,6 @@ fn negotiate(config: &mut KernelConfig, writable: bool) {
     ] {
         // `Err` only means this kernel is too old for that one capability.
         let _ = config.add_capabilities(cap);
-    }
-    if writable {
-        let _ = config.add_capabilities(InitFlags::FUSE_WRITEBACK_CACHE);
     }
     // The kernel caps `max_write` by its own `max_pages`, so ask for the
     // largest it will take and let the negotiation settle the rest.
@@ -131,7 +134,7 @@ struct FuseFs {
 
 impl Filesystem for FuseFs {
     fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> io::Result<()> {
-        negotiate(config, self.view.is_writable());
+        negotiate(config);
         Ok(())
     }
 
@@ -706,11 +709,11 @@ impl Mounted {
         &self.view
     }
 
-    /// Journals pending writes. The kernel flushes FUSE files on close, so
-    /// there is nothing to do.
-    #[allow(clippy::unused_self, clippy::unnecessary_wraps)] // Same API as the NFS mount.
+    /// Journals every file with a staging file, so a reader outside the
+    /// mount sees what has been written to a file that is still open (ADR
+    /// 0068). A closed file was journaled by its close already.
     pub(crate) fn sync(&self) -> Result<(), Errno> {
-        Ok(())
+        self.view.journal_staged()
     }
 
     /// The mount point.

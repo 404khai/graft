@@ -388,6 +388,82 @@ fn detects_uncommitted_and_unintegrated_work() {
 }
 
 #[test]
+fn the_change_time_stamp_moves_when_a_file_is_rewritten_in_place() {
+    // The sweep in `changed_paths_after` rests on this: no process can set
+    // an inode's change time back, so rewriting a file always leaves a mark
+    // there even when size and mtime are restored. Asserted on its own so a
+    // platform that timestamps coarsely says so here rather than as a landing
+    // that silently drops a gate's edit.
+    use std::os::unix::fs::MetadataExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("generated");
+    std::fs::write(&file, "one\n").unwrap();
+    let before = std::fs::metadata(&file).unwrap();
+    let before = (before.ctime(), before.ctime_nsec());
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    let restored = before_mtime(&file, "two\n");
+    let after = std::fs::metadata(&file).unwrap();
+    assert_eq!(after.len(), 4);
+    assert_eq!(after.modified().unwrap(), restored);
+    assert_ne!(
+        (after.ctime(), after.ctime_nsec()),
+        before,
+        "a rewritten file kept its change time, so staging cannot see it"
+    );
+}
+
+/// Rewrites `file` in place and puts its modification time back; returns the
+/// restored time.
+fn before_mtime(file: &Path, contents: &str) -> std::time::SystemTime {
+    let mtime = std::fs::metadata(file).unwrap().modified().unwrap();
+    std::fs::write(file, contents).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(file)
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+    mtime
+}
+
+#[test]
+fn changed_paths_after_finds_a_same_size_write_that_restores_its_mtime() {
+    let (root_dir, base) = root_repo();
+    let (_home, dest, _) = make_graft(root_dir.path(), &base, "regenerated");
+    let graft = GraftRepo::open(&dest).unwrap();
+    assert_eq!(
+        graft.changed_paths().unwrap(),
+        Vec::<std::path::PathBuf>::new()
+    );
+
+    // A generator rewriting a tracked file in place: same length, and the
+    // modification time put back, so nothing but the inode's change time says
+    // it ran. Whether the plain stat comparison catches it depends on git's
+    // racy window — on APFS it did not, which is what macOS CI caught — so the
+    // assertion here is the one the landing relies on.
+    let before = graft.change_times().unwrap();
+    let file = dest.join("README.md");
+    let original = std::fs::metadata(&file).unwrap();
+    std::fs::write(&file, "222222").unwrap();
+    assert_eq!(
+        (original.len(), std::fs::metadata(&file).unwrap().len()),
+        (6, 6),
+        "the test needs the same length on both sides"
+    );
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(original.modified().unwrap())
+        .unwrap();
+
+    assert_eq!(
+        graft.changed_paths_after(Some(&before)).unwrap(),
+        [Path::new("README.md")]
+    );
+}
+
+#[test]
 fn diffs_preserve_base_symlink_modes_and_unfiltered_targets() {
     let (root_dir, _) = root_repo();
     std::fs::write(

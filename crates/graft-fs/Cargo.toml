@@ -36,5 +36,10 @@ async-trait.workspace = true
 nfsserve.workspace = true
 tokio.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+async-trait.workspace = true
+nfsserve.workspace = true
+tokio.workspace = true
+
 [lints]
 workspace = true

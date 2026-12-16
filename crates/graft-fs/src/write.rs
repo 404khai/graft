@@ -246,6 +246,7 @@ impl GraftView {
             kind: Mutex::new(WriteKind::Write),
             opens: AtomicUsize::new(0),
             orphan: AtomicBool::new(false),
+            bytes: Mutex::new(()),
         }))
     }
 
@@ -274,6 +275,7 @@ impl GraftView {
         };
         s.opens.fetch_add(1, Ordering::AcqRel);
         if truncate {
+            let _bytes = lock(&s.bytes);
             s.file.set_len(0)?;
             s.dirty.store(true, Ordering::Release);
             *lock(&s.kind) = WriteKind::Truncate;
@@ -301,6 +303,9 @@ impl GraftView {
             retire(w);
             return Ok(());
         };
+        // The copy is taken with no write in the middle of it, and a write
+        // that lands after it sets `dirty` again (ADR 0061).
+        let _snapshot = lock(&s.bytes);
         if !s.dirty.swap(false, Ordering::AcqRel) {
             if sync {
                 s.file.sync_all()?;
@@ -524,8 +529,13 @@ impl GraftView {
         if !h.write {
             return Err(Errno::EBADF);
         }
+        // Held until the bytes are in the file: a journal copy taken
+        // meanwhile waits for them, and one taken before them leaves the
+        // file dirty, so they are journaled by the next copy (ADR 0061).
+        let mut writing = None;
         let file = match &h.src {
             Src::Staged(s) => {
+                writing = Some(lock(&s.bytes));
                 s.dirty.store(true, Ordering::Release);
                 &s.file
             }
@@ -539,7 +549,34 @@ impl GraftView {
         }
         #[cfg(not(unix))]
         let _ = (file, offset);
+        drop(writing);
         Ok(data.len())
+    }
+
+    /// Journals every file that has a staging file, without closing
+    /// anything: a reader outside the mount (`graft status`, `graft diff`,
+    /// Integrate) then sees what has been written to a file that is still
+    /// open (ADR 0068).
+    ///
+    /// # Errors
+    ///
+    /// The first journaling error; every staged file is attempted.
+    pub fn journal_staged(&self) -> Result<(), Errno> {
+        let staged: Vec<(Ino, Arc<StagedFile>)> = lock(&self.staged)
+            .iter()
+            .map(|(ino, s)| (*ino, Arc::clone(s)))
+            .collect();
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let mut w = self.writer()?;
+        let mut result = Ok(());
+        for (ino, s) in staged {
+            if let Err(e) = self.finalize(&mut w, ino, &s, false, false) {
+                result = result.and(Err(e));
+            }
+        }
+        result
     }
 
     /// Journals what was written through `fh` (on `close`).
@@ -573,8 +610,8 @@ impl GraftView {
         }
     }
 
-    /// Closes handle `fh`, journaling and retiring a staging file on its
-    /// last close.
+    /// Closes handle `fh`, journaling what was written through it and
+    /// retiring the staging file on its last close.
     ///
     /// # Errors
     ///
@@ -587,16 +624,18 @@ impl GraftView {
         if let Src::Staged(s) = &h.src {
             // Under the write lock, so no open can revive it meanwhile.
             let mut w = self.writer()?;
-            if s.opens.fetch_sub(1, Ordering::AcqRel) != 1 {
-                return Ok(());
-            }
-            result = self.finalize(&mut w, h.ino, s, false, true);
-            let mut staged = lock(&self.staged);
-            if staged.get(&h.ino).is_some_and(|cur| Arc::ptr_eq(cur, s))
-                && s.opens.load(Ordering::Acquire) == 0
-            {
-                staged.remove(&h.ino);
-                let _ = std::fs::remove_file(&s.work);
+            // Journaled on every close, not only the last: a backend that
+            // loses a handle (the NFS server keeps one per inode, ADR 0009)
+            // would otherwise leave the file's bytes out of the delta for
+            // ever. The staging file stays for the handles still open.
+            let last = s.opens.fetch_sub(1, Ordering::AcqRel) == 1;
+            result = self.finalize(&mut w, h.ino, s, false, last);
+            if last {
+                let mut staged = lock(&self.staged);
+                if staged.get(&h.ino).is_some_and(|cur| Arc::ptr_eq(cur, s)) {
+                    staged.remove(&h.ino);
+                    let _ = std::fs::remove_file(&s.work);
+                }
             }
         }
         if !self.has_handles(h.ino) {
@@ -999,9 +1038,14 @@ impl GraftView {
         // copied up first.
         let s = self.open_staged(w, ino, path, size == 0)?;
         let result = (|| {
-            s.file.set_len(size)?;
-            s.dirty.store(true, Ordering::Release);
-            *lock(&s.kind) = WriteKind::Truncate;
+            {
+                // Held only for the length change: `finalize` below takes it
+                // again for the copy it journals.
+                let _bytes = lock(&s.bytes);
+                s.file.set_len(size)?;
+                s.dirty.store(true, Ordering::Release);
+                *lock(&s.kind) = WriteKind::Truncate;
+            }
             if was_open {
                 Ok(())
             } else {

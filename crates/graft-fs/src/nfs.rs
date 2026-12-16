@@ -11,7 +11,10 @@
 //! (ADR 0023). `GRAFT_LOG=graft::nfs=debug` logs the time graftd spends in
 //! each procedure (`scripts/profile-nfs-ops.sh`).
 
-use std::collections::HashMap;
+// The mount lifecycle below is compiled only on macOS; on Linux this
+// module exists for its tests, which drive the procedure handlers.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::ffi::OsStr;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -28,6 +31,7 @@ use nfsserve::nfs::{
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
 use nfsserve::vfs::{DirEntry as NfsDirEntry, NFSFileSystem, ReadDirResult, VFSCapabilities};
 
+use crate::nfs_handles::NfsHandles;
 use crate::stats::{self, FsOp};
 use crate::view::{Attr, Errno, GraftView, Ino, NodeKind, ROOT_INO};
 use crate::virtual_backend::Unmounted;
@@ -134,46 +138,89 @@ fn blocking<T>(op: &'static str, f: impl FnOnce() -> T) -> T {
 /// The NFS file system of one graft.
 pub(crate) struct NfsFs {
     view: Arc<GraftView>,
-    /// Files with an open write handle: inode -> (handle, last write).
-    writers: Mutex<HashMap<Ino, (u64, Instant)>>,
+    /// Files with an open write handle, one per inode (ADR 0061).
+    writers: Mutex<NfsHandles>,
+}
+
+/// A write handle a procedure is using (ADR 0067). While it is held the
+/// idle sweeper cannot take the handle, so the write it is landing is never
+/// closed out from under it.
+struct Writer<'a> {
+    fs: &'a NfsFs,
+    ino: Ino,
+    fh: u64,
+}
+
+impl Writer<'_> {
+    fn fh(&self) -> u64 {
+        self.fh
+    }
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        self.fs
+            .writers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .end(self.ino);
+    }
 }
 
 impl NfsFs {
-    /// The open write handle of `ino`, opening one if needed. `truncate`
-    /// opens a file that has none already empty, without copying its
-    /// contents up first (they are about to be discarded).
-    fn writer(&self, ino: Ino, truncate: bool) -> Result<u64, Errno> {
+    /// The open write handle of `ino`, opening one if needed, held in use
+    /// until the guard drops: a journal sync in between must not release it
+    /// (ADR 0067). `truncate` opens a file that has none already empty,
+    /// without copying its contents up first (they are about to be
+    /// discarded).
+    fn writer(&self, ino: Ino, truncate: bool) -> Result<Writer<'_>, Errno> {
         let mut writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((fh, at)) = writers.get_mut(&ino) {
-            *at = Instant::now();
-            return Ok(*fh);
+        let fh = if let Some(fh) = writers.begin(ino) {
+            fh
+        } else {
+            let fh = self.view.open(
+                ino,
+                OpenMode {
+                    write: true,
+                    truncate,
+                },
+            )?;
+            // The lock is held across the open, so the table cannot have
+            // gained a handle for `ino` meanwhile, and there is none to hand
+            // back.
+            debug_assert!(writers.track(ino, fh).is_none());
+            debug_assert_eq!(writers.begin(ino), Some(fh));
+            fh
+        };
+        drop(writers);
+        Ok(Writer { fs: self, ino, fh })
+    }
+
+    /// Keeps the handle `fh` opened by CREATE as the inode's write handle,
+    /// unless a write opened one first, in which case that one is kept and
+    /// `fh` is closed: a handle dropped from the table would never be
+    /// released, so the file would never reach its last close (ADR 0061).
+    fn track(&self, ino: Ino, fh: u64) {
+        let extra = self
+            .writers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .track(ino, fh);
+        if let Some(fh) = extra
+            && let Err(e) = self.view.release(fh)
+        {
+            tracing::warn!(errno = e.0, "closing an unneeded write handle");
         }
-        let fh = self.view.open(
-            ino,
-            OpenMode {
-                write: true,
-                truncate,
-            },
-        )?;
-        writers.insert(ino, (fh, Instant::now()));
-        Ok(fh)
     }
 
     /// Releases (journals) write handles idle for at least `idle`. Returns
     /// the first error; every handle is released regardless.
     pub(crate) fn release_idle(&self, idle: Duration) -> Result<(), Errno> {
-        let due: Vec<u64> = {
-            let mut writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
-            let now = Instant::now();
-            let due: Vec<Ino> = writers
-                .iter()
-                .filter(|(_, (_, at))| now.duration_since(*at) >= idle)
-                .map(|(ino, _)| *ino)
-                .collect();
-            due.iter()
-                .filter_map(|ino| writers.remove(ino).map(|(fh, _)| fh))
-                .collect()
-        };
+        let due = self
+            .writers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_idle(idle);
         let mut result = Ok(());
         for fh in due {
             let start = Instant::now();
@@ -249,9 +296,11 @@ impl NFSFileSystem for NfsFs {
             // write does: a truncate and the writes after it (how clients
             // overwrite a file) are journaled once, when the file goes
             // idle, like open(O_TRUNC), write and close on FUSE.
-            if set.size.is_some() && self.view.getattr(id)?.kind == NodeKind::File {
-                self.writer(id, set.size == Some(0))?;
-            }
+            let _writer = if set.size.is_some() && self.view.getattr(id)?.kind == NodeKind::File {
+                Some(self.writer(id, set.size == Some(0))?)
+            } else {
+                None
+            };
             self.view.setattr(id, set).map(|a| fattr(&a))
         })
         .map_err(status)
@@ -274,8 +323,8 @@ impl NFSFileSystem for NfsFs {
 
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
         blocking("write", || {
-            let fh = self.writer(id, false)?;
-            self.view.write(fh, offset, data)?;
+            let writer = self.writer(id, false)?;
+            self.view.write(writer.fh(), offset, data)?;
             self.view.getattr(id).map(|a| fattr(&a))
         })
         .map_err(status)
@@ -301,10 +350,7 @@ impl NFSFileSystem for NfsFs {
         };
         blocking("create", || {
             let (a, fh) = self.view.create(dirid, name(filename), mode, 0)?;
-            self.writers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(a.ino, (fh, Instant::now()));
+            self.track(a.ino, fh);
             Ok((a.ino, fattr(&a)))
         })
         .map_err(status)
@@ -500,7 +546,7 @@ pub(crate) fn mount(view: Arc<GraftView>, path: &Path) -> io::Result<Mounted> {
     let rt = runtime()?;
     let fs = Arc::new(NfsFs {
         view: Arc::clone(&view),
-        writers: Mutex::new(HashMap::new()),
+        writers: Mutex::new(NfsHandles::default()),
     });
     let listener = rt.block_on(NFSTcpListener::bind(
         "127.0.0.1:0",
@@ -662,5 +708,270 @@ impl Mounted {
             t.abort();
         }
         Ok(how)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! The procedure handlers, driven without mounting anything (which
+    //! only macOS can do), so the adapter's write path is tested on Linux
+    //! CI as well (ADR 0061).
+    #![allow(clippy::unwrap_used)]
+
+    use std::path::Path;
+    use std::process::Command;
+    use std::sync::{Arc, Mutex};
+
+    use graft_core::{BackendKind, CommitId, GraftId, RootId, Timestamp};
+    use graft_root::tree::ObjectStore;
+    use graft_store::blobs::BlobStore;
+    use graft_store::{RootRecord, Store};
+    use nfsserve::nfs::{filename3, nfsstring, sattr3, set_mode3};
+    use nfsserve::vfs::NFSFileSystem;
+
+    use super::NfsFs;
+    use crate::nfs_handles::NfsHandles;
+    use crate::view::{GraftView, Journal, ROOT_INO};
+    use crate::write::OpenMode;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Graft Test")
+            .env("GIT_AUTHOR_EMAIL", "test@graft.invalid")
+            .env("GIT_COMMITTER_NAME", "Graft Test")
+            .env("GIT_COMMITTER_EMAIL", "test@graft.invalid")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// A graft with its own view and an adapter over it.
+    fn graft() -> (tempfile::TempDir, Arc<GraftView>, NfsFs) {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git(&repo, &["add", "-A"]);
+        git(&repo, &["commit", "-q", "-m", "base"]);
+        let rev = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        let base: CommitId = String::from_utf8(rev.stdout)
+            .unwrap()
+            .trim_end()
+            .parse()
+            .unwrap();
+        let root_dir = tmp.path().join("root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let (mut store, _) = Store::create(
+            &root_dir,
+            &RootRecord {
+                id: RootId::from_bytes([9; 16]),
+                path: repo.clone(),
+                first_commit: base.clone(),
+                registered_at: Timestamp::from_millis(0),
+            },
+        )
+        .unwrap();
+        let graft: GraftId = store
+            .create_graft(&"n".parse().unwrap(), &base, BackendKind::Nfs)
+            .unwrap()
+            .id;
+        let objects = ObjectStore::open(&graft_root::Repo::discover(&repo).unwrap());
+        let view = GraftView::writable(
+            objects,
+            &base,
+            Vec::new(),
+            1000,
+            1000,
+            Journal {
+                store: Store::open(&root_dir).unwrap(),
+                blobs: BlobStore::new(root_dir.join("blobs")),
+                graft,
+                dir: root_dir.join("grafts").join(graft.to_string()),
+                git_init: None,
+                git_in_background: false,
+                git_link: false,
+                admission: None,
+            },
+        )
+        .unwrap();
+        let view = Arc::new(view);
+        let fs = NfsFs {
+            view: Arc::clone(&view),
+            writers: Mutex::new(NfsHandles::default()),
+        };
+        (tmp, view, fs)
+    }
+
+    /// The delta's version of `path`, as a reader outside the mount sees it
+    /// (`graft diff`, `graft status`, Integrate).
+    fn journaled(view: &GraftView, path: &str) -> Option<Vec<u8>> {
+        view.diffs()
+            .unwrap()
+            .into_iter()
+            .find(|d| d.change.path.to_string_lossy() == path)
+            .and_then(|d| d.new)
+    }
+
+    fn name(n: &'static str) -> filename3 {
+        nfsstring(n.as_bytes().to_vec())
+    }
+
+    fn create_attrs() -> sattr3 {
+        sattr3 {
+            mode: set_mode3::mode(0o644),
+            ..sattr3::default()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn create_then_write_then_idle_journals_the_file() {
+        let (_tmp, view, fs) = graft();
+        let (ino, _) = fs
+            .create(ROOT_INO, &name("f.txt"), create_attrs())
+            .await
+            .unwrap();
+        fs.write(ino, 0, b"payload").await.unwrap();
+        fs.release_idle(std::time::Duration::ZERO).unwrap();
+        assert_eq!(journaled(&view, "f.txt").as_deref(), Some(&b"payload"[..]));
+    }
+
+    /// The failure `conformance::concurrent_writers` reported on macOS:
+    /// 400 change rows against 401, because a file left with an untracked
+    /// second handle — two CREATEs used to do that, ADR 0061 — was never
+    /// journaled. Journaling on every close, not only the last, keeps the
+    /// bytes in the delta.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_modified_file_is_journaled_with_another_handle_open() {
+        let (_tmp, view, fs) = graft();
+        let ino = fs.lookup(ROOT_INO, &name("README.md")).await.unwrap();
+        fs.write(ino, 0, b"payload").await.unwrap();
+        let extra = view
+            .open(
+                ino,
+                OpenMode {
+                    write: true,
+                    truncate: false,
+                },
+            )
+            .unwrap();
+        fs.release_idle(std::time::Duration::ZERO).unwrap();
+        assert_eq!(
+            journaled(&view, "README.md").as_deref(),
+            Some(&b"payload"[..]),
+            "the file's change must be in the delta"
+        );
+        view.release(extra).unwrap();
+    }
+
+    /// ADR 0067: a journal sync — what `graft diff`, `graft status` and
+    /// Integrate run — releases every idle write handle. It used to take one
+    /// a write procedure had just picked up, so the write failed with
+    /// `EBADF` and the file never reached the delta at all: the
+    /// 400-against-401 of the NFS conformance suite. A handle a procedure is
+    /// using is out of the sweeper's reach.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_journal_sync_does_not_take_a_write_that_is_landing() {
+        let (_tmp, view, fs) = graft();
+        let ino = fs.lookup(ROOT_INO, &name("README.md")).await.unwrap();
+        // The write procedure picks its handle up, a sync runs, and only
+        // then do the bytes land.
+        let writer = fs.writer(ino, false).unwrap();
+        fs.release_idle(std::time::Duration::ZERO).unwrap();
+        view.write(writer.fh(), 0, b"payload")
+            .expect("a sync closed the handle the write is using");
+        drop(writer);
+        fs.release_idle(std::time::Duration::ZERO).unwrap();
+        assert_eq!(
+            journaled(&view, "README.md").as_deref(),
+            Some(&b"payload"[..]),
+            "the write must be in the delta"
+        );
+    }
+
+    /// The same guarantee under real concurrency: writers rewriting one file
+    /// while a sync loop journals whatever it can find. Every write must
+    /// return without error and the delta must hold whole payloads, never a
+    /// torn or empty file (ADR 0067).
+    #[test]
+    fn writes_survive_a_journal_sync_loop() {
+        const WRITERS: usize = 4;
+        const WRITES: usize = 50;
+        let (_tmp, view, fs) = graft();
+        let fs = std::sync::Arc::new(fs);
+        let rushing = {
+            let fs = std::sync::Arc::clone(&fs);
+            std::thread::spawn(move || {
+                for _ in 0..(WRITERS * WRITES) {
+                    fs.release_idle(std::time::Duration::ZERO)
+                        .expect("journaling while writers run");
+                }
+            })
+        };
+        std::thread::scope(|scope| {
+            for t in 0..WRITERS {
+                let fs = std::sync::Arc::clone(&fs);
+                let view = std::sync::Arc::clone(&view);
+                scope.spawn(move || {
+                    let ino = view
+                        .lookup(ROOT_INO, std::ffi::OsStr::new("README.md"))
+                        .unwrap()
+                        .ino;
+                    for i in 0..WRITES {
+                        let payload = format!("{t}:{i}\n");
+                        let writer = fs.writer(ino, true).expect("a handle to write through");
+                        view.write(writer.fh(), 0, payload.as_bytes())
+                            .expect("a write the sync took the handle from");
+                    }
+                });
+            }
+        });
+        rushing.join().unwrap();
+        fs.release_idle(std::time::Duration::ZERO).unwrap();
+        let got = journaled(&view, "README.md").expect("README.md is in the delta");
+        let text = String::from_utf8(got).unwrap();
+        assert!(
+            (0..WRITERS).any(|t| (0..WRITES).any(|i| text == format!("{t}:{i}\n"))),
+            "the delta holds a torn write: {text:?}"
+        );
+    }
+
+    /// Two handles for one inode are never tracked: the second is closed
+    /// and the first journals the file when it goes idle.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_created_file_keeps_one_write_handle() {
+        let (_tmp, view, fs) = graft();
+        let (ino, first) = fs
+            .create(ROOT_INO, &name("f.txt"), create_attrs())
+            .await
+            .unwrap();
+        // A write opened a handle of its own before CREATE was tracked.
+        let raced = view
+            .open(
+                ino,
+                OpenMode {
+                    write: true,
+                    truncate: false,
+                },
+            )
+            .unwrap();
+        fs.track(ino, raced);
+        assert_eq!(fs.writers.lock().unwrap().len(), 1);
+        fs.write(ino, 0, b"payload").await.unwrap();
+        fs.release_idle(std::time::Duration::ZERO).unwrap();
+        assert_eq!(journaled(&view, "f.txt").as_deref(), Some(&b"payload"[..]));
+        let _ = first;
     }
 }

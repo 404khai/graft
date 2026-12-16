@@ -64,3 +64,38 @@ back with `touch -r`, and the landing must carry the new content.
   the index instead of the base tree.
 - `git status` inside a graft, and `graft status`, are unchanged.
 - No on-disk format change: the index is written by git as before.
+
+## Correction: the index's `ctime` is a birth time (graft#121)
+
+The paragraph above says ctime is compared and an edit that restores its mtime
+is therefore caught. It is not, on either supported platform, and the
+regression test only passed on Linux by way of git's racy window.
+
+`GraftRepo` records each index entry's stat through `gix`'s
+`Stat::from_fs`, which fills the `ctime` field from the file's **birth time**
+(`Metadata::created()`), not from the inode change time, and gix's own status
+comparison reads the current file the same way. A process that rewrites a file
+in place to the same length and puts its mtime back with `touch -r` therefore
+leaves size, mtime and the recorded "ctime" all identical, and the file reads
+as clean. On Linux the edit was still caught while the bay's index was inside
+git's racy window; on APFS it was not, and `test (macos-latest)` failed
+`integrate::a_gate_edit_with_a_restored_mtime_still_lands` with the edit
+missing from the landing (`commit_count` 1, expected 2).
+
+The fix keeps the stat pass and adds a second, independent criterion. The
+landing takes `GraftRepo::change_times` — every tracked file's **inode change
+time**, `MetadataExt::ctime`, which no process can set back — immediately
+before the test gate runs, and `GraftRepo::changed_paths_after` adds every
+tracked path whose change time differs from that snapshot. Those paths are then
+content-compared by the same one `git add`. Comparing two snapshots of the same
+stamp rather than a stamp against the caller's clock is what makes it exact: a
+clock reading and a filesystem stamp are not the same quantity, and an earlier
+draft of this fix that compared against the wall clock passed on one macOS run
+and failed on another. The cost is two `stat` sweeps of the tracked tree, which
+an interleaved A/B on the 10k-file fixture could not separate from noise
+(median 1 634 ms → 1 581 ms for a first landing, four rounds each).
+
+`graft-root`'s `changed_paths_after_finds_a_same_size_write_that_restores_its_mtime`
+covers that criterion directly: it asserts the sweep reports the file rather
+than asserting what the plain stat pass does, since that depends on the racy
+window.

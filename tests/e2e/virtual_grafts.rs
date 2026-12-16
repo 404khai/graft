@@ -713,6 +713,45 @@ mod fuse {
         run(h, r, &["prune", "v"]);
     }
 
+    /// A write that has not been flushed yet lives in the mount and not in
+    /// the delta: on NFS the bytes are in the client's page cache, on FUSE
+    /// they are in graftd's staging file of a file still open. Landing must
+    /// carry them all the same (ADR 0068).
+    #[test]
+    fn a_write_in_an_open_file_is_landed() {
+        require_fuse();
+        let home = tempfile::tempdir().unwrap();
+        let _daemon = Daemon(home.path());
+        let repo = crate::git_repo();
+        let (h, r) = (home.path(), repo.path());
+        crate::git(r, &["config", "user.name", "Graft Test"]);
+        crate::git(r, &["config", "user.email", "test@graft.invalid"]);
+        crate::git(r, &["branch", "land"]);
+        init(h, r);
+        let v = new_fuse(h, r, "v");
+        // Written and left open: no close has made the file's bytes visible
+        // to the delta.
+        let mut open = std::fs::File::create(v.join("pending.txt")).unwrap();
+        std::io::Write::write_all(&mut open, b"still open\n").unwrap();
+        let report = run(h, r, &["integrate", "v", "--onto", "land"]);
+        assert!(report.contains("landed   v → land"), "{report}");
+        drop(open);
+        let show = |spec: &str| {
+            let o = Command::new("git")
+                .args(["show", spec])
+                .current_dir(r)
+                .output()
+                .unwrap();
+            String::from_utf8(o.stdout).unwrap()
+        };
+        assert_eq!(
+            show("land:pending.txt"),
+            "still open\n",
+            "landing dropped a write the client had not flushed"
+        );
+        run(h, r, &["prune", "v"]);
+    }
+
     /// AGENTS.md Phase 13: a live virtual graft sees Root's new head after
     /// `graft rebase`, keeping its own changes; replay stays exact.
     #[test]

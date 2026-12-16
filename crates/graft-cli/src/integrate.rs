@@ -23,7 +23,7 @@ use graft_core::{CommitId, GraftId, GraftName, GraftState};
 use graft_fs::{FsBackend, GraftSpec, ReflinkBackend};
 use graft_integrate::{DeletedIn, Merged, Merger, Method};
 use graft_root::Repo;
-use graft_root::graft::{Change, ChangeKind, FileDiff, GraftRepo};
+use graft_root::graft::{Change, ChangeKind, ChangeTimes, FileDiff, GraftRepo};
 use graft_store::{GraftRecord, Integration, IntegrationState};
 
 use crate::grafts::{Ctx, find, open, parse_name};
@@ -307,6 +307,11 @@ fn start_of(ctx: &Ctx, branch: &str, create: bool) -> anyhow::Result<Start> {
 }
 
 /// A graft's changes against its base, with contents.
+///
+/// What this returns is committed, so a virtual graft's mount is settled
+/// first: a write the NFS client has not flushed yet is in the mount and not
+/// in the delta, and landing without it would write an incomplete change set
+/// (ADR 0068).
 pub(crate) fn changes(
     ctx: &Ctx,
     record: &GraftRecord,
@@ -314,7 +319,7 @@ pub(crate) fn changes(
 ) -> anyhow::Result<Vec<FileDiff>> {
     let path = ctx.dir(record);
     if record.backend.is_virtual() {
-        return crate::virtual_grafts::diffs(
+        return crate::virtual_grafts::diffs_settled(
             &ctx.home,
             &ctx.located,
             &ctx.root_dir(),
@@ -714,6 +719,19 @@ fn original_commits(ctx: &Ctx, record: &GraftRecord) -> anyhow::Result<Vec<Strin
     )
 }
 
+/// What a landing stages and commits once its tree is final.
+struct Pending<'a> {
+    /// The graft's own change, as the replay left it.
+    diffs: &'a [FileDiff],
+    /// The graft's commits, for the message.
+    originals: &'a [String],
+    /// Commit whatever happened, even an empty change.
+    squash: bool,
+    /// The tracked files' inode change times from before the gate ran: a file
+    /// whose change time moved is staged even when its stat data says nothing.
+    before_gate: &'a ChangeTimes,
+}
+
 /// Stages the checkout and commits it when anything changed (the gate's
 /// writes are part of the change, docs/blueprint.md), or when `squash`
 /// asks for a commit whatever happened.
@@ -727,20 +745,20 @@ fn commit_pending(
     record: &GraftRecord,
     entry: &Integration,
     dir: &Path,
-    pending: &[FileDiff],
-    originals: &[String],
-    squash: bool,
+    pending: &Pending<'_>,
 ) -> anyhow::Result<(PathBuf, Option<String>)> {
     let message = dir.join(".git").join("GRAFT_INTEGRATE_MSG");
     std::fs::write(
         &message,
-        message_for(ctx, record, entry.message.as_deref(), originals),
+        message_for(ctx, record, entry.message.as_deref(), pending.originals),
     )?;
     // A graft with uncommitted changes gets one final commit even when
     // those changes end up identical to what already merged (docs/mcp.md):
     // the commit is the record of the operation.
-    let staged = time("integrate: stage", || stage_changes(dir))?;
-    let commit = if staged || squash || !pending.is_empty() {
+    let staged = time("integrate: stage", || {
+        stage_changes(dir, pending.before_gate)
+    })?;
+    let commit = if staged || pending.squash || !pending.diffs.is_empty() {
         time("integrate: commit", || {
             git(
                 dir,
@@ -770,8 +788,8 @@ fn commit_pending(
 /// written in is rehashed, and a checkout that was just created has all of
 /// its files in that second. On a 10 000-file tree that is 400-650 ms of
 /// hashing per landing; here it is the handful of files that differ.
-fn stage_changes(dir: &Path) -> anyhow::Result<bool> {
-    let changed = GraftRepo::open(dir)?.changed_paths()?;
+fn stage_changes(dir: &Path, before_gate: &ChangeTimes) -> anyhow::Result<bool> {
+    let changed = GraftRepo::open(dir)?.changed_paths_after(Some(before_gate))?;
     if !changed.is_empty() {
         let mut input = Vec::with_capacity(changed.len() * 32);
         for path in &changed {
@@ -2061,11 +2079,25 @@ fn attempt(
             }
             let _ = writeln!(log, "{warning}");
         }
+        // The gate can rewrite a tracked file in place to the same length and
+        // put its modification time back, which the index's stat data cannot
+        // see; the inode's change time can, so take it before the gate runs.
+        let before_gate = GraftRepo::open(&dir)?.change_times()?;
         if let Some(stop) = finish_tree(ctx, head, &dir, &spec, &diffs, &mut ran, &mut log)? {
             return Ok(stop);
         }
-        let (msg_path, extra) =
-            commit_pending(ctx, record, entry, &dir, &pending, &originals, args.squash)?;
+        let (msg_path, extra) = commit_pending(
+            ctx,
+            record,
+            entry,
+            &dir,
+            &Pending {
+                diffs: &pending,
+                originals: &originals,
+                squash: args.squash,
+                before_gate: &before_gate,
+            },
+        )?;
         let new = match &extra {
             Some(commit) => {
                 commits.push(commit.clone());
