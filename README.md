@@ -291,6 +291,37 @@ git's rule applies: two worktrees cannot have the same branch checked out.
 Existing grafts keep their layout; see
 [ADR 0036](docs/decisions/0036-grafts-as-git-worktrees.md).
 
+### Base grafts on the default branch
+
+`graft new` starts a graft from Root's HEAD, and Root is usually on the
+branch you were last working on, not the one pull requests target. When
+that branch is not the repository's default branch (`origin/HEAD`, else
+`origin/main`), `graft new` says so and how far apart they are, so a wrong
+base is noticed before it becomes a wrong pull request:
+
+```
+graft: warning: graft auth was cut from Root's HEAD on feat/login at 1f3c9ab,
+1 commit ahead of and 3 commits behind origin/main; so its pull request would
+carry 1 commit origin/main does not have and miss 3 it has; create the next one
+with `graft new <name> --from origin/main`, or set `[new] from = "origin/main"`
+in config.toml
+```
+
+Pass `--from origin/main` to base one graft there, or set the base once
+for every graft:
+
+```toml
+# $GRAFT_HOME/config.toml
+[new]
+from = "origin/main"
+```
+
+`graft ls --json` reports each graft's `base_ref` and its distance from the
+default branch (`default_branch: {name, behind, ahead}`), so a stale graft
+is visible without recreating it. An explicitly chosen base is never
+warned about. See
+[ADR 0073](docs/decisions/0073-warn-when-a-grafts-base-is-not-the-default-branch.md).
+
 ### Use it from an agent (MCP)
 
 `graft mcp` serves Graft to any MCP client over stdio: agents create

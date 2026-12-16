@@ -169,6 +169,25 @@ pub enum RefExpect<'a> {
     At(&'a CommitId),
 }
 
+/// The branch a pull request would target (ADR 0073), as git names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DefaultBranch {
+    /// `origin/main` for a remote-tracking branch, or `main` for a local
+    /// one.
+    pub name: String,
+    /// The commit the branch points at.
+    pub commit: CommitId,
+}
+
+/// How one commit stands against another on the history graph.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Divergence {
+    /// Commits in the first commit's ancestry that the second lacks.
+    pub ahead: usize,
+    /// Commits in the second commit's ancestry that the first lacks.
+    pub behind: usize,
+}
+
 /// The gix object id of `id`.
 fn object_id(id: &CommitId) -> Result<gix::ObjectId> {
     gix::ObjectId::from_hex(id.as_str().as_bytes())
@@ -346,6 +365,133 @@ impl Repo {
             return false;
         };
         self.repo.find_commit(oid).is_ok()
+    }
+
+    /// The branch a pull request would target: the repository's default
+    /// branch, and the commit it points at.
+    ///
+    /// In order: the remote-tracking branch `refs/remotes/<remote>/HEAD`
+    /// names (`origin` first, since that is where `git clone` puts the
+    /// branch a pull request targets), then `<remote>/main` and
+    /// `<remote>/master` in that order, then a local `main` or `master`.
+    /// `None` when the repository has none of them, so nothing says which
+    /// branch is the default.
+    ///
+    /// # Errors
+    ///
+    /// Git errors reading the configuration or the references.
+    pub fn default_branch(&self) -> Result<Option<DefaultBranch>> {
+        let mut remotes: Vec<String> = self
+            .repo
+            .remote_names()
+            .into_iter()
+            .map(|name| name.to_string())
+            .collect();
+        // `origin` first, the rest in the bytewise order gix gives them.
+        remotes.sort_by_key(|remote| (remote != "origin", remote.clone()));
+        for remote in &remotes {
+            if let Some(branch) = self.remote_head(remote)? {
+                return Ok(Some(branch));
+            }
+        }
+        for remote in &remotes {
+            for name in ["main", "master"] {
+                let reference = format!("refs/remotes/{remote}/{name}");
+                if let Some(commit) = self.commit_of(&reference)? {
+                    return Ok(Some(DefaultBranch {
+                        name: format!("{remote}/{name}"),
+                        commit,
+                    }));
+                }
+            }
+        }
+        for name in ["main", "master"] {
+            if let Some(commit) = self.commit_of(&format!("refs/heads/{name}"))? {
+                return Ok(Some(DefaultBranch {
+                    name: name.to_owned(),
+                    commit,
+                }));
+            }
+        }
+        Ok(None)
+    }
+
+    /// What `refs/remotes/<remote>/HEAD` names, when git has set it.
+    fn remote_head(&self, remote: &str) -> Result<Option<DefaultBranch>> {
+        let head = format!("refs/remotes/{remote}/HEAD");
+        let Some(reference) = self
+            .repo
+            .try_find_reference(head.as_str())
+            .map_err(|e| git_err("reading a remote's HEAD")(Box::new(e)))?
+        else {
+            return Ok(None);
+        };
+        let gix::refs::TargetRef::Symbolic(target) = reference.target() else {
+            // A remote HEAD stored as a plain commit names no branch.
+            return Ok(None);
+        };
+        let target = target.as_bstr().to_string();
+        let Some(commit) = self.commit_of(&target)? else {
+            return Ok(None);
+        };
+        let prefix = format!("refs/remotes/{remote}/");
+        let Some(name) = target.strip_prefix(&prefix) else {
+            return Ok(None);
+        };
+        Ok(Some(DefaultBranch {
+            name: format!("{remote}/{name}"),
+            commit,
+        }))
+    }
+
+    /// The commit the reference `name` points at, peeling tags; `None` when
+    /// there is no such reference or it names no commit.
+    fn commit_of(&self, name: &str) -> Result<Option<CommitId>> {
+        let Some(mut reference) = self
+            .repo
+            .try_find_reference(name)
+            .map_err(|e| git_err("reading a reference")(Box::new(e)))?
+        else {
+            return Ok(None);
+        };
+        let Ok(commit) = reference.peel_to_commit() else {
+            return Ok(None);
+        };
+        to_commit_id(commit.id).map(Some)
+    }
+
+    /// How `tip` stands against `other` on the history graph.
+    ///
+    /// # Errors
+    ///
+    /// [`RootError::Git`] if either commit is not in the object store, or a
+    /// history walk fails.
+    pub fn divergence(&self, tip: &CommitId, other: &CommitId) -> Result<Divergence> {
+        if !self.has_commit(tip) || !self.has_commit(other) {
+            return Err(git_err("comparing history")(Box::from(
+                "a commit to compare is not in the object store",
+            )));
+        }
+        Ok(Divergence {
+            ahead: self.commits_not_in(tip, other)?,
+            behind: self.commits_not_in(other, tip)?,
+        })
+    }
+
+    /// Counts the commits in `tip`'s ancestry that are not in `other`'s.
+    fn commits_not_in(&self, tip: &CommitId, other: &CommitId) -> Result<usize> {
+        let walk = self
+            .repo
+            .rev_walk([object_id(tip)?])
+            .with_hidden([object_id(other)?])
+            .all()
+            .map_err(|e| git_err("walking history")(Box::new(e)))?;
+        let mut count = 0;
+        for item in walk {
+            item.map_err(|e| git_err("walking history")(Box::new(e)))?;
+            count += 1;
+        }
+        Ok(count)
     }
 
     /// The first commit of the history HEAD is on: follow first parents

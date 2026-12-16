@@ -17,6 +17,7 @@ use graft_root::worktree::{BranchOutcome, BranchPolicy, Layout};
 use graft_store::registry::{Located, locate};
 use graft_store::{GraftRecord, Store};
 
+use crate::base;
 use crate::copy_warning::Gate;
 use crate::{Environment, Output};
 use crate::{layers, timing};
@@ -26,8 +27,9 @@ use crate::{layers, timing};
 pub(crate) struct NewArgs {
     /// Name of the graft: lowercase letters, digits and hyphens.
     name: String,
-    /// Revision to start from (branch, tag or commit). Defaults to Root's
-    /// HEAD.
+    /// Revision to start from (branch, tag or commit). Defaults to `[new]
+    /// from` in config.toml, then Root's HEAD; a graft cut from Root's HEAD
+    /// that is not the repository's default branch says so.
     #[arg(long, value_name = "REF")]
     from: Option<String>,
     /// Filesystem backend: `reflink` (a real working tree), or a virtual
@@ -54,8 +56,9 @@ pub(crate) struct NewArgs {
     /// (e.g. `graft new auth -- claude`). Its exit code is graft's.
     #[arg(last = true, value_name = "COMMAND")]
     command: Vec<std::ffi::OsString>,
-    /// Print JSON: `{name, path, base, backend, layers: [{path, status,
-    /// key}], cloned: [{path, reflinked, copied}]}`.
+    /// Print JSON: `{name, path, base, base_ref, default_branch: {name,
+    /// behind, ahead}, backend, layers: [{path, status, key}], cloned:
+    /// [{path, reflinked, copied}]}`.
     #[arg(long)]
     json: bool,
 }
@@ -383,6 +386,15 @@ fn choose_backend(args: &NewArgs, env: &Environment) -> anyhow::Result<BackendKi
         .unwrap_or_default())
 }
 
+/// The ref `graft new` bases a graft on when it is given no `--from`
+/// (`[new] from` in `config.toml`, ADR 0073).
+pub(crate) fn new_from(env: &Environment) -> Option<&str> {
+    env.config
+        .as_ref()
+        .and_then(|c| c.as_ref().ok())
+        .and_then(|c| c.new.from.as_deref())
+}
+
 /// Whether new grafts are registered as git worktrees of Root (`[git]
 /// worktrees` in `config.toml`, ADR 0036).
 pub(crate) fn register_worktrees(env: &Environment) -> bool {
@@ -578,8 +590,8 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
     } = open(env)?;
     let gate = Gate::new(env, &home.root_dir(&located.record.id));
     let backend = backend.notify_copies(gate.notifier(None));
-    let rev = args.from.as_deref().unwrap_or("HEAD");
-    let base = located.repo.resolve_commit(rev)?;
+    let choice = base::Base::resolve(&located.repo, args.from.as_deref(), new_from(env))?;
+    let base = choice.commit.clone();
     let blueprint = blueprint_for(args, &located, &base)?;
     let seeds = check_clone_ignored(&located.record.path, &args.clone_ignored)?;
     let commands = layers::Commands::new(&located.repo, &base, &home.root_dir(&located.record.id))?;
@@ -601,6 +613,7 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
     let record = located
         .store
         .create_graft(name, &base, BackendKind::Reflink)?;
+    located.store.set_base_ref(record.id, choice.label())?;
     let spec = GraftSpec {
         id: record.id,
         name,
@@ -655,24 +668,31 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
     );
     report_layers(&applied, &mut out);
     report_cloned(&cloned, &mut out);
-    if !c.collisions.is_empty() {
-        let shown: Vec<_> = c.collisions.iter().take(5).map(String::as_str).collect();
-        out.warnings.push(format!(
-            "{} paths collide on this case-insensitive filesystem and were not checked out: {}{}",
-            c.collisions.len(),
-            shown.join(", "),
-            if c.collisions.len() > shown.len() {
-                ", ..."
-            } else {
-                ""
-            }
-        ));
-    }
+    out.warnings.extend(choice.warning(name));
+    warn_collisions(&c.collisions, &mut out);
     Ok(out.json_if(args.json, || {
-        let mut v = created_json(name, &report.path, &base, BackendKind::Reflink, &applied);
+        let mut v = created_json(name, &report.path, &choice, BackendKind::Reflink, &applied);
         add_tree_json(&mut v, &report.clone, &cloned);
         v
     }))
+}
+
+/// One warning for the paths a case-insensitive filesystem could not hold.
+fn warn_collisions(collisions: &[String], out: &mut Output) {
+    if collisions.is_empty() {
+        return;
+    }
+    let shown: Vec<_> = collisions.iter().take(5).map(String::as_str).collect();
+    out.warnings.push(format!(
+        "{} paths collide on this case-insensitive filesystem and were not checked out: {}{}",
+        collisions.len(),
+        shown.join(", "),
+        if collisions.len() > shown.len() {
+            ", ..."
+        } else {
+            ""
+        }
+    ));
 }
 
 /// A git-ignored directory `--clone-ignored` brought in from Root.
@@ -813,8 +833,8 @@ fn new_virtual(
         backend,
         layers: cache,
     } = open(env)?;
-    let rev = args.from.as_deref().unwrap_or("HEAD");
-    let base = located.repo.resolve_commit(rev)?;
+    let choice = base::Base::resolve(&located.repo, args.from.as_deref(), new_from(env))?;
+    let base = choice.commit.clone();
     let blueprint = blueprint_for(args, &located, &base)?;
     let commands = layers::Commands::new(&located.repo, &base, &home.root_dir(&located.record.id))?;
     let planned = timing::time("plan layers", || {
@@ -835,6 +855,7 @@ fn new_virtual(
     let was_running = Client::connect(&home).is_ok();
     let mut client = timing::time("reach graftd", || daemon(&home, &mut out))?;
     let record = located.store.create_graft(name, &base, kind)?;
+    located.store.set_base_ref(record.id, choice.label())?;
     // Layers that are not cached yet are built in a throwaway reflink
     // checkout of the same base (ADR 0006).
     let builder = ReflinkBackend::new(backend.mounts().join(".layer-build"));
@@ -905,8 +926,9 @@ fn new_virtual(
         base.short(7)
     );
     report_layers(&applied, &mut out);
+    out.warnings.extend(choice.warning(name));
     Ok(out.json_if(args.json, || {
-        created_json(name, &path, &base, kind, &applied)
+        created_json(name, &path, &choice, kind, &applied)
     }))
 }
 
@@ -947,14 +969,16 @@ fn build_in_scratch_tree(
 fn created_json(
     name: &GraftName,
     path: &Path,
-    base: &graft_core::CommitId,
+    base: &base::Base,
     backend: BackendKind,
     applied: &[layers::Applied],
 ) -> serde_json::Value {
     serde_json::json!({
         "name": name.as_str(),
         "path": path,
-        "base": base.as_str(),
+        "base": base.commit.as_str(),
+        "base_ref": base.label(),
+        "default_branch": base.against.as_ref().map(base::Against::json),
         "backend": backend.to_string(),
         "layers": applied
             .iter()
@@ -1128,6 +1152,7 @@ fn head_state(
 /// One graft's `graft ls` row and `graft ls --json` object.
 fn ls_row(
     ctx: &Ctx,
+    default: &base::Default,
     g: &GraftRecord,
     mounted: &[GraftName],
     want_disk: bool,
@@ -1163,6 +1188,10 @@ fn ls_row(
         "name": g.name.as_str(),
         "base": base.as_str(),
         "recorded_base": g.base_commit.as_str(),
+        "base_ref": g.base_ref,
+        "default_branch": default
+            .against(&ctx.located.repo, &base)
+            .map(|a| a.json()),
         "published_on": published_on,
         "branch": head.branch,
         "head": head.commit,
@@ -1202,6 +1231,7 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
         );
         return Ok(out);
     }
+    let default = base::Default::load(&ctx.located.repo);
     let mut listed = Vec::new();
     let mut rows = vec![[
         "NAME".to_owned(),
@@ -1211,7 +1241,14 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
         "DISK".to_owned(),
     ]];
     for g in &grafts {
-        let (row, json) = ls_row(&ctx, g, &mounted, !args.no_disk, &mut out.warnings);
+        let (row, json) = ls_row(
+            &ctx,
+            &default,
+            g,
+            &mounted,
+            !args.no_disk,
+            &mut out.warnings,
+        );
         rows.push(row);
         listed.push(json);
     }
