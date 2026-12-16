@@ -6,27 +6,27 @@ Verdict: **fail**
 
 | method | beats | ties | loses |
 | --- | ---: | ---: | ---: |
-| graft (default) | 25 | 12 | 17 |
-| graft-fuse | 28 | 4 | 22 |
+| graft (default) | 24 | 12 | 16 |
+| graft-fuse | 27 | 4 | 21 |
 
 ## small
 
 | metric | method | graft | worktree | ratio | verdict |
 | --- | --- | ---: | ---: | ---: | --- |
-| create x1 | graft | 498 ms ±3% | 108 ms ±8% | 4.60× | loses ✗ |
+| create x1 | graft | 498 ms ±3% | 108 ms ±8% | 4.60× | not like-for-like ⚠ |
 | ready, first agent x1 | graft | 694 ms ±13% | 647 ms ±2% | 1.07× | ties ⚠ |
 | disk added x1 | graft | 7.7 MiB ±0% | 7.3 MiB ±0% | 1.06× | loses ✗ |
 | prune x1 | graft | 74 ms ±7% | 63 ms ±13% | 1.18× | loses ✗ |
-| create x4 | graft | 64 ms ±7% | 117 ms ±4% | 0.55× | beats |
+| create x4 | graft | 64 ms ±7% | 117 ms ±4% | 0.55× | not like-for-like ⚠ |
 | ready, first agent x4 | graft | 683 ms ±8% | 672 ms ±12% | 1.02× | ties ⚠ |
 | ready, later agents x4 | graft | 211 ms ±0% | 656 ms ±4% | 0.32× | beats |
 | disk added x4 | graft | 29.6 MiB ±0% | 29.1 MiB ±0% | 1.02× | loses ✗ |
 | prune x4 | graft | 49 ms ±12% | 54 ms ±0% | 0.90× | beats |
-| create x1 | graft-fuse | 555 ms ±8% | 108 ms ±8% | 5.12× | loses ✗ |
+| create x1 | graft-fuse | 555 ms ±8% | 108 ms ±8% | 5.12× | not like-for-like ⚠ |
 | ready, first agent x1 | graft-fuse | 744 ms ±8% | 647 ms ±2% | 1.15× | loses ✗ |
 | disk added x1 | graft-fuse | 520.0 KiB ±0% | 7.3 MiB ±0% | 0.07× | beats |
 | prune x1 | graft-fuse | 22 ms ±12% | 63 ms ±13% | 0.36× | beats |
-| create x4 | graft-fuse | 42 ms ±28% | 117 ms ±4% | 0.36× | beats |
+| create x4 | graft-fuse | 42 ms ±28% | 117 ms ±4% | 0.36× | not like-for-like ⚠ |
 | ready, first agent x4 | graft-fuse | 741 ms ±6% | 672 ms ±12% | 1.10× | ties ⚠ |
 | ready, later agents x4 | graft-fuse | 221 ms ±12% | 656 ms ±4% | 0.34× | beats |
 | disk added x4 | graft-fuse | 668.0 KiB ±0% | 29.1 MiB ±0% | 0.02× | beats |
@@ -136,3 +136,9 @@ Verdict: **fail**
 | ready, later agents x4 | graft-fuse | 44 ms ±15% | 848 ms ±0% | 0.05× | beats |
 | disk added x4 | graft-fuse | 192.0 KiB ±0% | 576.8 MiB ±0% | 0.00× | beats |
 | prune x4 | graft-fuse | 43 ms ±26% | 384 ms ±6% | 0.11× | beats |
+
+Not like-for-like: `graft new` builds the fixture's shared dependency layer, so on these cells the graft's create installs and a `git worktree add` installs nothing. `ready, first agent` measures the same work on both sides and is the value to read.
+- small create x1 (graft)
+- small create x4 (graft)
+- small create x1 (graft-fuse)
+- small create x4 (graft-fuse)
