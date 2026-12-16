@@ -206,6 +206,101 @@ fn a_successful_run_warns_about_refused_writes() {
     assert!(stderr.contains("--write PATH"), "{stderr}");
 }
 
+/// Rate probe for the denial log (probe branch only, KHA-7): repeats a
+/// refused write and records, per iteration, whether `graft run` named it,
+/// when the unified log first held it, and what the parallel `denials_are_logged`
+/// probe says. `GRAFT_DENIAL_REPEAT` sets the iterations; `GRAFT_DENIAL_LOAD`
+/// starts that many busy children for background contention.
+#[cfg(target_os = "macos")]
+#[allow(clippy::print_stdout)] // a rate probe: its output is the evidence
+#[test]
+fn probe_denial_log_rate() {
+    let repeat: usize = std::env::var("GRAFT_DENIAL_REPEAT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let load: usize = std::env::var("GRAFT_DENIAL_LOAD")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    let f = Fixture::new();
+    f.new_graft("a");
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    let mut spinners: Vec<std::process::Child> = (0..load)
+        .map(|_| {
+            std::process::Command::new("yes")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let pid = std::process::id();
+    let (mut missed_logged, mut missed_dropped) = (0usize, 0usize);
+    for i in 0..repeat {
+        let escape = home.join(format!("graft-run-denied-probe-{pid}-{i}"));
+        let _cleanup = Cleanup(escape.clone());
+        let started = std::time::Instant::now();
+        let out = f
+            .graft()
+            .args(["run", "a", "--", "sh", "-c"])
+            .arg(format!("echo x > {}; exit 0", sh_quote(&escape)))
+            .env("GRAFT_DENIAL_LOG_DEBUG", "1")
+            .output()
+            .unwrap();
+        let took = started.elapsed();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let denied = !escape.exists();
+        let named = stderr.contains("the sandbox refused");
+        let seen = first_logged(&escape, std::time::Duration::from_secs(15));
+        println!(
+            "denial-probe {i}: denied={denied} named={named} run={took:?} \
+             log_first_seen={seen:?} probe_says_logged={}\n{stderr}",
+            denials_are_logged()
+        );
+        if !named {
+            if seen.is_some() {
+                missed_logged += 1;
+            } else {
+                missed_dropped += 1;
+            }
+        }
+    }
+    for c in &mut spinners {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    assert_eq!(
+        missed_logged + missed_dropped,
+        0,
+        "{missed_logged} of {repeat} runs named no denial though the log held it; \
+         {missed_dropped} were never logged"
+    );
+}
+
+/// How long it took the unified log to hold a denial naming `path`'s file
+/// name, polled from now, up to `within`.
+#[cfg(target_os = "macos")]
+fn first_logged(path: &Path, within: std::time::Duration) -> Option<std::time::Duration> {
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    let start = std::time::Instant::now();
+    while start.elapsed() < within {
+        let found = std::process::Command::new("/usr/bin/log")
+            .args(["show", "--style", "ndjson", "--last", "300s", "--predicate"])
+            .arg(format!("eventMessage CONTAINS \"{name}\""))
+            .output()
+            .is_ok_and(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .any(|l| l.contains("deny("))
+            });
+        if found {
+            return Some(start.elapsed());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    None
+}
+
 /// `--write` and `--dev-caches` widen one run only; `$HOME` stays read-only.
 #[test]
 fn write_and_dev_caches_widen_one_run() {

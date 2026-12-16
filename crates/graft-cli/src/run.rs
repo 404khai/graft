@@ -254,6 +254,7 @@ fn logged_denials(tag: &str, took: std::time::Duration) -> Vec<String> {
         // runner. Ask again with growing pauses (2 s in all) until it
         // shows up.
         let secs = took.as_secs() + 10;
+        let debug = std::env::var_os("GRAFT_DENIAL_LOG_DEBUG").is_some();
         for pause_ms in [300, 700, 1000] {
             std::thread::sleep(std::time::Duration::from_millis(pause_ms));
             let out = Command::new("/usr/bin/log")
@@ -266,13 +267,50 @@ fn logged_denials(tag: &str, took: std::time::Duration) -> Vec<String> {
                 .output();
             match out {
                 Ok(o) if o.status.success() => {
-                    let denied = parse_denials(&String::from_utf8_lossy(&o.stdout));
+                    let text = String::from_utf8_lossy(&o.stdout);
+                    let denied = parse_denials(&text);
+                    if debug {
+                        #[allow(clippy::print_stderr)] // a rate probe's evidence
+                        {
+                            eprintln!(
+                                "denial-debug tag={tag} window={secs}s pause={pause_ms}ms bytes={} matches={}",
+                                text.len(),
+                                denied.len()
+                            );
+                        }
+                    }
                     if !denied.is_empty() {
                         return denied;
                     }
                 }
                 // No usable log: asking again will not help.
-                Ok(_) | Err(_) => return Vec::new(),
+                Ok(o) => {
+                    if debug {
+                        #[allow(clippy::print_stderr)]
+                        {
+                            eprintln!(
+                                "denial-debug tag={tag} window={secs}s pause={pause_ms}ms log-failed status={:?} stderr={:?}",
+                                o.status.code(),
+                                String::from_utf8_lossy(&o.stderr)
+                                    .lines()
+                                    .take(2)
+                                    .collect::<Vec<_>>()
+                            );
+                        }
+                    }
+                    return Vec::new();
+                }
+                Err(e) => {
+                    if debug {
+                        #[allow(clippy::print_stderr)]
+                        {
+                            eprintln!(
+                                "denial-debug tag={tag} window={secs}s pause={pause_ms}ms log-error {e}"
+                            );
+                        }
+                    }
+                    return Vec::new();
+                }
             }
         }
         Vec::new()

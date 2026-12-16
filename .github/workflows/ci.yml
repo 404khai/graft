@@ -200,6 +200,28 @@ jobs:
       - name: graft doctor
         run: cargo run --locked -q -p graft-cli -- doctor
 
+  denial-probe:
+    # Temporary (KHA-7): the rate at which `graft run` misses a denial it
+    # should have named, on macOS. Never gates a merge; probe branch only.
+    name: denial log rate probe (macos-latest)
+    if: ${{ github.head_ref == 'test/denial-log-probe' }}
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --workspace --locked
+      - name: Probe plain
+        run: cargo test --locked -p graft-cli --test e2e run::probe_denial_log_rate -- --nocapture
+        env:
+          GRAFT_DENIAL_REPEAT: "12"
+      - name: Probe under load
+        run: cargo test --locked -p graft-cli --test e2e run::probe_denial_log_rate -- --nocapture
+        env:
+          GRAFT_DENIAL_REPEAT: "12"
+          GRAFT_DENIAL_LOAD: "6"
+
   blueprint-services:
     name: blueprint services (linux)
     runs-on: ubuntu-latest
