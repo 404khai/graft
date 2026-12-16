@@ -61,16 +61,21 @@ impl Alive {
             .spawn()
             .unwrap();
         let alive = Self(child);
-        // Wait until the shell has its working directory and files open.
-        for _ in 0..100 {
-            if let Ok(entries) = std::fs::read_dir(format!("/proc/{}", alive.0.id()))
-                && entries.count() > 2
-            {
-                break;
+        // Wait until the shell has its working directory and its files open.
+        // Without /proc (macOS) there is nothing to wait for but the `exec`.
+        if std::fs::read_dir(format!("/proc/{}", alive.0.id())).is_ok() {
+            for _ in 0..100 {
+                if let Ok(entries) = std::fs::read_dir(format!("/proc/{}", alive.0.id()))
+                    && entries.count() > 2
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
             }
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        } else {
+            std::thread::sleep(std::time::Duration::from_millis(300));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
         alive
     }
 }
