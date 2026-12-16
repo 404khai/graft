@@ -2405,6 +2405,85 @@ fn reopen_lands_a_fix_round_as_new_commits() {
     f.assert_root_clean();
 }
 
+/// A landed graft keeps its mount and still looks like a checkout, but
+/// nothing done there is integrated again. `graft path` refuses it (so
+/// `cd "$(graft path NAME)"` cannot drop an agent into stale code),
+/// `graft status` reports where it landed instead of describing a live
+/// workspace, and `graft reopen` is named as the way on (GRAF-26, ADR 0057).
+#[test]
+fn a_landed_graft_is_refused_by_path_and_reported_as_landed() {
+    let f = Fixture::new("", &[("a.txt", "a\n"), ("b.txt", "b\n")]);
+    let dir = f.new_graft("sword-grip");
+    std::fs::write(dir.join("a.txt"), "a\nsharp\n").unwrap();
+    f.ok(&["integrate", "sword-grip", "--onto", "land"]);
+    let landed = f.rev("land");
+
+    // Nothing on stdout and a non-zero exit, so the trap cannot be cd'd
+    // into silently; the error says where it landed and how to continue.
+    for args in [
+        vec!["path", "sword-grip"],
+        vec!["path", "sword-grip", "--json"],
+    ] {
+        let refused = f.cmd().args(&args).output().unwrap();
+        assert!(!refused.status.success(), "graft {args:?} succeeded");
+        assert_eq!(String::from_utf8_lossy(&refused.stdout), "");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(stderr.contains("has landed"), "{stderr}");
+        assert!(stderr.contains("only live grafts can"), "{stderr}");
+        assert!(stderr.contains("`graft reopen sword-grip`"), "{stderr}");
+    }
+
+    // status says landed, where it landed and what it landed, and never
+    // presents the stale tree as a live workspace.
+    let status = f.ok(&["status", "sword-grip"]);
+    assert!(
+        status.contains(&format!("landed into land at {}", &landed[..7])),
+        "{status}"
+    );
+    assert!(status.contains("it is not live"), "{status}");
+    assert!(status.contains("`graft reopen sword-grip`"), "{status}");
+    assert!(status.contains("what it landed: 1 file"), "{status}");
+    assert!(status.contains("M a.txt"), "{status}");
+    assert!(!status.contains("working tree clean"), "{status}");
+
+    // The same fact in JSON, with the state word `graft ls --json` uses.
+    let v: serde_json::Value =
+        serde_json::from_str(&f.ok(&["status", "sword-grip", "--json"])).unwrap();
+    let g = &v["grafts"][0];
+    assert_eq!(g["state"], "integrated");
+    assert_eq!(g["landed"]["target"], "land");
+    assert_eq!(g["landed"]["commit"], landed);
+
+    // Running commands there is refused too, and points the same way.
+    let ran = f
+        .cmd()
+        .args(["run", "sword-grip", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!ran.status.success());
+    assert!(
+        String::from_utf8_lossy(&ran.stderr).contains("`graft reopen sword-grip`"),
+        "{}",
+        String::from_utf8_lossy(&ran.stderr)
+    );
+    let executed = f
+        .cmd()
+        .args(["exec", "sword-grip", "--", "true"])
+        .output()
+        .unwrap();
+    assert!(!executed.status.success());
+    assert!(
+        String::from_utf8_lossy(&executed.stderr).contains("`graft reopen sword-grip`"),
+        "{}",
+        String::from_utf8_lossy(&executed.stderr)
+    );
+
+    // Reopen is the supported way back: the path is handed out again.
+    f.ok(&["reopen", "sword-grip"]);
+    assert_eq!(f.ok(&["path", "sword-grip"]).trim(), dir.to_str().unwrap());
+    assert!(f.ok(&["status", "sword-grip"]).contains("(live)"));
+}
+
 /// Reopening after another graft landed brings the graft forward, so its
 /// next delta does not revert the other graft's work.
 #[test]

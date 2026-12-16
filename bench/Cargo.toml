@@ -17,6 +17,7 @@ anyhow.workspace = true
 blake3.workspace = true
 clap.workspace = true
 graft-fs.workspace = true
+serde_json.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

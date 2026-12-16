@@ -106,7 +106,7 @@ List grafts as JSON {root, version, grafts: [...]}, one object per graft, all ch
 
 ### `graft_path`
 
-The absolute path of a graft's working tree, as JSON {name, path}. Run shell commands there (it may contain spaces, so quote it). (read-only)
+The absolute path of a graft's working tree, as JSON {name, path}. Run shell commands there (it may contain spaces, so quote it). Refused with code graft_not_live for a graft that is not live: a landed graft keeps its mount but nothing done there is integrated again, so the error names where it landed and points at graft_reopen, which makes it live again for a fix round. (read-only)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
@@ -145,7 +145,7 @@ Show, turn on or turn off Graft's anonymous usage telemetry. It is off unless th
 
 ### `graft_status`
 
-Show what changed in a graft since its base, as JSON {root, version, grafts: [...]}, each with its changes ({kind: A|M|D|..., path}). Without name, every graft. (read-only)
+Show what changed in a graft since its base, as JSON {root, version, grafts: [...]}, each with its changes ({kind: A|M|D|..., path}) and, for a graft that has landed, landed {target, commit, at} naming where its delta went and what it landed. A landed graft is reported as landed, not as a live workspace. Without name, every graft. (read-only)
 
 List and status report `base` (effective published ancestry) and
 `recorded_base` (the unchanged creation/rebase base). Status also reports
@@ -224,7 +224,7 @@ Restore a graft's changes to a ring made with graft_ring (on a reflink graft: it
 
 ### `graft_radar`
 
-Overlaps between live grafts, as JSON: same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour). With forecast: true, instead merge a set of grafts onto the target's head in memory, in the order given, and report every file whose changes two of them (or Root and one of them) would have to resolve by hand before integrate: JSON {target, order, conflicts, overlaps, notes}. To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all). (read-only)
+Overlaps between live grafts, as JSON {overlaps, work, notes}: overlaps are the same file (path), same symbol, merge conflicts, or tests that fail only when merged (behaviour); work lists what each live graft would touch ({name, base, changed, paths}, every path), so you can see each graft's work and not only whether two of them collide. With forecast: true, instead merge a set of grafts onto the target's head in memory, in the order given, and report every file whose changes two of them (or Root and one of them) would have to resolve by hand before integrate: JSON {target, order, conflicts, overlaps, notes}. To be told when overlaps change, subscribe to the resource graft://radar/<graft> (or graft://radar for all). (read-only)
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
