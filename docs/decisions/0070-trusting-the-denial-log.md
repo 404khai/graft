@@ -52,7 +52,8 @@ C, with a bound and with honest uncertainty.
   then, plus a margin), so no retry can slide past the denial it wants.
 - A `log show` that fails is retried rather than ending the search: a busy log
   store is exactly when a retry is needed.
-- The wait is bounded at 10 s, and at 3 s where the probe itself could not be
+- The wait is bounded at 15 s (logd was 11 s late with a runner saturated by
+  six busy children), and at 3 s where the probe itself could not be
   made. A run whose log never shows the probe, or never answers, prints that
   the log did not show whether a write was refused, rather than leaving an
   empty list to be read as none. Over MCP the same words fill `sandbox.hint`
@@ -73,6 +74,6 @@ C, with a bound and with honest uncertainty.
 - Every macOS `graft run` now leaves one extra sandbox report in the log.
 - A machine whose unified log stops recording denials makes `graft run` say
   so instead of silently reporting nothing; the report says what it knows.
-- A denial stored more than 10 s after the run, or out of order with the
+- A denial stored more than 15 s after the run, or out of order with the
   probe's, is still missed: the report says it could not see, not that none
   was refused.

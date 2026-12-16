@@ -303,11 +303,12 @@ fn probe_tag(tag: &str) -> String {
 }
 
 /// The longest a run waits for the log to catch up. logd stores a kernel
-/// sandbox report some seconds after the fact on a loaded machine (about
-/// 5 s observed at worst on a CI runner), and a report it drops never
-/// arrives, so this is a bound on the wait, not a promise about the log.
+/// sandbox report seconds after the fact on a loaded machine, up to 11 s
+/// observed with a CI runner saturated, and a report it drops never arrives,
+/// so this is a bound on the wait, not a promise about the log. A run whose
+/// log keeps up pays only until its probe lands.
 #[cfg(target_os = "macos")]
-const SETTLE: std::time::Duration = std::time::Duration::from_secs(10);
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// How long a run waits when its probe denial could not be made, so there is
 /// no way to tell the log has caught up.
