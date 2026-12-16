@@ -162,33 +162,46 @@ dated Markdown + JSON pair per run. See
 
 ## What still loses to a worktree
 
-From `gate.md` for `linux-x86_64-xfs-2026-12-16` (regenerated with the
-not-like-for-like rule), read against each cell's own spread:
+From `gate.md` for `linux-x86_64-xfs-2026-12-16`, measured on `main` at
+`3be53fc`: a full pass, matrix and workloads and landing in one run, read
+against each cell's own spread.
 
-**The default backend (`graft`, reflinks) has no remaining loss that is real.**
-It loses four cells, every one of them inside its own noise or made of process
-starts: `small` `prune x1` 72 ms against 68 ms (±20% against ±8%), `rust`
-`git-commit` 31 against 27 ms (±28% against ±69%), `rust` `rg` 10 against 8 ms,
-and `tree-10k` `git-commit` 53 against 45 ms. `git-commit` in a graft is git's
-own binary on the same files; `rg` at 10 ms against 8 ms is two process starts.
-Where it wins with room to spare: `create` 0.33-0.45× on every tree fixture,
-`disk added` 0.04-0.09×, `write-1gib` 0.59-0.64×, and `git-status`,
-`git-diff` and `ls -R` at or below parity.
+**The default backend (`graft`, reflinks) loses twelve cells, and all twelve
+are 6-70 ms commands whose difference is 1-20 ms.** `git-commit` inside a graft
+is the one with a direction that repeats across runs: 68 against 50 ms on
+`medium` (1.34×), 26 against 20 ms on `rust`, 63 against 46 ms on `tree-10k`.
+Git's own binary on the same tree writes the objects into the graft's private
+`.git`, and 15-20 ms is what that costs. The rest sit inside a spread: `git-status` 41 against 41 ms on
+`tree-10k` (the worktree at ±146%), `find` 6 against 6 ms (±52% against ±56%), `ls -R` 70 against 67 ms and 13 against 12 ms,
+`rg` 8 against 7 ms, `git-diff` 38 against 27 ms on `tree-10k` (±25% against
+±16%). At these sizes the timing is process start and page cache, not work.
+
+Where it wins with room to spare: `create` 0.34-0.38× on `tree-10k`, `mixed`
+and `deep` (262 against 764 ms, 266 against 814 ms, 327 against 860 ms at four
+agents), `disk added` 0.04-0.09× per agent (6.0 MiB against 84.9 MiB on
+`tree-10k`), `ready, later agents` 0.34× on the tree fixtures, `prune` on every
+tree fixture, and `write-1gib` level with a worktree (1.38 against 1.48 s).
+On `tree-100k`, `linux-x86_64-xfs-2026-12-16-large`: create 2.37 s against
+7.36 s and 61.6 MiB against 850.7 MiB per agent.
 
 Two exceptions are worth stating plainly rather than burying:
 
 - **`graft-fuse`, the opt-in backend, is slower on everything that is not
-  creation.** `ready, first agent` on `rust` 4.08 s against 1.91 s (2.14×, a
-  full `cargo build` through the mount), `cargo-build-cold` 2.57×, `find`
-  2.65×, `rg` 3.65×, and `write-10k-small` at ~20× after the claims-admission
-  cache halved it (11.08 s → 5.46 s). That is the price of workspace creation
-  at 0.05× the time and 0.00× the disk, and it belongs to whoever uses it
-  knowingly.
+  creation.** `ready, first agent` on `rust` 3.33 s against 1.83 s (1.82×, a
+  full `cargo build` through the mount), `cargo-build-cold` 2.18×, `find` 7.17×
+  on `medium` and 3.70× on `tree-10k`, `rg` 4.17×, `ls -R` 1.91×, and
+  `write-10k-small` 17.9-21.8× (4.77-5.80 s against 266 ms). The write figure
+  was 11.08 s before the claims-admission cache (#139); what is left is the
+  per-file transaction. That is the price of creating a workspace in 45 ms and
+  64 KiB, and it belongs to whoever uses it knowingly.
 - **`merge-to-main` is not like-for-like.** `graft integrate` is a queue, a
   history replay, a test gate and an incremental landing; the baseline is one
-  `git merge --no-ff`. On `tree-10k` that is 1.17 s against 411 ms, and the
-  comparison should not be read as parity.
+  `git merge --no-ff` plus the same test gate. On `tree-10k` that is 1.12 s
+  against 266 ms, on `rust` 2.20 s against 1.97 s, and the comparison should
+  not be read as parity. `land-branch-push` is graft's to lose and it does not:
+  100 against 183 ms, 89 against 98 ms, 193 against 493 ms.
 
-`gate.md` from a full run cannot be regenerated until the FUSE read-path
-failure in a sustained run is fixed (KHA-9); the numbers above come from the
-last complete run.
+Five CLI-only merges (#148, #150, #146, #149, #152) landed after `3be53fc`
+but before this run was published; none touches the create, disk, memory,
+materialize or FUSE read and write paths measured here, and the results
+directory's `NOTE.md` says so where the number lives.

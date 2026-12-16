@@ -2,16 +2,16 @@
 
 | | |
 | --- | --- |
-| machine | cloud VM 4 vCPU / 16 GiB, ext4 loop volume (no reflinks: copy fallback) |
+| machine | 4 vCPU cloud, ext4 loop volume (no reflinks: copy fallback), main 3be53fc |
 | OS | Linux 6.1.158+ (x86_64) |
 | CPU | AMD EPYC, 4 threads |
 | filesystem | ext4, reflinks unsupported (dedicated volume) |
-| graft | graft 0.2.1 |
+| graft | graft 0.3.0 |
 | git | git version 2.56.1 |
 | node / npm | v24.22.3 / 11.19.1 |
 | runs | 3 per method, on a fresh Root clone and a fresh bare `origin` each time |
-| load average at start | 1.97, 1.87, 1.86 |
-| command | `/workspace/graft/target/release/graft-bench landing --graft /workspace/graft/target/release/graft --work /mnt/graft-bench/mnt/ext4/bench/bench --out /workspace/graft/bench/results/linux-x86_64-ext4-2026-12-16 --machine cloud VM 4 vCPU / 16 GiB, ext4 loop volume (no reflinks: copy fallback)` |
+| load average at start | 1.66, 1.71, 1.85 |
+| command | `/workspace/graft/target/release/graft-bench landing --graft /workspace/graft/target/release/graft --work /mnt/graft-bench/mnt/ext4/bench/bench --out /workspace/graft/bench/results/linux-x86_64-ext4-2026-12-16 --machine 4 vCPU cloud, ext4 loop volume (no reflinks: copy fallback), main 3be53fc` |
 
 The same change (one edited file and one new file) is made in each method's workspace.
 **land-branch-push** is `graft materialize --branch --push` against `git add`, `git commit` and

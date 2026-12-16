@@ -227,9 +227,10 @@ fn fmt(v: f64, bytes: bool) -> String {
     }
 }
 
-/// Renders `gate.md`.
+/// Renders `gate.md`, naming `run` (the header's machine line, which records
+/// the commit measured) when the directory has one.
 #[must_use]
-pub fn render(checks: &[Check], default: &str) -> String {
+pub fn render(checks: &[Check], default: &str, run: Option<&str>) -> String {
     let mut out = format!(
         "# Grafts vs worktrees\n\n\
          Default backend's method: `{default}`. It must **beat** `{BASELINE}` on every \
@@ -252,6 +253,9 @@ pub fn render(checks: &[Check], default: &str) -> String {
     let mut methods: Vec<&str> = checks.iter().map(|c| c.method.as_str()).collect();
     methods.sort_by_key(|m| crate::report::method_order(m));
     methods.dedup();
+    if let Some(run) = run {
+        let _ = writeln!(out, "\nRun: {run}.");
+    }
     let _ = writeln!(out, "\nVerdict: {verdict}\n");
     out.push_str("| method | beats | ties | loses |\n| --- | ---: | ---: | ---: |\n");
     for m in &methods {
@@ -444,8 +448,9 @@ mod tests {
         let checks = workload_checks(&[row("worktree", 0.5), row("graft-nfs", 0.9)]);
         assert_eq!(checks.len(), 1);
         assert_eq!(checks[0].verdict, Verdict::Loses);
-        let md = render(&checks, "graft-nfs");
+        let md = render(&checks, "graft-nfs", Some("XFS volume, main abc1234"));
         assert!(md.contains("Verdict: **fail**"), "{md}");
+        assert!(md.contains("\nRun: XFS volume, main abc1234."), "{md}");
         assert!(
             md.contains("| git-status | graft-nfs | 900 ms ±0% | 500 ms ±0% | 1.80× | loses ✗ |"),
             "{md}"
