@@ -179,7 +179,11 @@ change rather than stopping the queue, and a deletion takes the files named
 after it (a Godot `.uid`, a Unity `.meta`) so no landed tree points at a file
 that is gone; both are reported in the landing's output. `graft queue` shows
 what landed and why anything stopped; `graft queue --prune` lists the
-requests that can never run again and removes them. `graft rebase b` brings
+requests that can never run again and removes them. A landing says what
+Root's checkout holds afterwards, and `--json` carries it as `checkout`:
+`current` (Root is at the landed commit), `uncommitted` (the landed paths sit
+in Root staged but in no commit) or `not_updated` (the landing moved a ref,
+not the checkout). `graft rebase b` brings
 a live graft up to date. A graft that has landed can be opened again for a
 review round: `graft reopen b` returns it to `live` on the branch it landed
 on, so the fix commits land on top of what already landed instead of needing
@@ -187,6 +191,42 @@ a new graft ([ADR 0052](docs/decisions/0052-reopen-landed-graft.md)).
 Until it is reopened, `graft status b` and `graft ls` say it is landed, and
 the commands that would hand out its working tree refuse it
 ([ADR 0057](docs/decisions/0057-a-landed-graft-is-not-a-workspace.md)).
+
+### Land a graft in one command
+
+`graft land` is the landing path to reach for:
+
+```sh
+graft land api                # integrate onto the checked-out branch, commit, push
+graft land api --no-push      # the same, stopping before the network
+graft land api --dry-run      # integrate and gate, change nothing
+```
+
+It lands into the branch Root has checked out — the same merge, test gate
+and commit as `graft integrate --update-checkout` — makes sure that branch
+holds the landing as a commit, and pushes it to the upstream the branch is
+configured to follow: no other remote, never with `--force`, never on a
+branch without an upstream. Each step is reported, so nobody has to guess
+whether the change is in a commit or on the remote:
+
+```text
+land api → main
+  1. integrate: api → main 4f2a1c9ab3de (2 commits)
+  2. commit: Root's main is at 4f2a1c9ab3de, nothing uncommitted
+  3. push: origin/main now at 4f2a1c9ab3de
+landed api on main; pushed to origin/main (4f2a1c9ab3de)
+```
+
+The commit step writes one only when the landing's files were left staged or
+modified in Root, and that commit holds exactly those files, so another
+thread's staged work is never swept into it. The failure paths are explicit
+too: a graft with nothing to land stops before anything is committed
+(`nothing_to_land`), a conflict leaves Root and the remote untouched, an
+already-landed graft is reported and pushed so re-running after a rejected
+push is the fix, and a refused push keeps the local commit and says to
+`git pull --rebase` in Root and land again (`push_rejected`).
+`graft integrate --commit` and `graft integrate --push` do the same, because
+that is what crews type ([ADR 0058](docs/decisions/0058-land-commits-and-pushes.md)).
 
 ### Adopt a workspace that already exists
 
