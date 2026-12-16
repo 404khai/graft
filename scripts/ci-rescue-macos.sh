@@ -217,6 +217,7 @@ rescue_finished_run() {
 # requeues exactly those jobs.
 rescue_queued_run() {
     local jobs running="" other="" young="" stuck="" gating_stuck="" waited=0 oldest=$queue_minutes
+    local requeued_attempt
     local job_id job_name job_status job_created job_labels age threshold state
 
     read_run "$run_id"
@@ -320,7 +321,14 @@ rescue_queued_run() {
         say "could not requeue the cancelled jobs of run $run_id"
         return 1
     fi
-    say "requeued the macOS jobs of run $run_id after a ${oldest}m queue wait:$stuck"
+    # A rerun is a new attempt; if the count did not move, GitHub accepted the
+    # request and requeued nothing, which is worth saying out loud.
+    requeued_attempt=$(gh_api "$api/actions/runs/$run_id" --jq '.run_attempt')
+    if [ "${requeued_attempt:-$run_attempt}" -le "$run_attempt" ]; then
+        say "GitHub accepted the rerun of run $run_id but its attempt count stayed at $run_attempt"
+        return 1
+    fi
+    say "requeued the macOS jobs of run $run_id after a ${oldest}m queue wait (attempt $requeued_attempt):$stuck"
 }
 
 sweep() {

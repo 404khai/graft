@@ -151,7 +151,17 @@ cat >"$work/on-cancel" <<'HOOK'
 # After a cancel the run is completed/cancelled and its queued jobs cancelled.
 set -euo pipefail
 q=$STUB_FIXTURES
-[ "${1##*/}" = "cancel" ] || exit 0
+# A cancel completes the run; a rerun of its failed jobs starts attempt 2.
+case "${1##*/}" in
+    cancel) ;;
+    rerun-failed-jobs)
+        f=$STUB_FIXTURES/repos_404khai_graft_actions_runs_4800.json
+        sed -e 's/"run_attempt":1/"run_attempt":2/' "$f" >"$f.new"
+        mv "$f.new" "$f"
+        exit 0
+        ;;
+    *) exit 0 ;;
+esac
 f=$q/repos_404khai_graft_actions_runs_4800.json
 sed -e 's/"status":"in_progress"/"status":"completed"/' \
     -e 's/"conclusion":null/"conclusion":"cancelled"/' "$f" >"$f.new"
@@ -206,7 +216,7 @@ run_stuck_case() { # run_stuck_case <name> <expected-stdout-substring> [args...]
 }
 
 queued
-run_stuck_case "requeues a run whose macOS jobs never started" "requeued the macOS jobs of run 4800" 4800 --stuck
+run_stuck_case "requeues a run whose macOS jobs never started" "requeued the macOS jobs of run 4800 after a 40m queue wait (attempt 2)" 4800 --stuck
 grep -qx 'POST repos/404khai/graft/actions/runs/4800/cancel' "$work/log" ||
     { echo "FAIL stuck queue: no POST to cancel"; exit 1; }
 grep -qx 'POST repos/404khai/graft/actions/runs/4800/rerun-failed-jobs' "$work/log" ||
@@ -279,6 +289,32 @@ fixture repos_404khai_graft_actions_runs_4800_jobs \
     "{\"jobs\":[{\"id\":950,\"name\":\"fmt\",\"status\":\"completed\",\"conclusion\":\"success\",\"created_at\":\"$(minutes_ago 40)\",\"labels\":[\"ubuntu-latest\"]},{\"id\":953,\"name\":\"Homebrew formula audit\",\"status\":\"queued\",\"conclusion\":null,\"created_at\":\"$(minutes_ago 40)\",\"labels\":[\"macos-latest\"]}]}"
 run_stuck_case "leaves a queue of non-gating macOS jobs alone" "has no gating macOS job queued" 4800 --stuck
 if grep -q '^POST' "$work/log"; then echo "FAIL non-gating queue: sent a POST"; exit 1; fi
+
+# A rerun GitHub accepts but does not turn into a new attempt requeued nothing,
+# and saying so is better than reporting success.
+cat >"$work/on-cancel-only" <<'HOOK'
+#!/usr/bin/env bash
+set -euo pipefail
+q=$STUB_FIXTURES
+[ "${1##*/}" = "cancel" ] || exit 0
+f=$q/repos_404khai_graft_actions_runs_4800.json
+sed -e 's/"status":"in_progress"/"status":"completed"/' \
+    -e 's/"conclusion":null/"conclusion":"cancelled"/' "$f" >"$f.new"
+mv "$f.new" "$f"
+HOOK
+chmod +x "$work/on-cancel-only"
+queued
+: >"$work/log"
+set +e
+out=$(PATH="$work/bin:$PATH" STUB_LOG="$work/log" STUB_FIXTURES="$work/fixtures" \
+    STUB_HOOK="$work/on-cancel-only" CI_RESCUE_POLL_SECONDS=0 bash "$script" 4800 --stuck 2>&1)
+code=$?
+set -e
+if [ "$code" -ne 0 ] || ! grep -qF "attempt count stayed at 1" <<<"$out"; then
+    printf 'FAIL rerun without a new attempt: exit %s\n%s\n' "$code" "$out"
+    exit 1
+fi
+printf 'ok %s\n' "reports a rerun that did not start a new attempt"
 
 # The sweep finds the stuck run by itself and requeues it.
 queued
