@@ -901,6 +901,53 @@ mod tests {
         );
     }
 
+    /// The same guarantee under real concurrency: writers rewriting one file
+    /// while a sync loop journals whatever it can find. Every write must
+    /// return without error and the delta must hold whole payloads, never a
+    /// torn or empty file (ADR 0067).
+    #[test]
+    fn writes_survive_a_journal_sync_loop() {
+        const WRITERS: usize = 4;
+        const WRITES: usize = 50;
+        let (_tmp, view, fs) = graft();
+        let fs = std::sync::Arc::new(fs);
+        let rushing = {
+            let fs = std::sync::Arc::clone(&fs);
+            std::thread::spawn(move || {
+                for _ in 0..(WRITERS * WRITES) {
+                    fs.release_idle(std::time::Duration::ZERO)
+                        .expect("journaling while writers run");
+                }
+            })
+        };
+        std::thread::scope(|scope| {
+            for t in 0..WRITERS {
+                let fs = std::sync::Arc::clone(&fs);
+                let view = std::sync::Arc::clone(&view);
+                scope.spawn(move || {
+                    let ino = view
+                        .lookup(ROOT_INO, std::ffi::OsStr::new("README.md"))
+                        .unwrap()
+                        .ino;
+                    for i in 0..WRITES {
+                        let payload = format!("{t}:{i}\n");
+                        let writer = fs.writer(ino, true).expect("a handle to write through");
+                        view.write(writer.fh(), 0, payload.as_bytes())
+                            .expect("a write the sync took the handle from");
+                    }
+                });
+            }
+        });
+        rushing.join().unwrap();
+        fs.release_idle(std::time::Duration::ZERO).unwrap();
+        let got = journaled(&view, "README.md").expect("README.md is in the delta");
+        let text = String::from_utf8(got).unwrap();
+        assert!(
+            (0..WRITERS).any(|t| (0..WRITES).any(|i| text == format!("{t}:{i}\n"))),
+            "the delta holds a torn write: {text:?}"
+        );
+    }
+
     /// Two handles for one inode are never tracked: the second is closed
     /// and the first journals the file when it goes idle.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
