@@ -1742,6 +1742,7 @@ dependencies = [
 name = "graft-radar"
 version = "0.3.0"
 dependencies = [
+ "graft-root",
  "serde",
  "tree-sitter",
  "tree-sitter-go",
@@ -1758,6 +1759,7 @@ dependencies = [
  "gix",
  "graft-core",
  "libc",
+ "serde",
  "tempfile",
  "thiserror",
  "tracing",

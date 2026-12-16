@@ -332,6 +332,7 @@ graft rewind auth before-refactor     # go back; prints how to undo it`}</Code>
                 ["graft env <name>", "Print the graft's resolved environment."],
                 ["graft radar [--watch]", "Overlapping work across live grafts."],
                 ["graft radar --forecast a b", "Which of these would conflict if integrated."],
+                ["graft radar --diff", "The hunks each overlapping graft changes in a shared file."],
                 ["graft plan <task.md> [--apply]", "Split a task into grafts along the dependency graph."],
               ].map(([c, d]) => (
                 <tr key={c}><td><code>{c}</code></td><td>{d}</td></tr>
@@ -502,6 +503,24 @@ build = "npm ci"`}</Code>
             </p>
             <Code>{`graft radar           # overlaps by severity
 graft radar --watch   # keep it current`}</Code>
+          </>
+        ),
+      },
+      {
+        title: "Where they meet",
+        body: (
+          <>
+            <p>
+              A path overlap says two grafts changed the same file, not that they changed the same
+              lines. Every overlap names the base lines each graft rewrites — <code>disjoint:
+              no-orbs 1 (247–248); studio-eyes 2 (14, 201–203)</code> — and says{" "}
+              <code>overlaps</code> only when those hunks meet, so a shared file edited in
+              different regions reads as no collision. A file only one side has a base version of
+              (added, deleted, renamed in) meets every change; two sides that wrote the same bytes
+              are <code>identical</code>; a binary file says <code>binary</code>, with no lines.
+            </p>
+            <Code>{`graft radar --diff   # the hunks themselves, as graft diff prints them
+graft radar --json   # each row gains hunks: {verdict, grafts: [{graft, count, ranges}]}`}</Code>
           </>
         ),
       },

@@ -4,6 +4,7 @@
 // Timings belong in CI logs.
 #![allow(clippy::print_stderr)]
 
+use std::fmt::Write as _;
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -23,7 +24,11 @@ impl Fixture {
         let home = tempfile::tempdir().unwrap();
         let repo = git_repo();
         for (p, c) in files {
-            std::fs::write(repo.path().join(p), c).unwrap();
+            let path = repo.path().join(p);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(path, c).unwrap();
         }
         git(repo.path(), &["add", "-A"]);
         git(repo.path(), &["commit", "-qm", "fixture"]);
@@ -627,5 +632,206 @@ fn forecast_refuses_grafts_it_cannot_forecast() {
         String::from_utf8_lossy(&out.stderr).contains("no graft named nope"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// Astrix's (ASTR-1) field report 3, 2026-12-16: radar named the file two
+/// grafts shared (`path no-orbs + studio-eyes web/src/docs/Docs.tsx`) but
+/// not whether the changes met, so the crew fetched the sibling branch to
+/// read its diff. Hunk detail answers it from radar alone (GRAF-44).
+#[test]
+fn hunk_ranges_tell_disjoint_edits_from_colliding_ones() {
+    const DOCS: &str = "web/src/docs/Docs.tsx";
+    let mut docs = String::new();
+    for n in 1..=300 {
+        let _ = writeln!(docs, "line {n}");
+    }
+    let f = Fixture::new(&[(DOCS, &docs)]);
+    let a = f.new_graft("no-orbs");
+    let b = f.new_graft("studio-eyes");
+    edit(&a, DOCS, "line 247\n", "no orbs 247\n");
+    edit(&a, DOCS, "line 248\n", "no orbs 248\n");
+    edit(&b, DOCS, "line 14\n", "studio 14\n");
+    edit(&b, DOCS, "line 201\n", "studio 201\n");
+    edit(&b, DOCS, "line 202\n", "studio 202\n");
+    edit(&b, DOCS, "line 203\n", "studio 203\n");
+
+    // Far apart: the same file, and no line in common.
+    let table = f.ok(&["radar"]);
+    assert!(
+        table.contains("disjoint: no-orbs 1 (247–248); studio-eyes 2 (14, 201–203)"),
+        "{table}"
+    );
+    let v = f.json(&[]);
+    let row = &v["overlaps"][0];
+    assert_eq!(row["level"], "path", "{v}");
+    assert_eq!(row["hunks"]["verdict"], "disjoint", "{v}");
+    assert_eq!(row["hunks"]["grafts"][0]["graft"], "no-orbs", "{v}");
+    assert_eq!(row["hunks"]["grafts"][0]["count"], 1, "{v}");
+    assert_eq!(
+        row["hunks"]["grafts"][0]["ranges"],
+        serde_json::json!([{"start": 247, "end": 248}]),
+        "{v}"
+    );
+    assert_eq!(row["hunks"]["grafts"][1]["count"], 2, "{v}");
+    assert_eq!(
+        row["hunks"]["grafts"][1]["ranges"],
+        serde_json::json!([{"start": 14, "end": 14}, {"start": 201, "end": 203}]),
+        "{v}"
+    );
+
+    // --diff shows the hunks themselves, as `graft diff` prints them.
+    let diff = f.ok(&["radar", "--diff"]);
+    assert!(
+        diff.contains("hunks, as `graft diff` shows them:"),
+        "{diff}"
+    );
+    assert!(
+        diff.contains(&format!("diff --git a/{DOCS} b/{DOCS}")),
+        "{diff}"
+    );
+    assert!(diff.contains("    -line 247\n"), "{diff}");
+    assert!(diff.contains("    +no orbs 247\n"), "{diff}");
+    assert!(diff.contains("    -line 14\n"), "{diff}");
+    assert!(diff.contains("    +studio 14\n"), "{diff}");
+
+    // One line in common turns the verdict, and only that file's detail.
+    edit(&a, DOCS, "line 202\n", "no orbs 202\n");
+    let table = f.ok(&["radar"]);
+    assert!(
+        table.contains("overlaps: no-orbs 2 (202, 247–248); studio-eyes 2 (14, 201–203)"),
+        "{table}"
+    );
+    let v = f.json(&[]);
+    assert_eq!(v["overlaps"][0]["hunks"]["verdict"], "overlaps", "{v}");
+    // The grafts' own verdicts are unchanged: still a path overlap.
+    assert_eq!(v["overlaps"][0]["level"], "path", "{v}");
+}
+
+/// A rename is a delete and an add, so it meets a change to the file it
+/// moved; a deletion meets every change to the file; a binary file has no
+/// lines to compare.
+#[test]
+fn renames_binaries_and_deletions_get_a_verdict() {
+    let f = Fixture::new(&[
+        ("src/a.txt", "one\ntwo\nthree\n"),
+        ("src/keep.txt", "one\ntwo\nthree\n"),
+        ("logo.png", "\u{89}PNG\0one\n"),
+    ]);
+    let named = f.new_graft("named");
+    let other = f.new_graft("other");
+    git(&named, &["mv", "src/a.txt", "src/b.txt"]);
+    edit(&other, "src/a.txt", "two\n", "TWO\n");
+    let gone = f.new_graft("gone");
+    std::fs::remove_file(gone.join("src/keep.txt")).unwrap();
+    let keeper = f.new_graft("keeper");
+    edit(&keeper, "src/keep.txt", "two\n", "TWO\n");
+    let png_a = f.new_graft("png-a");
+    let png_b = f.new_graft("png-b");
+    std::fs::write(png_a.join("logo.png"), "\u{89}PNG\0two\n").unwrap();
+    std::fs::write(png_b.join("logo.png"), "\u{89}PNG\0three\n").unwrap();
+
+    let v = f.json(&[]);
+    let rows: Vec<(String, String, String)> = v["overlaps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            (
+                format!(
+                    "{}+{}",
+                    o["grafts"][0].as_str().unwrap(),
+                    o["grafts"][1].as_str().unwrap()
+                ),
+                o["path"].as_str().unwrap().to_owned(),
+                o["hunks"]["verdict"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "gone+keeper".to_owned(),
+                "src/keep.txt".to_owned(),
+                "overlaps".to_owned()
+            ),
+            (
+                "named+other".to_owned(),
+                "src/a.txt".to_owned(),
+                "overlaps".to_owned()
+            ),
+            (
+                "png-a+png-b".to_owned(),
+                "logo.png".to_owned(),
+                "binary".to_owned()
+            ),
+        ],
+        "{v}"
+    );
+    let png = &v["overlaps"][2]["hunks"]["grafts"];
+    assert_eq!(png[0]["count"], 0, "no lines in a binary file: {v}");
+    assert_eq!(png[0]["ranges"], serde_json::json!([]), "{v}");
+    assert_eq!(png[0]["binary"], true, "{v}");
+
+    let table = f.ok(&["radar"]);
+    assert!(table.contains("binary: png-a; png-b"), "{table}");
+    assert!(
+        table.contains("overlaps: gone deleted; keeper 1 (2)"),
+        "{table}"
+    );
+    assert!(
+        table.contains("overlaps: named deleted; other 1 (2)"),
+        "{table}"
+    );
+    assert!(
+        !table
+            .lines()
+            .any(|l| l.starts_with("path ") && l.contains("src/b.txt")),
+        "the rename's new path is no one else's: {table}"
+    );
+}
+
+/// The JSON that `graft radar` already printed keeps every key it had, and
+/// gains `hunks` only where there are lines to report: the shape a reader
+/// or agent already parses does not move under it.
+#[test]
+#[allow(clippy::many_single_char_names)] // f, a, b, c, d, v: the fixture's grafts
+fn json_keeps_its_keys_and_adds_hunks_additively() {
+    const DOCS: &str = "web/src/docs/Docs.tsx";
+    let mut docs = String::new();
+    for n in 1..=40 {
+        let _ = writeln!(docs, "line {n}");
+    }
+    let f = Fixture::new(&[(DOCS, &docs)]);
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    edit(&a, DOCS, "line 10\n", "a 10\n");
+    edit(&b, DOCS, "line 30\n", "b 30\n");
+    let v = f.json(&[]);
+    let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["notes", "overlaps", "work"], "{v}");
+    let row = v["overlaps"][0].as_object().unwrap();
+    let row_keys: Vec<&str> = row.keys().map(String::as_str).collect();
+    assert_eq!(
+        row_keys,
+        ["detail", "grafts", "hunks", "level", "path", "symbols"],
+        "{v}"
+    );
+    assert_eq!(row["detail"], "disjoint: a 1 (10); b 1 (30)", "{v}");
+
+    // A forecast row names a conflict rather than a file's hunks, so it
+    // carries no `hunks` key at all.
+    let c = f.new_graft("c");
+    let d = f.new_graft("d");
+    edit(&c, DOCS, "line 10\n", "c 10\n");
+    edit(&d, DOCS, "line 10\n", "d 10\n");
+    let forecast = f.json(&["--forecast"]);
+    let frow = forecast["overlaps"][0].as_object().unwrap();
+    let fkeys: Vec<&str> = frow.keys().map(String::as_str).collect();
+    assert_eq!(
+        fkeys,
+        ["detail", "grafts", "level", "path", "symbols"],
+        "{forecast}"
     );
 }

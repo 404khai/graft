@@ -164,8 +164,12 @@ test` command it merges overlapping grafts in scratch checkouts and reports
 tests that fail only when combined. It also says what each live graft would
 touch — the paths it changed, with a count, every path with `--paths` — so a
 scan answers "what is each of them doing", not only "do any two collide" (`graft init --radar` writes one for
-Cargo, Go, npm/pnpm/yarn/bun and pytest projects). `graft radar --watch`
-keeps it current. Before integrating a batch, `graft radar --forecast a b c`
+Cargo, Go, npm/pnpm/yarn/bun and pytest projects). Each overlap also says
+which base lines each graft changes — `disjoint: no-orbs 1 (247–248);
+studio-eyes 2 (14, 201–203)` — so a file two agents share, changed in
+different regions, reads as no collision; `--diff` prints those hunks as
+`graft diff` does, and `--json` carries each graft's hunk count and ranges.
+`graft radar --watch` keeps it current. Before integrating a batch, `graft radar --forecast a b c`
 merges the set onto the target's head in memory, in that order, and names
 every file that would conflict — between two grafts, or with Root.
 

@@ -363,6 +363,22 @@ Status: done (PR #24, ADR 0016). Radar runs in the CLI over every live graft's c
 - [x] Radar adds < 5% overhead to write latency (*target*).
   - Radar is not on the write path. `write_latency_with_radar_watching`: 2,000 small writes in a reflink graft took ×0.97 as long with `graft radar --watch` at its default 1 s interval (no measurable overhead). **At `--interval 0.1` it was ×1.30–×1.54** (each scan is a git status of every graft), so the target holds only at the default interval or slower. Measured on this loaded Mac, not a quiet machine.
 
+Follow-up (Astrix ASTR-1 report 3, ADR 0075): a path overlap said only that
+two grafts changed the same file, so a crew that saw it had to fetch the
+sibling branch and read its diff (their edit at line ~247, the other's at 14
+and 200–215: no collision at all). Every path and symbol overlap now carries
+each graft's hunks — the base lines it rewrites, as `graft diff` groups them,
+without context lines — and a verdict: `disjoint` when no line is shared,
+`overlaps` when one is, `identical` for the same bytes, `binary` where lines
+mean nothing. The text report bounds it to three ranges per graft
+(`disjoint: no-orbs 1 (247–248); studio-eyes 2 (14, 201–203)`), `--diff`
+prints the hunks in `graft diff`'s format, and `--json` gains `hunks` on each
+row (additive: no key it already had changes, and rows that come from a merge
+or a test run carry none). `hunk_ranges_tell_disjoint_edits_from_colliding_ones`
+covers the reported case, `renames_binaries_and_deletions_get_a_verdict` the
+rename, binary and deletion cases, and
+`json_keeps_its_keys_and_adds_hunks_additively` the JSON shape.
+
 ## Phase 13 — Integrate
 
 - [x] Preserve ordered graft commits and authors by default; explicit CLI/MCP
@@ -407,7 +423,7 @@ Status: done (PR #26, ADR 0018). Partitioning is Louvain in a fixed order with L
 
 Status: done (PR #27, ADR 0019). The server runs the `graft` binary for each tool (one implementation, so the MCP tools keep every CLI safety check); graftd is reached through the CLI as before. Radar events are MCP resource subscriptions (`graft://radar`, `graft://radar/<graft>`), not logging notifications, which the SDK deprecates (SEP-2577).
 
-Follow-up from the first agent session over MCP (`reports/graft-mcp-report.md`, ADR 0025, `feat/mcp-agent-ergonomics`): failed calls return JSON `{code, message, hint, output}`; hints name MCP tools; `graft_list` and `graft_status` return JSON; `graft_rewind` added; a failed virtual create no longer leaves graftd running. The first complete agent session (`reports/graft-mcp-report3.md`: every step, every safety check held, no blockers) led to ADR 0026 (`feat/mcp-structured-results`): `graft_run` returns `{exit_code, signal, stdout, stderr, duration_ms, timed_out}`; refusals have their own codes (`work_would_be_lost`, `checkout_would_fall_behind`, per-request integrate codes) with MCP wording; a dry run applies the checked-out-branch rule; every tool but `graft_diff` returns JSON; list, status and the server instructions name the Root and version; layer-build failures name their `PATH`; `graft_plan` expands directories and reports what it could not place. Still open: per-graft integrate commit messages, radar `detail` for path overlaps.
+Follow-up from the first agent session over MCP (`reports/graft-mcp-report.md`, ADR 0025, `feat/mcp-agent-ergonomics`): failed calls return JSON `{code, message, hint, output}`; hints name MCP tools; `graft_list` and `graft_status` return JSON; `graft_rewind` added; a failed virtual create no longer leaves graftd running. The first complete agent session (`reports/graft-mcp-report3.md`: every step, every safety check held, no blockers) led to ADR 0026 (`feat/mcp-structured-results`): `graft_run` returns `{exit_code, signal, stdout, stderr, duration_ms, timed_out}`; refusals have their own codes (`work_would_be_lost`, `checkout_would_fall_behind`, per-request integrate codes) with MCP wording; a dry run applies the checked-out-branch rule; every tool but `graft_diff` returns JSON; list, status and the server instructions name the Root and version; layer-build failures name their `PATH`; `graft_plan` expands directories and reports what it could not place. Still open: per-graft integrate commit messages.
 
 Follow-up from the Astrid field report (`reports/graft_report_astrid.md`, two features landed over MCP on a Rust + Swift repo): `graft_init` registers Root over MCP, and `graft mcp` now starts in any git repository (an unregistered one fails with code `not_registered` and hint `call graft_init`); `graft_path` returns a graft's path as JSON.
 

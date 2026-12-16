@@ -216,6 +216,7 @@ fn simulate(
             path: Some(path.to_path_buf()),
             symbols: Vec::new(),
             detail: detail(reason, &grafts[0], &grafts[1]),
+            hunks: None,
         });
     };
     for candidate in candidates {
