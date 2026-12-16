@@ -307,6 +307,11 @@ fn start_of(ctx: &Ctx, branch: &str, create: bool) -> anyhow::Result<Start> {
 }
 
 /// A graft's changes against its base, with contents.
+///
+/// What this returns is committed, so a virtual graft's mount is settled
+/// first: a write the NFS client has not flushed yet is in the mount and not
+/// in the delta, and landing without it would write an incomplete change set
+/// (ADR 0068).
 pub(crate) fn changes(
     ctx: &Ctx,
     record: &GraftRecord,
@@ -314,7 +319,7 @@ pub(crate) fn changes(
 ) -> anyhow::Result<Vec<FileDiff>> {
     let path = ctx.dir(record);
     if record.backend.is_virtual() {
-        return crate::virtual_grafts::diffs(
+        return crate::virtual_grafts::diffs_settled(
             &ctx.home,
             &ctx.located,
             &ctx.root_dir(),

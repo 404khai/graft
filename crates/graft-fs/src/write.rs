@@ -553,6 +553,32 @@ impl GraftView {
         Ok(data.len())
     }
 
+    /// Journals every file that has a staging file, without closing
+    /// anything: a reader outside the mount (`graft status`, `graft diff`,
+    /// Integrate) then sees what has been written to a file that is still
+    /// open (ADR 0068).
+    ///
+    /// # Errors
+    ///
+    /// The first journaling error; every staged file is attempted.
+    pub fn journal_staged(&self) -> Result<(), Errno> {
+        let staged: Vec<(Ino, Arc<StagedFile>)> = lock(&self.staged)
+            .iter()
+            .map(|(ino, s)| (*ino, Arc::clone(s)))
+            .collect();
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let mut w = self.writer()?;
+        let mut result = Ok(());
+        for (ino, s) in staged {
+            if let Err(e) = self.finalize(&mut w, ino, &s, false, false) {
+                result = result.and(Err(e));
+            }
+        }
+        result
+    }
+
     /// Journals what was written through `fh` (on `close`).
     ///
     /// # Errors

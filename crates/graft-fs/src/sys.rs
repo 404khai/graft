@@ -37,6 +37,19 @@ pub(crate) fn available_bytes(path: &Path) -> io::Result<u64> {
     Ok((st.f_bavail as u64).saturating_mul(st.f_bsize as u64))
 }
 
+/// Writes back every dirty buffer the machine holds (ADR 0068), the only
+/// barrier macOS offers for pages an NFS client has not sent yet.
+///
+/// macOS only: `sync(2)` there covers every mounted filesystem, which is
+/// what an NFS client's dirty pages need, and it returns once they are
+/// written.
+#[cfg(target_os = "macos")]
+pub(crate) fn sync_filesystems() {
+    // SAFETY: sync(2) takes no arguments, reads and writes no memory of
+    // ours, and is safe to call from any thread.
+    unsafe { libc::sync() };
+}
+
 /// Free space is not implemented on other platforms.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn available_bytes(_path: &Path) -> io::Result<u64> {
