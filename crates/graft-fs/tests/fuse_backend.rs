@@ -435,3 +435,52 @@ fn kept_page_cache_never_hides_a_write() {
     backend.prune(&a_name, a_id).unwrap();
     backend.prune(&b_name, b_id).unwrap();
 }
+
+/// A file closed in a graft is in its delta, byte for byte, while seven
+/// other writers are closing theirs (ADR 0060). graftd journals a file when
+/// its close arrives, so the kernel may not acknowledge a write before the
+/// daemon has its bytes: with `FUSE_WRITEBACK_CACHE` a close could journal a
+/// file whose data was still on its way, and the delta kept the old bytes.
+#[test]
+fn closing_a_file_journals_every_byte() {
+    const WRITERS: usize = 8;
+    const FILES: usize = 200;
+    require_fuse();
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new_in(tmp.path());
+    let backend = backend_in(tmp.path());
+    let g = create(&backend, &fixture, "closed");
+    std::thread::scope(|scope| {
+        for t in 0..WRITERS {
+            let path = g.path.clone();
+            scope.spawn(move || {
+                for i in 0..FILES {
+                    std::fs::write(path.join(format!("t{t}-{i}.txt")), format!("{t}:{i}")).unwrap();
+                }
+            });
+        }
+    });
+    let diffs = backend.diffs(&g.name).unwrap();
+    let mut lost: Vec<String> = Vec::new();
+    for t in 0..WRITERS {
+        for i in 0..FILES {
+            let rel = format!("t{t}-{i}.txt");
+            let want = format!("{t}:{i}");
+            let got = diffs
+                .iter()
+                .find(|d| d.change.path.to_string_lossy() == rel)
+                .and_then(|d| d.new.clone());
+            if got.as_deref() != Some(want.as_bytes()) {
+                lost.push(rel);
+            }
+        }
+    }
+    assert!(
+        lost.is_empty(),
+        "{} of {} closed files are not in the delta (first: {:?})",
+        lost.len(),
+        WRITERS * FILES,
+        lost.iter().take(5).collect::<Vec<_>>()
+    );
+    backend.prune(&g.name, g.id).unwrap();
+}

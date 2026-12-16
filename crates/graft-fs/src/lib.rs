@@ -50,8 +50,12 @@ mod fstype;
 #[cfg(target_os = "linux")]
 mod fuse;
 mod lower;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 mod nfs;
+// Used by the NFS adapter, which is served on macOS only; compiled
+// everywhere so that the handle table's rules are tested on every platform.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod nfs_handles;
 mod reflink;
 pub mod stats;
 #[allow(unsafe_code)] // FFI to statfs, clonefile and ioctl; see each SAFETY comment.

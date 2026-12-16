@@ -269,6 +269,11 @@ pub(crate) struct StagedFile {
     pub(crate) opens: AtomicUsize,
     /// Its path was deleted: nothing more is journaled.
     pub(crate) orphan: AtomicBool,
+    /// Held while its bytes are written and while a copy of them is taken
+    /// for journaling, so a copy never straddles a write that is still
+    /// landing, and a write that lands after a copy marks the file dirty
+    /// again instead of being lost.
+    pub(crate) bytes: Mutex<()>,
 }
 
 /// What an open handle reads from.
