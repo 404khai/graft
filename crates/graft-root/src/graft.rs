@@ -197,26 +197,6 @@ impl Repo {
             None => Ok(None),
         }
     }
-
-    /// Paths of tracked files whose working-tree contents differ from
-    /// Root's index (stat comparison, hashing racy entries).
-    fn dirty_paths(&self) -> Result<HashSet<BString>> {
-        let iter = self
-            .repo
-            .status(gix::progress::Discard)
-            .map_err(|e| git_err("starting a status of Root")(boxed(e)))?
-            .untracked_files(gix::status::UntrackedFiles::None)
-            .index_worktree_submodules(None)
-            .index_worktree_rewrites(None)
-            .into_index_worktree_iter(Vec::new())
-            .map_err(|e| git_err("running a status of Root")(boxed(e)))?;
-        let mut dirty = HashSet::new();
-        for item in iter {
-            let item = item.map_err(|e| git_err("running a status of Root")(boxed(e)))?;
-            dirty.insert(item.rela_path().to_owned());
-        }
-        Ok(dirty)
-    }
 }
 
 /// One file of the base tree, and where its contents will come from.
@@ -229,9 +209,22 @@ struct Job<'a> {
     path: &'a BStr,
     mode: Mode,
     id: gix::ObjectId,
-    /// The stat Root's index has for its working-tree copy, when that copy
-    /// is known to hold exactly this blob and can be cloned.
-    clone_from: Option<Stat>,
+    /// Root's working-tree copy, when Root's index says it holds exactly
+    /// this blob. `None` writes the file from the object store instead.
+    clone_from: Option<RootCopy>,
+}
+
+/// What Root's index says about a file a graft may copy from Root.
+#[derive(Clone, Copy)]
+struct RootCopy {
+    /// The stat Root's index recorded for it.
+    stat: Stat,
+    /// Its modification time is at or after the index's own timestamp, so a
+    /// match proves nothing about the contents (git's racy-git rule, see
+    /// `Documentation/technical/racy-git.txt`). Such a file is hashed before
+    /// it is copied; one with a clean filter hashes to something else and is
+    /// written from the object store.
+    racy: bool,
 }
 
 fn validate_path(path: &BStr) -> Result<()> {
@@ -462,11 +455,13 @@ pub fn create_worktree(
 
     lap("initial index written");
     let jobs = plan(root, &index)?;
-    lap("planned (Root status done)");
+    lap("planned");
     let (files, bytes) = jobs
         .iter()
         .filter_map(|j| j.clone_from.as_ref())
-        .fold((0, 0), |(n, b), stat| (n + 1, b + u64::from(stat.size)));
+        .fold((0, 0), |(n, b), copy| {
+            (n + 1, b + u64::from(copy.stat.size))
+        });
     cloner.will_clone(files, bytes);
     let (stats, mut file_stats) = materialize(&graft, &root.workdir, dest, &jobs, cloner)?;
     lap("files materialized");
@@ -501,12 +496,15 @@ pub fn create_worktree(
 }
 
 fn plan<'a>(root: &Repo, index: &'a gix::index::File) -> Result<Vec<Job<'a>>> {
-    let dirty = root.dirty_paths()?;
     let root_index = root
         .repo
         .index_or_empty()
         .map_err(|e| git_err("reading Root's index")(boxed(e)))?;
-    let changed_attributes = changed_attribute_dirs(&root_index, &dirty, index);
+    // git's racy-git rule: an entry modified in the same second the index was
+    // written cannot be trusted on its stat alone.
+    let index_time = root_index.timestamp().unix_seconds();
+    let racy = |stat: &Stat| i64::from(stat.mtime.secs) >= index_time;
+    let changed_attributes = changed_attribute_dirs(root, &root_index, index);
 
     // Both indexes are in path order, so a single walk over Root's entries
     // matches every graft entry without a per-file map (Root's index is as
@@ -528,13 +526,15 @@ fn plan<'a>(root: &Repo, index: &'a gix::index::File) -> Result<Vec<Job<'a>>> {
             Some(candidate)
                 if candidate.path(&root_index) == path
                     && candidate.stage() == Stage::Unconflicted
-                    && !dirty.contains(path)
                     && candidate.id == entry.id
                     && candidate.mode == entry.mode
                     && matches!(entry.mode, Mode::FILE | Mode::FILE_EXECUTABLE)
                     && !changed_attributes.iter().any(|dir| path.starts_with(dir)) =>
             {
-                Some(candidate.stat)
+                Some(RootCopy {
+                    stat: candidate.stat,
+                    racy: racy(&candidate.stat),
+                })
             }
             _ => None,
         };
@@ -548,16 +548,67 @@ fn plan<'a>(root: &Repo, index: &'a gix::index::File) -> Result<Vec<Job<'a>>> {
     Ok(jobs)
 }
 
+/// Whether Root's working-tree copy of `job` can be copied: its stat must
+/// still be the one Root's index recorded, and an entry git calls racy — one
+/// whose modification time is at or after the index's own timestamp, so the
+/// stat proves nothing (racy-git.txt) — must hash to the blob the entry names.
+///
+/// This is the question a status walk of Root's whole tree used to answer
+/// before planning (ADR 0066). Asked here, it costs one stat per file, on the
+/// worker that would copy it, alongside the copy instead of before it.
+///
+/// A racy file is hashed as it is on disk. When a clean filter or eol
+/// conversion applies, that hash differs from the blob, so such a file is
+/// written from the object store: never a false match, occasionally a copy
+/// that was possible.
+fn root_copy_is_intact(root: &Path, job: &Job<'_>, copy: &RootCopy) -> bool {
+    let Ok(path) = rel_to_path(job.path) else {
+        return false;
+    };
+    let source = root.join(path);
+    if !stat_of_path(&source).is_ok_and(|now| now.matches(&copy.stat, stat_options())) {
+        return false;
+    }
+    !copy.racy || hash_file(&source, job.id.kind()).is_ok_and(|id| id == job.id)
+}
+
+/// The object id git would give a blob holding this file's bytes as they are.
+fn hash_file(path: &Path, hash: gix::hash::Kind) -> std::io::Result<gix::ObjectId> {
+    use std::io::Read as _;
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut progress = gix::progress::Discard;
+    let interrupted = std::sync::atomic::AtomicBool::new(false);
+    // `blob <len>\0` and the bytes: the object id, not a bare content hash.
+    let id = gix::objs::compute_stream_hash(
+        hash,
+        gix::objs::Kind::Blob,
+        &mut file,
+        len,
+        &mut progress,
+        &interrupted,
+    )
+    .map_err(|e| std::io::Error::other(e.to_string()))?;
+    let mut extra = [0u8; 1];
+    if file.read(&mut extra)? != 0 {
+        return Err(std::io::Error::other("a file grew while it was hashed"));
+    }
+    Ok(id)
+}
+
 /// Directories whose `.gitattributes` differs between Root's working tree
 /// and `index`. Root's copies of files below them were converted under
 /// other attributes, so they may not hold what `index` checks out. Each
 /// directory is empty for the top level or ends in `/`.
 fn changed_attribute_dirs<'a>(
+    root: &Repo,
     root_index: &'a gix::index::File,
-    dirty: &HashSet<BString>,
     index: &'a gix::index::File,
 ) -> Vec<&'a BStr> {
-    let attributes = |index: &'a gix::index::File| -> HashMap<&'a BStr, gix::ObjectId> {
+    // The whole-tree status walk this used to take is gone (ADR 0066): only
+    // the attribute files are asked about their working-tree copy, which is
+    // a handful of stats instead of one per file.
+    let attributes = |index: &'a gix::index::File| -> HashMap<&'a BStr, (gix::ObjectId, Stat)> {
         index
             .entries()
             .iter()
@@ -566,14 +617,27 @@ fn changed_attribute_dirs<'a>(
                 e.stage() == Stage::Unconflicted
                     && (*path == ".gitattributes" || path.ends_with(b"/.gitattributes"))
             })
-            .map(|(path, e)| (path, e.id))
+            .map(|(path, e)| (path, (e.id, e.stat)))
             .collect()
     };
     let in_root = attributes(root_index);
     let in_base = attributes(index);
+    // Root's copy was converted under its index's attributes, unless the
+    // file itself has been rewritten since (or cannot be trusted on its stat).
+    let modified = |path: &BStr, stat: &Stat| -> bool {
+        let Ok(file) = rel_to_path(path) else {
+            return true;
+        };
+        match stat_of_path(&root.workdir.join(file)) {
+            Ok(now) => !now.matches(stat, stat_options()),
+            Err(_) => true,
+        }
+    };
     in_root
         .iter()
-        .filter(|&(path, id)| dirty.contains(*path) || in_base.get(path) != Some(id))
+        .filter(|&(path, (id, stat))| {
+            modified(path, stat) || in_base.get(path).map(|b| &b.0) != Some(id)
+        })
         .map(|(path, _)| *path)
         .chain(
             in_base
@@ -711,6 +775,12 @@ fn write_from_object(
     Ok(Outcome::Written(stat))
 }
 
+/// The index stat of a path, as Root's index records one.
+fn stat_of_path(path: &Path) -> Result<Stat> {
+    let meta = gix::index::fs::Metadata::from_path_no_follow(path).map_err(io_err(path))?;
+    Stat::from_fs(&meta).map_err(|e| git_err("reading file times")(boxed(e)))
+}
+
 /// The index stat of an open file.
 fn stat_of(file: &std::fs::File, path: &Path) -> Result<Stat> {
     let meta = gix::index::fs::Metadata::from_file(file).map_err(|e| io_err(path)(e))?;
@@ -726,7 +796,9 @@ fn run_job(
     job: &Job<'_>,
 ) -> Result<Outcome> {
     let target = dest.join(rel_to_path(job.path)?);
-    if let Some(expected) = &job.clone_from {
+    if let Some(expected) = &job.clone_from
+        && root_copy_is_intact(root, job, expected)
+    {
         let source = &root.join(rel_to_path(job.path)?);
         match cloner.clone_file(source, &target) {
             Ok(clone) => {
@@ -736,7 +808,7 @@ fn run_job(
                 // rewrite the file while it was being copied.
                 let dest_stat = stat_of(&clone.dest, &target);
                 let source_changed = stat_of(&clone.source, source)
-                    .map_or(true, |now| !now.matches(expected, stat_options()));
+                    .map_or(true, |now| !now.matches(&expected.stat, stat_options()));
                 drop(clone);
                 if let (Ok(stat), false) = (dest_stat, source_changed) {
                     return Ok(Outcome::Cloned(stat));
