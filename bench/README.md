@@ -1,26 +1,31 @@
 # Benchmarks
 
-`graft-bench` compares grafts with `git worktree` and full `git clone` on
-create time, time to a passing test, disk added and prune time, for 1, 4, 8
-and 16 agents on three fixtures (the **create matrix**). It then measures
-the **workloads** an agent runs inside a workspace (build, rebuild, test,
-`git status`/`diff`/`commit`, `rg`, `find`, `ls -R`, small and large
-writes), and a **gate** compares every graft method with worktrees.
-Methodology: [ADR 0005](../docs/decisions/0005-benchmark-methodology.md)
-(matrix) and [ADR 0010](../docs/decisions/0010-in-graft-workloads-and-worktree-gate.md)
-(workloads and gate).
+`graft-bench` measures Graft against the three ways a person gives agents a
+workspace today: `git worktree add`, a local `git clone` (objects hardlinked)
+and `git clone --shared` (no objects copied at all). It has four suites:
+
+`--fixtures` selects the create matrix's fixtures; `--workload-fixtures` and
+`--landing-fixtures` select each other suite's (the workloads default to
+`medium`, the landing suite to `small,rust,tree-10k`).
+
+| Suite | Question it answers | Files |
+| --- | --- | --- |
+| **matrix** | How long until N agents can start, at what disk, inode and memory cost, and how long to remove the workspaces? | `results.csv`, `summary.md` |
+| **workloads** | What does an agent spend inside the workspace: build, test, git, search, walk, writes, and graft's own status/diff/radar/ls? | `workloads.csv`, `workloads.md` |
+| **landing** | How does the change get into history: `materialize --branch --push` and `integrate` against commit+push and `merge --no-ff`? | `landing.csv`, `landing.md` |
+| **gate** | Where does a graft method lose to worktrees? Fails when any graft value loses. | `gate.md` |
+
+`bench/run.sh` runs all of them and writes `bench/results/<label>/`, including
+a dated `<date>-<label>.md` and `<date>-<label>.json` with every row.
 
 ## Run
 
 ```sh
-bench/run.sh                                  # matrix, workloads and gate, 3 runs
-bench/run.sh --fixtures small --agents 1,4 --runs 1 --suite matrix   # a quick look
-bench/run.sh --suite workloads --backends reflink,nfs --runs 1 --samples 3
+bench/run.sh                                    # matrix, workloads, landing, gate; 3 runs
+bench/run.sh --suite matrix --fixtures tree-10k --agents 1,4 --runs 3
+bench/run.sh --suite landing --fixtures rust,small --runs 3
+bench/run.sh --suite workloads --workload-fixtures rust --runs 1 --samples 3 --backends reflink,fuse
 ```
-
-`bench/run.sh` exits non-zero when the gate fails: the default backend's
-method (`--default`, `graft` today) does not beat worktrees on some value, or
-any graft method loses on one. `--no-gate` skips it.
 
 `run.sh` builds `graft` and `graft-bench` in release mode and measures on a
 dedicated volume:
@@ -28,62 +33,129 @@ dedicated volume:
 - **macOS**: creates a sparse APFS disk image (no sudo), capped at the host's
   free space minus 4 GiB, with Spotlight indexing off, and removes it
   afterwards. `--image-size GIB` sets the cap.
-- **Linux**: pass `--work DIR` on a dedicated filesystem (CI uses a btrfs loop
-  mount). Without it, `$TMPDIR` is used with a warning.
+- **Linux**: pass `--work DIR` on a dedicated filesystem. CI and the baseline
+  results use loop-mounted XFS (reflinks) and ext4 (no reflinks, so grafts
+  copy); `scripts/mount-test-filesystems.sh` makes them.
 
-Needs `git`, `node` and `npm`. Nothing touches the network.
-
-Results go to `bench/results/<os>-<arch>-<fs>/`:
-
-| File | Contents |
-| --- | --- |
-| `results.csv` | One row per run × fixture × method × agents |
-| `summary.md` | Medians over runs with spreads, the machine, and the reproducibility verdict |
-| `header.md` | The summary's header (machine and method), used by `graft-bench summarize` |
-| `workloads.csv` | One row per run × fixture × method × workload |
-| `workloads.md` | Workload medians over runs, one column per method |
-| `workloads-header.md` | Its header |
-| `gate.md` | Every graft value against worktrees: beats, ties or loses |
-
-Cells that would not fit on the volume are skipped and listed as such.
+It needs `git`, `node` and `npm`, `cargo` for the Rust fixture, `rg` for the
+search workload, and `/usr/bin/time` for peak RSS. Nothing touches the
+network: the Node fixture vendors its dependencies, the Rust one has none.
 
 ## Fixtures
 
-| Name | Tracked files | `node_modules` |
-| --- | ---: | ---: |
-| small | ≈1k | 100 files |
-| medium | ≈20k | 10,000 files |
-| large | ≈200k | 100 files |
+All fixtures are generated deterministically from a blake3 stream keyed by
+path, so the bytes are identical on every machine and every run; a marker
+file caches them under the work directory.
 
-Each has `npm test` and an incremental `npm run build` (one bundle per
-`src/` directory into `dist/`; a rebuild rewrites only what changed).
+| Name | Kind | Tracked files | What it is for |
+| --- | --- | --- | --- |
+| `small` | Node | ≈1k | The smallest realistic project; overhead dominates. |
+| `medium` | Node | ≈20k | A mid-size app with a 10k-file `node_modules`. |
+| `large` | Node | ≈200k | The large-repo case (needs ~12 GiB for 4 worktrees). |
+| `rust` | Rust | ≈250 | A real `cargo build`/`cargo test`: 24 crates and an app. |
+| `tree-1k` | Tree | ≈1k | Plain files: the cost is the tree itself. |
+| `tree-10k` | Tree | ≈10k | The same, at the size most repos reach. |
+| `tree-100k` | Tree | ≈100k | Where O(files) creation shows. |
+| `mixed` | Tree | ≈10k | 10k files plus 8 assets of 8 MiB: reflink and copy diverge. |
+| `deep` | Tree | ≈10k | Every file 40 directories deep: path-walk cost. |
 
-Fixtures are generated deterministically (blake3-keyed contents, fixed
-timestamps), cached in the work directory, and regenerated when the
-generator changes.
+Node fixtures have `npm test` and an incremental `npm run build`; Rust has
+`cargo test`; plain trees have no build (`true`), so "ready" is create alone.
 
-## In CI
+## What is measured, and how
 
-`.github/workflows/bench.yml` runs the matrix on demand (`workflow_dispatch`)
-on `ubuntu-latest` (XFS on the runner's large disk) and `macos-latest`
-(APFS), and the workloads on XFS, ext4 and APFS. Each job uploads
-`bench/results/` as an artifact, then runs the gate, and fails if it fails.
-It never gates merges.
-The quick `graft disk use` job runs on pull requests labelled `bench`.
+Every cell (fixture × method × agents) is repeated at least five timed
+creations (`MIN_SAMPLES`); a cell with N agents is repeated `ceil(5/N)` times,
+all workspaces pruned and the method reset in between.
 
-## Reading the results today
+| Metric | Definition |
+| --- | --- |
+| create | time of the workspace command alone (`graft new`, `git worktree add`, `git clone`). Median over all timed creations in a run; **p95** over the same samples. |
+| ready | create + whatever makes the workspace usable (Node: `npm ci` where the method needs one; all: a passing test). Reported for the first agent and for later agents separately, since the first may build a shared layer. |
+| disk added | drop in free space on the dedicated volume with all N workspaces present, Graft's `$GRAFT_HOME` (blobs, layers, index) included. |
+| inodes added | `df -P -i` used-inode delta on the volume; blank on btrfs and APFS, which report placeholder counts. |
+| entries added | files + directories + symlinks in the workspaces and in the method's own state, counted by walking them (real on every filesystem). |
+| rss: create / prune | peak RSS of the workspace command, from `/usr/bin/time` (`%M`), measured on one extra creation outside the timed samples. It is the client process: for the virtual backends the data lives in `graftd`, whose RSS is reported by `graft stats`, not here. |
+| prune | time to remove one workspace (`graft prune --wait`, `git worktree remove`, `rm -rf`). |
 
-Grafts currently use the reflink backend: `graft new` still writes a full
-working tree, one reflink per file, so its **create time is close to a
-worktree's** (slower on small repos, slightly faster on very large ones). What
-grafts already save is disk (unchanged files share blocks; see
-`graft ls`) and **time to ready for every agent after the first**, which
-reuses the `node_modules` layer instead of reinstalling it.
+Values are medians over runs, ± the spread `(max − min) / median`. A single
+run's spread is its sample range instead. Values below the noise floor
+(100 ms, 1 MiB) are shown but not held to the ±10% reproducibility criterion,
+marked "below floor". Peak RSS has no per-run spread: it is one sample per
+run, and its median is reported.
 
-The large wins come in later phases, and this harness is how they will be shown:
+### Caches and machine state
 
-| Phase | Change | Target |
-| --- | --- | --- |
-| Virtual filesystem (5, 7) | `graft new` writes metadata only; files are read lazily | < 1 s regardless of repo size |
-| Delta store (6) | A graft stores only what changed | disk ∝ edits, not repo |
-| Bud and Ring (9) | Fork a graft by copying its delta index | < 200 ms |
+- Page cache, npm cache and each fixture's git index are **warm**: one
+  discarded single-agent cell per fixture and method runs first, so the
+  machine's first touch of a fixture is not measured. `--no-warmup` disables
+  it. Caches are never dropped between runs: results compare methods on the
+  same machine in the same state, not absolute cold-start numbers.
+- Graft's layer cache starts **cold** for every cell (`$GRAFT_HOME` is per
+  cell), so the first agent pays for a build and later ones reuse it; that is
+  the behaviour being measured.
+- The load average at the start is recorded in every header. Run nothing else
+  on the machine during a measurement.
+
+### Workloads
+
+Each method gets one ready workspace per run (setup untimed), then each
+workload runs one discarded warm-up and `--samples` timed repetitions. The
+workload set follows the fixture kind: Node gets `build-cold`, `rebuild`,
+`test`; Rust gets `cargo-build-cold` and `cargo-test`; both and plain trees
+get `git-status`, `git-diff`, `git-commit`, `rg`, `find`, `ls -R`,
+`write-10k-small` and `write-1gib`. Graft methods additionally run
+`graft-status`, `graft-diff`, `graft-radar` and `graft-ls`; other methods
+record them as n/a rather than inventing a comparison.
+
+### Landing
+
+Each method gets a fresh clone of the fixture as Root and a fresh bare
+`origin`, applies the same change (one edited file plus one new file), then:
+
+- **land-branch-push**: `graft materialize --branch --push` against
+  `git add` + `git commit` + `git push`;
+- **merge-to-main**: `graft integrate` against `git merge --no-ff` followed
+  by the same test gate, so both sides do the same work.
+
+Each method's pushed branch and merged `main` are compared by **tree hash**:
+the same change must produce the same content whichever workspace it came
+from, and a disagreement is reported in `landing.md` instead of hidden.
+
+### The gate
+
+`graft-bench gate <dir> --default graft` compares every graft value with the
+worktree baseline: **beats** when lower by more than either run's spread,
+**ties** within it, **loses** otherwise. It exits non-zero if the default
+method does not beat the baseline on create, ready, disk or prune, or any
+graft method loses on any value. It runs after the upload in CI so the numbers
+are kept either way, and never gates merges (AGENTS.md §6).
+
+## Reproducing on another machine
+
+Linux with XFS (reflinks) and ext4 (copy fallback):
+
+```sh
+sudo apt-get install -y xfsprogs btrfs-progs fuse3 ripgrep
+sudo env SIZE=12G scripts/mount-test-filesystems.sh /mnt/graft-bench "$(id -u):$(id -g)"
+bench/run.sh --suite matrix --work /mnt/graft-bench/mnt/xfs --label linux-x86_64-xfs \
+  --fixtures small,rust,tree-10k,mixed,deep,tree-100k --agents 1,4 --runs 3 --no-gate
+```
+
+macOS on APFS (reflinks) needs no sudo:
+
+```sh
+bench/run.sh --suite matrix --label macos-arm64-apfs \
+  --fixtures small,rust,tree-10k,mixed,deep --agents 1,4 --runs 3 --no-gate
+```
+
+`run.sh` reports the filesystem and whether it supports reflinks in the
+header of every result, so a result is never read without knowing the medium
+it was measured on. On APFS `df -i` reports placeholders: inode columns read
+"n/a" and the entry counts carry the same information.
+
+## Results
+
+`bench/results/` holds one directory per machine and filesystem, plus one
+dated Markdown + JSON pair per run. See
+[`bench/results/README.md`](results/README.md).

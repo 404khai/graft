@@ -8,6 +8,13 @@ worth reading before its numbers.
 
 | Directory | Contents | Source |
 | --- | --- | --- |
+| `linux-x86_64-xfs-2026-12-15/` | Create matrix on XFS: reflink and FUSE, small/rust/tree-10k/mixed/deep, 1 and 4 agents | Head-to-head baseline (KHA-2) |
+| `linux-x86_64-xfs-2026-12-15-large/` | Create matrix on XFS: tree-100k, 1 agent | Head-to-head baseline (KHA-2) |
+| `linux-x86_64-ext4-2026-12-15/` | Create matrix on ext4: graft's copy fallback and FUSE, 1 and 4 agents | Head-to-head baseline (KHA-2) |
+| `linux-x86_64-xfs-2026-12-15-workloads/` | Workloads inside a workspace, reflink and FUSE | Head-to-head baseline (KHA-2) |
+| `linux-x86_64-ext4-2026-12-15-workloads/` | Workloads inside a workspace, copy fallback | Head-to-head baseline (KHA-2) |
+| `linux-x86_64-xfs-2026-12-15-landing/` | Landing path: materialize --branch --push and integrate | Head-to-head baseline (KHA-2) |
+| `linux-x86_64-ext4-2026-12-15-landing/` | Landing path on ext4 | Head-to-head baseline (KHA-2) |
 | `linux-x86_64-xfs/` | Create matrix, reflink and FUSE | Phase 8 baseline, run 42113580319 |
 | `macos-arm64-apfs-small-medium/` | Create matrix, small and medium, reflink and NFS | Phase 8 baseline, run 42113580319 |
 | `macos-arm64-apfs-large/` | Create matrix, large (1 and 4 agents), reflink and NFS | Phase 8 baseline, run 42113580319 |
