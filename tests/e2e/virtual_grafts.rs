@@ -674,6 +674,22 @@ mod fuse {
         assert_eq!(v["overlaps"][0]["level"], "symbol", "{out}");
         assert_eq!(v["overlaps"][0]["grafts"], serde_json::json!(["v", "w"]));
         assert_eq!(v["overlaps"][0]["symbols"], serde_json::json!(["f"]));
+        // Hunk detail comes from the delta for a virtual graft and from the
+        // working tree for a reflink one, and reads the same either way.
+        assert_eq!(v["overlaps"][0]["hunks"]["verdict"], "overlaps", "{out}");
+        for side in ["v", "w"] {
+            let graft = v["overlaps"][0]["hunks"]["grafts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|g| g["graft"] == side)
+                .unwrap_or_else(|| panic!("{side} in {out}"));
+            assert_eq!(
+                graft["ranges"],
+                serde_json::json!([{"start": 2, "end": 2}]),
+                "{out}"
+            );
+        }
     }
 
     /// AGENTS.md Phase 13: a virtual graft integrates from its delta into
