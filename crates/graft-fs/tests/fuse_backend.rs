@@ -441,6 +441,47 @@ fn kept_page_cache_never_hides_a_write() {
 /// its close arrives, so the kernel may not acknowledge a write before the
 /// daemon has its bytes: with `FUSE_WRITEBACK_CACHE` a close could journal a
 /// file whose data was still on its way, and the delta kept the old bytes.
+/// A write to a file that is still open is in graftd's staging file and not
+/// in the delta. Anything that decides on a whole change set — a landing, a
+/// prune's safety check — syncs first, and a sync must journal what an open
+/// file holds (ADR 0068). Without it, landing a graft while a writer still
+/// has the file open writes the file as empty.
+#[test]
+fn a_sync_journals_a_write_to_an_open_file() {
+    require_fuse();
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new_in(tmp.path());
+    let backend = backend_in(tmp.path());
+    let g = create(&backend, &fixture, "open");
+    let mut open = std::fs::File::create(g.path.join("pending.txt")).unwrap();
+    std::io::Write::write_all(&mut open, b"still open\n").unwrap();
+    let journaled = || {
+        backend
+            .diffs(&g.name)
+            .unwrap()
+            .into_iter()
+            .find(|d| d.change.path.to_string_lossy() == "pending.txt")
+            .and_then(|d| d.new)
+    };
+    backend.sync(&g.name).unwrap();
+    assert_eq!(
+        journaled().as_deref(),
+        Some(&b"still open\n"[..]),
+        "the delta must hold what an open file was written with"
+    );
+    // The file is still usable afterwards: the sync journals, it does not
+    // close.
+    std::io::Write::write_all(&mut open, b"and more\n").unwrap();
+    backend.sync(&g.name).unwrap();
+    assert_eq!(
+        journaled().as_deref(),
+        Some(&b"still open\nand more\n"[..]),
+        "writing after a sync must still reach the delta"
+    );
+    drop(open);
+    backend.prune(&g.name, g.id).unwrap();
+}
+
 /// The writers check from the shared conformance suite, repeated with other
 /// shapes in one run: the lost writes it covers (ADR 0061, ADR 0067) were
 /// timing-dependent, so one pass was a coin toss rather than a test.

@@ -709,11 +709,11 @@ impl Mounted {
         &self.view
     }
 
-    /// Journals pending writes. The kernel flushes FUSE files on close, so
-    /// there is nothing to do.
-    #[allow(clippy::unused_self, clippy::unnecessary_wraps)] // Same API as the NFS mount.
+    /// Journals every file with a staging file, so a reader outside the
+    /// mount sees what has been written to a file that is still open (ADR
+    /// 0068). A closed file was journaled by its close already.
     pub(crate) fn sync(&self) -> Result<(), Errno> {
-        Ok(())
+        self.view.journal_staged()
     }
 
     /// The mount point.
