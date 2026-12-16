@@ -15,6 +15,10 @@ worth reading before its numbers.
 | `linux-x86_64-ext4-2026-12-15-workloads/` | Workloads inside a workspace, copy fallback | Head-to-head baseline (KHA-2) |
 | `linux-x86_64-xfs-2026-12-15-landing/` | Landing path: materialize --branch --push and integrate | Head-to-head baseline (KHA-2) |
 | `linux-x86_64-ext4-2026-12-15-landing/` | Landing path on ext4 | Head-to-head baseline (KHA-2) |
+| `linux-x86_64-xfs-2026-12-16/` | Landing path on XFS with the landing bay (ADR 0058): before/after in `integrate.md` | integrate optimisation (KHA-5) |
+| `linux-x86_64-ext4-2026-12-16/` | The same on ext4 | integrate optimisation (KHA-5) |
+| `linux-x86_64-xfs-2026-12-16-before/` | The landing path on `main` e7aadca on the same machine, for the before/after table in the two directories above | integrate optimisation (KHA-5) |
+| `linux-x86_64-ext4-2026-12-16-before/` | The same on ext4 | integrate optimisation (KHA-5) |
 | `linux-x86_64-xfs/` | Create matrix, reflink and FUSE | Phase 8 baseline, run 42113580319 |
 | `macos-arm64-apfs-small-medium/` | Create matrix, small and medium, reflink and NFS | Phase 8 baseline, run 42113580319 |
 | `macos-arm64-apfs-large/` | Create matrix, large (1 and 4 agents), reflink and NFS | Phase 8 baseline, run 42113580319 |

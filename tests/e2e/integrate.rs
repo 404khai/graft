@@ -200,7 +200,7 @@ fn integrate_preserves_successful_gate_edits_in_a_final_commit() {
                 "source\n"
             );
             assert!(!dir.join("generated").exists());
-            assert_eq!(f.scratch_dirs(), 0);
+            assert_eq!(f.scratch_dirs(), 1, "the landing bay is the only checkout");
             f.assert_root_clean();
         }
     }
@@ -631,7 +631,7 @@ fn integrate_history_links_layers_once_across_replay_and_pending_conflicts() {
         std::fs::read_to_string(dir.join("v.txt")).unwrap(),
         "pending\n"
     );
-    assert_eq!(f.scratch_dirs(), 0);
+    assert_eq!(f.scratch_dirs(), 1, "the landing bay is the only checkout");
     f.assert_root_clean();
 }
 
@@ -1841,10 +1841,13 @@ fn ungated_queue_runs_share_one_scratch_and_skip_layers() {
         ),
         ""
     );
+    // One checkout for the whole queue run, kept at the end for the next
+    // landing (ADR 0058): each request starts where the last one landed, so
+    // the checkout is never rebuilt or reset.
     assert_eq!(steps(&stderr, "integrate: check out scratch tree"), 1);
-    assert_eq!(steps(&stderr, "integrate: remove scratch tree"), 1);
+    assert_eq!(steps(&stderr, "integrate: reset scratch tree"), 0);
     assert_eq!(steps(&stderr, "integrate: link layers"), 0);
-    assert_eq!(f.scratch_dirs(), 0, "scratch checkout left behind");
+    assert_eq!(f.scratch_dirs(), 1, "the landing bay is the only checkout");
     assert!(
         report.contains(
             "note: no test gate configured; grafts land untested (set [integrate] test in graft.toml)"
@@ -1854,10 +1857,11 @@ fn ungated_queue_runs_share_one_scratch_and_skip_layers() {
     f.assert_root_clean();
 }
 
-/// A test gate still gets the layers and a fresh checkout per request, so
-/// nothing one gate run leaves behind is seen by the next.
+/// A test gate still gets the layers, and nothing one gate run leaves
+/// behind is seen by the next: the landing bay is cleaned between requests
+/// (ADR 0058) instead of being thrown away and checked out again.
 #[test]
-fn gated_requests_get_layers_and_a_fresh_scratch_each() {
+fn gated_requests_get_layers_and_a_clean_scratch_each() {
     // Fails if the layer is missing or a previous gate run's file is there.
     let check = "#!/bin/sh\ntest -f deps/lock && test ! -e .gate-ran && touch .gate-ran\n";
     let f = Fixture::new(
@@ -1880,14 +1884,14 @@ fn gated_requests_get_layers_and_a_fresh_scratch_each() {
         "{report}"
     );
     assert!(!report.contains("no test gate"), "{report}");
-    assert_eq!(steps(&stderr, "integrate: check out scratch tree"), 2);
+    assert_eq!(steps(&stderr, "integrate: check out scratch tree"), 1);
+    assert_eq!(steps(&stderr, "integrate: reset scratch tree"), 1);
     assert_eq!(steps(&stderr, "integrate: link layers"), 2);
-    assert_eq!(f.scratch_dirs(), 0, "scratch checkout left behind");
+    assert_eq!(f.scratch_dirs(), 1, "the landing bay is the only checkout");
     f.assert_root_clean();
 }
 
-/// A dry run with no gate says so, names the setting, and leaves no scratch
-/// behind.
+/// A dry run with no gate says so and names the setting.
 #[test]
 fn a_dry_run_without_a_gate_points_at_the_setting() {
     let f = Fixture::new("", &[("src/a.txt", "a\n")]);
@@ -1903,7 +1907,8 @@ fn a_dry_run_without_a_gate_points_at_the_setting() {
         "{report}"
     );
     assert_eq!(f.rev("land"), before);
-    assert_eq!(f.scratch_dirs(), 0);
+    // The landing bay it used stays for the next landing (ADR 0058).
+    assert_eq!(f.scratch_dirs(), 1);
 }
 
 /// Integrate flags live grafts that overlap the ones it lands (Radar),
