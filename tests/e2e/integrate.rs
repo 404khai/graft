@@ -935,6 +935,9 @@ fn integrate_history_appends_dirty_changes_and_gate_failure_lands_nothing() {
 struct Fixture {
     home: tempfile::TempDir,
     repo: tempfile::TempDir,
+    /// Environment every `graft` this fixture runs gets on top of the
+    /// caller's: `None` removes a variable the test runner set.
+    env: Vec<(&'static str, Option<&'static str>)>,
 }
 
 #[test]
@@ -1031,6 +1034,14 @@ fn out(dir: &Path, args: &[&str]) -> String {
 
 impl Fixture {
     fn new(toml: &str, files: &[(&str, &str)]) -> Self {
+        Self::with_env(toml, files, &[])
+    }
+
+    fn with_env(
+        toml: &str,
+        files: &[(&str, &str)],
+        env: &[(&'static str, Option<&'static str>)],
+    ) -> Self {
         let home = tempfile::tempdir().unwrap();
         let repo = git_repo();
         git(repo.path(), &["config", "user.name", "Graft Test"]);
@@ -1044,7 +1055,11 @@ impl Fixture {
         git(repo.path(), &["add", "-A"]);
         git(repo.path(), &["commit", "-qm", "fixture"]);
         git(repo.path(), &["branch", "land"]);
-        let f = Self { home, repo };
+        let f = Self {
+            home,
+            repo,
+            env: env.to_vec(),
+        };
         f.ok(&["init"]);
         f.ok(&["trust"]);
         f
@@ -1056,6 +1071,12 @@ impl Fixture {
             .env_remove("GRAFT_FS")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_NOSYSTEM", "1");
+        for (key, value) in &self.env {
+            match value {
+                Some(value) => c.env(key, value),
+                None => c.env_remove(key),
+            };
+        }
         c
     }
 
@@ -1113,6 +1134,48 @@ impl Fixture {
 const GATE: &str = "[integrate]\ntest = \"sh check.sh\"\ntimeout_secs = 60\n";
 const CHECK: &str =
     "#!/bin/sh\n# The gate: fails if any graft left a file called broken.\ntest ! -e broken\n";
+
+/// A gate runs with a home of its own, so pnpm would resolve a store the
+/// tree's markers do not name and purge the cloned tree before the test
+/// (ADR 0076). The store the marker names is the one the gate gets.
+#[test]
+fn the_gate_runs_with_the_store_its_dependency_markers_name() {
+    let store = tempfile::tempdir().unwrap();
+    let toml = format!(
+        "[integrate]\ntest = 'test \"$npm_config_store_dir\" = \"{}\"'\nshell = \"sh\"\ntimeout_secs = 60\n",
+        store.path().display()
+    );
+    let marker = format!(
+        "layoutVersion: 5\npackageManager: pnpm@10.18.3\nstoreDir: {}\n",
+        store.path().display()
+    );
+    let f = Fixture::new(&toml, &[("web/node_modules/.modules.yaml", &marker)]);
+    let a = f.new_graft("a");
+    std::fs::write(a.join("change.txt"), "x\n").unwrap();
+    let report = f.ok(&["integrate", "a", "--onto", "land"]);
+    assert!(report.contains("landed   a → land"), "{report}");
+}
+
+/// A gate has no terminal either: when the store is not on this machine,
+/// pnpm is allowed the reinstall it would otherwise abort on.
+#[test]
+fn the_gate_lets_pnpm_reinstall_where_no_one_can_be_asked() {
+    let toml = "[integrate]\ntest = 'test \"$CI\" = \"1\"'\nshell = \"sh\"\ntimeout_secs = 60\n";
+    // A CI runner sets `CI` itself, which is exactly the "already said yes"
+    // case: clear it so this tests what graft adds.
+    let f = Fixture::with_env(
+        toml,
+        &[(
+            "web/node_modules/.modules.yaml",
+            "storeDir: /nonexistent/pnpm/store/v10\n",
+        )],
+        &[("CI", None)],
+    );
+    let a = f.new_graft("a");
+    std::fs::write(a.join("change.txt"), "x\n").unwrap();
+    let report = f.ok(&["integrate", "a", "--onto", "land"]);
+    assert!(report.contains("landed   a → land"), "{report}");
+}
 
 #[test]
 fn non_overlapping_grafts_integrate_unattended() {

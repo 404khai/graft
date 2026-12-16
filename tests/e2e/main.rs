@@ -10,6 +10,7 @@ mod adopt;
 mod base_ref;
 mod blueprints;
 mod cli;
+mod deps;
 mod doctor;
 mod exec;
 mod fsck;
