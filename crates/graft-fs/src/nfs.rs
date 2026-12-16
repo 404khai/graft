@@ -142,26 +142,58 @@ pub(crate) struct NfsFs {
     writers: Mutex<NfsHandles>,
 }
 
+/// A write handle a procedure is using (ADR 0067). While it is held the
+/// idle sweeper cannot take the handle, so the write it is landing is never
+/// closed out from under it.
+struct Writer<'a> {
+    fs: &'a NfsFs,
+    ino: Ino,
+    fh: u64,
+}
+
+impl Writer<'_> {
+    fn fh(&self) -> u64 {
+        self.fh
+    }
+}
+
+impl Drop for Writer<'_> {
+    fn drop(&mut self) {
+        self.fs
+            .writers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .end(self.ino);
+    }
+}
+
 impl NfsFs {
-    /// The open write handle of `ino`, opening one if needed. `truncate`
-    /// opens a file that has none already empty, without copying its
-    /// contents up first (they are about to be discarded).
-    fn writer(&self, ino: Ino, truncate: bool) -> Result<u64, Errno> {
+    /// The open write handle of `ino`, opening one if needed, held in use
+    /// until the guard drops: a journal sync in between must not release it
+    /// (ADR 0067). `truncate` opens a file that has none already empty,
+    /// without copying its contents up first (they are about to be
+    /// discarded).
+    fn writer(&self, ino: Ino, truncate: bool) -> Result<Writer<'_>, Errno> {
         let mut writers = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(fh) = writers.use_now(ino) {
-            return Ok(fh);
-        }
-        let fh = self.view.open(
-            ino,
-            OpenMode {
-                write: true,
-                truncate,
-            },
-        )?;
-        // The lock is held across the open, so the table cannot have gained
-        // a handle for `ino` meanwhile, and there is none to hand back.
-        debug_assert!(writers.track(ino, fh).is_none());
-        Ok(fh)
+        let fh = if let Some(fh) = writers.begin(ino) {
+            fh
+        } else {
+            let fh = self.view.open(
+                ino,
+                OpenMode {
+                    write: true,
+                    truncate,
+                },
+            )?;
+            // The lock is held across the open, so the table cannot have
+            // gained a handle for `ino` meanwhile, and there is none to hand
+            // back.
+            debug_assert!(writers.track(ino, fh).is_none());
+            debug_assert_eq!(writers.begin(ino), Some(fh));
+            fh
+        };
+        drop(writers);
+        Ok(Writer { fs: self, ino, fh })
     }
 
     /// Keeps the handle `fh` opened by CREATE as the inode's write handle,
@@ -264,9 +296,11 @@ impl NFSFileSystem for NfsFs {
             // write does: a truncate and the writes after it (how clients
             // overwrite a file) are journaled once, when the file goes
             // idle, like open(O_TRUNC), write and close on FUSE.
-            if set.size.is_some() && self.view.getattr(id)?.kind == NodeKind::File {
-                self.writer(id, set.size == Some(0))?;
-            }
+            let _writer = if set.size.is_some() && self.view.getattr(id)?.kind == NodeKind::File {
+                Some(self.writer(id, set.size == Some(0))?)
+            } else {
+                None
+            };
             self.view.setattr(id, set).map(|a| fattr(&a))
         })
         .map_err(status)
@@ -289,8 +323,8 @@ impl NFSFileSystem for NfsFs {
 
     async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
         blocking("write", || {
-            let fh = self.writer(id, false)?;
-            self.view.write(fh, offset, data)?;
+            let writer = self.writer(id, false)?;
+            self.view.write(writer.fh(), offset, data)?;
             self.view.getattr(id).map(|a| fattr(&a))
         })
         .map_err(status)
@@ -840,6 +874,31 @@ mod tests {
             "the file's change must be in the delta"
         );
         view.release(extra).unwrap();
+    }
+
+    /// ADR 0067: a journal sync — what `graft diff`, `graft status` and
+    /// Integrate run — releases every idle write handle. It used to take one
+    /// a write procedure had just picked up, so the write failed with
+    /// `EBADF` and the file never reached the delta at all: the
+    /// 400-against-401 of the NFS conformance suite. A handle a procedure is
+    /// using is out of the sweeper's reach.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_journal_sync_does_not_take_a_write_that_is_landing() {
+        let (_tmp, view, fs) = graft();
+        let ino = fs.lookup(ROOT_INO, &name("README.md")).await.unwrap();
+        // The write procedure picks its handle up, a sync runs, and only
+        // then do the bytes land.
+        let writer = fs.writer(ino, false).unwrap();
+        fs.release_idle(std::time::Duration::ZERO).unwrap();
+        view.write(writer.fh(), 0, b"payload")
+            .expect("a sync closed the handle the write is using");
+        drop(writer);
+        fs.release_idle(std::time::Duration::ZERO).unwrap();
+        assert_eq!(
+            journaled(&view, "README.md").as_deref(),
+            Some(&b"payload"[..]),
+            "the write must be in the delta"
+        );
     }
 
     /// Two handles for one inode are never tracked: the second is closed

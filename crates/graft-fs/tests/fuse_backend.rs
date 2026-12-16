@@ -441,6 +441,24 @@ fn kept_page_cache_never_hides_a_write() {
 /// its close arrives, so the kernel may not acknowledge a write before the
 /// daemon has its bytes: with `FUSE_WRITEBACK_CACHE` a close could journal a
 /// file whose data was still on its way, and the delta kept the old bytes.
+/// The writers check from the shared conformance suite, repeated with other
+/// shapes in one run: the lost writes it covers (ADR 0061, ADR 0067) were
+/// timing-dependent, so one pass was a coin toss rather than a test.
+#[test]
+fn concurrent_writers_hold_over_repetition() {
+    require_fuse();
+    let tmp = tempfile::tempdir().unwrap();
+    let fixture = Fixture::new_in(tmp.path());
+    let backend = backend_in(tmp.path());
+    for (round, (threads, files)) in [(8, 50), (16, 25), (4, 100), (12, 34), (8, 50)]
+        .into_iter()
+        .enumerate()
+    {
+        let name = format!("conc-{round}");
+        conformance::concurrent_writers_with(&backend, &fixture, &name, threads, files);
+    }
+}
+
 #[test]
 fn closing_a_file_journals_every_byte() {
     const WRITERS: usize = 8;
