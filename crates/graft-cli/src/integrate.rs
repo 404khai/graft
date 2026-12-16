@@ -2264,35 +2264,11 @@ fn publish(
 /// The paths of `dir`'s changes, staged or not, and with `untracked` its
 /// untracked files too.
 fn dirty_paths(dir: &Path, untracked: bool) -> anyhow::Result<Vec<PathBuf>> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args([
-            "status",
-            "--porcelain",
-            "-z",
-            if untracked {
-                "--untracked-files=all"
-            } else {
-                "--untracked-files=no"
-            },
-            "--no-renames",
-        ])
-        .output()
-        .context("running git status")?;
-    if !out.status.success() {
-        bail!(
-            "git status failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        );
-    }
-    // Porcelain -z: `XY <path>` records, NUL-terminated.
-    Ok(out
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|r| r.len() > 3)
-        .map(|r| PathBuf::from(OsStr::from_bytes(&r[3..])))
-        .collect())
+    // Answered from the index and stat data in process: `git status
+    // --porcelain` spawns a process and walks the same tree, which the
+    // landing pays on every call under `--update-checkout` whether the tree
+    // turns out clean or not.
+    Ok(graft_root::Repo::discover(dir)?.dirty_paths(untracked)?)
 }
 
 /// The paths landing `new` on `head` would write in Root: `dir` is a
