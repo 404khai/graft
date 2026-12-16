@@ -257,6 +257,7 @@ fn logged_denials(tag: &str, took: std::time::Duration) -> Vec<String> {
         let debug = std::env::var_os("GRAFT_DENIAL_LOG_DEBUG").is_some();
         for pause_ms in [300, 700, 1000] {
             std::thread::sleep(std::time::Duration::from_millis(pause_ms));
+            let asked = std::time::Instant::now();
             let out = Command::new("/usr/bin/log")
                 .args(["show", "--style", "ndjson", "--last"])
                 .arg(format!("{secs}s"))
@@ -273,7 +274,8 @@ fn logged_denials(tag: &str, took: std::time::Duration) -> Vec<String> {
                         #[allow(clippy::print_stderr)] // a rate probe's evidence
                         {
                             eprintln!(
-                                "denial-debug tag={tag} window={secs}s pause={pause_ms}ms bytes={} matches={}",
+                                "denial-debug tag={tag} window={secs}s pause={pause_ms}ms asked={:?} bytes={} matches={}",
+                                asked.elapsed(),
                                 text.len(),
                                 denied.len()
                             );

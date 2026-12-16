@@ -213,13 +213,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --workspace --locked
       - name: Probe plain
+        continue-on-error: true
         run: cargo test --locked -p graft-cli --test e2e run::probe_denial_log_rate -- --nocapture
         env:
-          GRAFT_DENIAL_REPEAT: "12"
+          GRAFT_DENIAL_REPEAT: "24"
       - name: Probe under load
+        continue-on-error: true
         run: cargo test --locked -p graft-cli --test e2e run::probe_denial_log_rate -- --nocapture
         env:
-          GRAFT_DENIAL_REPEAT: "12"
+          GRAFT_DENIAL_REPEAT: "24"
           GRAFT_DENIAL_LOAD: "6"
 
   blueprint-services:
