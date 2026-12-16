@@ -246,6 +246,12 @@ fn inspect(args: &Args, env: &Environment) -> (Report, bool) {
     }
 
     out.row("fuse", "fuse", describe(&graft_fs::fuse_availability()));
+    let backing = if graft_fs::backing_enabled() {
+        "root's working tree, when the file hashes to its blob (GRAFT_FS_BACKING=off disables)"
+    } else {
+        "off (GRAFT_FS_BACKING): every file comes from the object store"
+    };
+    out.row("backing", "graft reads", backing);
     out.row(
         "nfs_client",
         "nfs client",

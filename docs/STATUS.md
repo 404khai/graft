@@ -104,6 +104,22 @@ and `graft init` there reports the existing Root. Tests:
 `registering_a_worktree_finds_the_root_it_belongs_to` (Andre/CAPY-1 report,
 items 7 and 8).
 
+Prune safety (GRAF-26, GRAF-29, ADR 0060): a graft that is not already pruned
+is refused when its working tree holds work in no commit, whatever its state.
+A landed graft is measured against the commit it landed, so the ordinary
+`land`/`integrate` → `prune` flow needs no flag while edits left in its stale
+tree are named; an adopted graft names what forgetting would drop and leaves
+its files; a virtual graft is measured from the landed commit rather than its
+base. `--discard` is the visible alias of `--force` that throws the work away.
+Tests: `prune_refuses_uncommitted_edits_in_a_landed_graft`,
+`prune_prunes_a_landed_graft_that_holds_only_what_landed`,
+`prune_refuses_commits_made_in_a_landed_graft`,
+`prune_after_reopen_is_refused_until_it_lands_again`,
+`prune_refuses_edits_left_in_a_landed_grafts_tree` (graft land),
+`prune_refuses_to_forget_an_adopted_tree_with_unlanded_work`,
+`prune_refuses_to_forget_a_landed_adopted_tree_with_later_work`,
+`prune_refuses_writes_made_to_a_landed_graft` (virtual).
+
 ## Phase 0 — Foundation
 
 Status: done (#1)
@@ -235,6 +251,8 @@ Status: deferred by the owner (2026-11-06). The owner chose to move on to Phase 
 - Reproducible macOS results: the GitHub runner VM cannot reproduce timings within ±10%; this needs a dedicated Mac.
 
 Progress so far, as stacked PRs. Done: in-graft workloads and the worktree gate (#12, ADR 0010). Profiling: `GRAFT_LOG=graft::timing=debug graft new` logs each step, `scripts/profile-graft-new.sh` compares them with `git worktree add` and `npm ci`, and the `Profile` workflow runs it on the bench runners (`test/profile-graft-new`).
+
+Done: the lazy backend's read and write paths (ADR 0059, `perf/lazy-read-through-root`). A lower file is now served from Root's working tree once it hashes to the base commit's blob, so reads cost no decompression and share Root's page cache; the FUSE mount negotiates `readdirplus` (adaptive), `ATOMIC_O_TRUNC`, `PARALLEL_DIROPS`, `CACHE_SYMLINKS`, `ASYNC_DIO`, `clone_fd` and a worker per core, and answers `listxattr`/`getxattr` with `ENOTSUP` so `ls -l` stops asking per file. On the medium fixture on ext4 (`bench/results/linux-x86_64-ext4-lazy/`, 2 runs), against the Phase 8 baseline: `rg` 1 140 ms → 309 ms, `ls -R` 1 330 ms → 322 ms, `find` 165 ms → 118 ms, cold build 3.86 s → 1.91 s, 1 GiB write 6.78 s → 3.06 s, and a real `cargo build --release` of graft itself 118.5 s against 110.3 s for a worktree. Writes barely moved (9.0–12.8 s for 10 000 small files against 234–247 ms: each file is still two transactions and two FUSE requests), and the lazy backend still loses every metadata-heavy workload by 1.3–5.8×. Create is 25 ms and 1.8 MiB against 1 385 ms and ≈135 MiB for a worktree. `graft doctor` now reports whether reads come from Root's working tree.
 
 Baseline before any optimisation (`bench/results/`; first recorded from Actions run 42005356393, now replaced by run 42113580319 on `main` with the prune fix; `gate.md` in each directory). Every gate fails today. The figures below are from 42005356393; with 42113580319 the Linux XFS gate is 31 beats, 12 ties, 14 losses, and the macOS large reflink cells have numbers (5 of 6 runs; one prune still failed after the retries). Profile of the first graft: `bench/results/profiles/` (cloning the freshly built layer is the cold loss on XFS). Done: parallel layer cloning (#16, ADR 0011): a warm graft now creates faster than a worktree on XFS and ext4; the cold graft on XFS still loses by about 10% (cloning a just-built layer). Tried and rejected: flushing the layer first, or cloning it into the cache instead (#17, see the profile notes). Done: a cache tree in every graft's index (#19, ADR 0012): `git status`, `git diff` and `git commit` now match or beat worktrees on XFS, and `git status`/`git diff` on ext4. Done: copying without reflinks (ADR 0056): files are created a whole directory at a time per worker, their index stats come from the descriptors the copy used (no second pass over the tree), and one `copy_file_range` per file replaces two plus a `fchmod`. At 100 000 files `graft new` on ext4 takes 1.6 s instead of 2.6 s (16 MB of tiny files) and 2.4 s instead of 4.3 s (925 MB), 1 405 282 syscalls become 905 336, and reflink creates fell 63–68 % on XFS (`bench/results/linux-x86_64-ext4-copy-path/`). The copy still duplicates the tree, so a graft on ext4 stays as heavy on disk as a worktree.
 

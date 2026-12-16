@@ -142,6 +142,57 @@ fn reads_lazily() {
 }
 
 #[test]
+fn serves_the_base_commit_not_a_changed_root_file() {
+    let (_tmp, f) = rich_fixture();
+    let view = view_of(&f, Vec::new());
+    let path = Path::new("README.md");
+    let readme = view.resolve(path).unwrap();
+    let base = view.read(readme.ino, 0, u32::MAX).unwrap();
+    let size = view.getattr(readme.ino).unwrap().size;
+    assert_eq!(size, base.len() as u64);
+
+    // Root's own file changes under the graft: in size, then again in
+    // content while keeping the size. Both bytes and `stat` must keep
+    // answering with the base commit's file.
+    std::fs::write(f.dir.path().join(path), b"changed\n").unwrap();
+    let readme = view.resolve(path).unwrap();
+    assert_eq!(view.read(readme.ino, 0, u32::MAX).unwrap(), base);
+    assert_eq!(view.getattr(readme.ino).unwrap().size, size);
+
+    let same_size = vec![b'x'; base.len()];
+    std::fs::write(f.dir.path().join(path), &same_size).unwrap();
+    let readme = view.resolve(path).unwrap();
+    assert_eq!(view.read(readme.ino, 0, u32::MAX).unwrap(), base);
+    assert_eq!(view.getattr(readme.ino).unwrap().size, size);
+}
+
+#[test]
+fn readdir_plus_agrees_with_lookup_and_getattr() {
+    let (_tmp, f) = rich_fixture();
+    let view = view_of(&f, Vec::new());
+    let mut dirs = vec![ROOT_INO];
+    let mut seen = 0;
+    while let Some(ino) = dirs.pop() {
+        let listed = view.readdir_plus(ino).unwrap();
+        let plain = view.readdir(ino).unwrap();
+        assert_eq!(
+            listed.iter().map(|(e, _)| e.clone()).collect::<Vec<_>>(),
+            plain,
+            "readdirplus must list what readdir lists"
+        );
+        for (entry, attr) in listed {
+            assert_eq!(view.getattr(entry.ino).unwrap(), attr, "{:?}", entry.name);
+            assert_eq!(view.lookup(ino, &entry.name).unwrap(), attr);
+            if entry.kind == NodeKind::Directory {
+                dirs.push(entry.ino);
+            }
+            seen += 1;
+        }
+    }
+    assert!(seen > 5, "the fixture lists {seen} entries");
+}
+
+#[test]
 fn reports_errors_as_errno() {
     let (_tmp, f) = rich_fixture();
     let view = view_of(&f, Vec::new());

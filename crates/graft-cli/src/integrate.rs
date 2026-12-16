@@ -75,10 +75,83 @@ pub(crate) struct IntegrateArgs {
     /// A task description for the resolver hook.
     #[arg(long, value_name = "FILE")]
     task: Option<PathBuf>,
+    /// Commit in Root and stop there: `graft land --no-push` for the branch
+    /// Root has checked out.
+    #[arg(long)]
+    commit: bool,
+    /// Commit in Root and push it to the branch's upstream: the same as
+    /// `graft land`.
+    #[arg(long)]
+    push: bool,
     /// Print JSON: `{"results": [{graft, target, state, code, commit, commits, commit_count,
-    /// output}], "gated": bool, "radar": [overlaps involving them]}`.
+    /// checkout, output}], "gated": bool, "radar": [overlaps involving them]}`.
     #[arg(long)]
     json: bool,
+}
+
+impl IntegrateArgs {
+    /// The call `graft land` makes (ADR 0058): onto the branch Root has
+    /// checked out, fast-forwarding it, asking for JSON back.
+    pub(crate) fn landing(names: Vec<String>, target: &str, args: &crate::land::LandArgs) -> Self {
+        Self {
+            names,
+            onto: Some(target.to_owned()),
+            create_branch: false,
+            test: None,
+            message: args.message(),
+            squash: args.squash(),
+            dry_run: args.dry_run(),
+            prune: args.prune(),
+            update_checkout: true,
+            allow_dirty: args.allow_dirty(),
+            task: None,
+            commit: false,
+            push: false,
+            json: true,
+        }
+    }
+
+    /// Whether this call asks for `graft land` instead: `--commit` lands
+    /// without pushing, `--push` lands and pushes.
+    pub(crate) fn lands(&self) -> bool {
+        self.commit || self.push
+    }
+
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    pub(crate) fn onto(&self) -> Option<&str> {
+        self.onto.as_deref()
+    }
+
+    pub(crate) fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    pub(crate) fn squash(&self) -> bool {
+        self.squash
+    }
+
+    pub(crate) fn push(&self) -> bool {
+        self.push
+    }
+
+    pub(crate) fn prune(&self) -> bool {
+        self.prune
+    }
+
+    pub(crate) fn allow_dirty(&self) -> bool {
+        self.allow_dirty
+    }
+
+    pub(crate) fn dry_run(&self) -> bool {
+        self.dry_run
+    }
+
+    pub(crate) fn json(&self) -> bool {
+        self.json
+    }
 }
 
 /// Arguments for `graft queue`.
@@ -1109,6 +1182,8 @@ struct Outcome {
     /// What it resolved on the way in: delete/modify conflicts and dropped
     /// sidecars, shown even when it landed.
     notes: Vec<String>,
+    /// What Root's checkout holds after the landing (ADR 0058).
+    checkout: Option<CheckoutState>,
 }
 
 impl Outcome {
@@ -1150,6 +1225,7 @@ impl Outcome {
             ungated: false,
             code: None,
             notes: Vec::new(),
+            checkout: None,
         }
     }
 
@@ -1182,6 +1258,7 @@ impl Outcome {
             ungated: spec.test.is_none(),
             code: None,
             notes: Vec::new(),
+            checkout: None,
         }
     }
 }
@@ -1994,9 +2071,14 @@ fn attempt(
         if spec.mode == IntegrateMode::Push {
             publish(ctx, &spec, &entry.target, record, &msg_path, &mut log)?;
         }
+        // What Root's checkout holds now, so `landed` never stands alone
+        // (ADR 0058).
+        let landed = landing_paths(&dir, head.as_str(), &new)?;
+        let checkout = checkout_state(&ctx.located.record.path, &new, &landed)?;
         let mut outcome = Outcome::passed(IntegrationState::Landed, log.clone(), Some(new), &spec);
         outcome.commits = commits;
         outcome.notes = notes_of(&log);
+        outcome.checkout = Some(checkout);
         Ok(outcome)
     })(&mut scratch);
     // Reuse only a checkout that holds exactly what just landed on the
@@ -2163,6 +2245,108 @@ fn landing_paths(dir: &Path, head: &str, new: &str) -> anyhow::Result<Vec<PathBu
         .split(|b| *b == 0)
         .filter(|p| !p.is_empty())
         .map(|p| PathBuf::from(OsStr::from_bytes(p)))
+        .collect())
+}
+
+/// What Root's checkout holds for a landing, which a `landed` line alone
+/// cannot say (ADR 0058).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CheckoutState {
+    /// Root's HEAD is the landed commit, whose paths are unmodified.
+    Current,
+    /// Root's HEAD is another commit: the landing moved a ref, not the
+    /// checkout.
+    NotUpdated,
+    /// The landed paths are staged or modified in Root, so they are in no
+    /// commit: `git log` shows the old head and a push sends nothing.
+    Uncommitted(Vec<PathBuf>),
+}
+
+impl CheckoutState {
+    /// The name it carries in `--json`.
+    pub(crate) fn as_str(&self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::NotUpdated => "not_updated",
+            Self::Uncommitted(_) => "uncommitted",
+        }
+    }
+
+    /// What to tell the operator, for a landing of `commit` on `branch`
+    /// that did not reach Root's checkout; `None` when it did.
+    pub(crate) fn warning(
+        &self,
+        root: &Path,
+        branch: &str,
+        commit: Option<&str>,
+    ) -> Option<String> {
+        let short = commit.map_or_else(String::new, |c| c[..12.min(c.len())].to_owned());
+        match self {
+            Self::Current => None,
+            Self::Uncommitted(paths) => {
+                let listed: Vec<String> =
+                    paths.iter().map(|p| format!("  {}", p.display())).collect();
+                Some(format!(
+                    "Root holds this landing's changes staged but uncommitted in {}:\n{}\n\
+                     They are in no commit, so `git log` shows the old head and `git push` sends \
+                     nothing. `graft land` commits them; otherwise run `git -C {} commit`.",
+                    root.display(),
+                    listed.join("\n"),
+                    root.display()
+                ))
+            }
+            Self::NotUpdated => Some(format!(
+                "the landing moved {branch} to {short}, but Root's checkout did not follow it; \
+                 catch the checkout up with `git -C {} merge --ff-only {short}`",
+                root.display()
+            )),
+        }
+    }
+}
+
+/// What Root's checkout holds for landing `commit`, whose paths are
+/// `paths` (ADR 0058).
+pub(crate) fn checkout_state(
+    root: &Path,
+    commit: &str,
+    paths: &[PathBuf],
+) -> anyhow::Result<CheckoutState> {
+    let uncommitted = modified_paths(root, paths)?;
+    let head = git(root, &["rev-parse", "HEAD"]).unwrap_or_default();
+    Ok(match (head == commit, uncommitted.is_empty()) {
+        (true, true) => CheckoutState::Current,
+        (true | false, false) => CheckoutState::Uncommitted(uncommitted),
+        (false, true) => CheckoutState::NotUpdated,
+    })
+}
+
+/// The paths of `paths` that `dir` has staged, modified or untracked.
+fn modified_paths(dir: &Path, paths: &[PathBuf]) -> anyhow::Result<Vec<PathBuf>> {
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("-C").arg(dir).args([
+        "status",
+        "--porcelain",
+        "-z",
+        "--no-renames",
+        "--untracked-files=all",
+        "--",
+    ]);
+    cmd.args(paths);
+    let out = cmd.output().context("running git status")?;
+    if !out.status.success() {
+        bail!(
+            "git status failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|r| r.len() > 3)
+        .map(|r| PathBuf::from(OsStr::from_bytes(&r[3..])))
         .collect())
 }
 
@@ -2380,6 +2564,22 @@ fn finish(
     }
 }
 
+/// A landing that did not reach Root's checkout says so, here and in the
+/// queue record, so `landed` never reads as "pushed" (ADR 0058).
+fn note_checkout(ctx: &Ctx, entry: &Integration, outcome: &mut Outcome, out: &mut Output) {
+    let Some(line) = outcome.checkout.as_ref().and_then(|state| {
+        state.warning(
+            &ctx.located.record.path,
+            &entry.target,
+            outcome.commit.as_deref(),
+        )
+    }) else {
+        return;
+    };
+    out.warnings.push(line.clone());
+    let _ = writeln!(outcome.output, "{line}");
+}
+
 /// Processes the queue in order, holding `integrate.lock`.
 fn process(
     ctx: &mut Ctx,
@@ -2422,6 +2622,8 @@ fn process(
             ),
             None => Outcome::stop(IntegrationState::Failed, "the graft no longer exists"),
         };
+        let mut outcome = outcome;
+        note_checkout(ctx, &entry, &mut outcome, out);
         ctx.located.store.set_integration(
             entry.id,
             outcome.state,
@@ -2437,6 +2639,7 @@ fn process(
             "commit": outcome.commit,
             "commits": outcome.commits,
             "commit_count": outcome.commits.len(),
+            "checkout": outcome.checkout.as_ref().map(CheckoutState::as_str),
             "output": outcome.output.trim_end(),
         }));
         let short = outcome.commit.as_deref().map_or("", |c| &c[..12]);
@@ -2686,7 +2889,11 @@ fn prune(ctx: &mut Ctx, args: &QueueArgs, all: &[Integration]) -> anyhow::Result
 }
 
 /// The files `range` changed in Root (paths relative to the top level).
-fn changed_in_root(root: &Path, from: &CommitId, to: &CommitId) -> anyhow::Result<Vec<PathBuf>> {
+pub(crate) fn changed_in_root(
+    root: &Path,
+    from: &CommitId,
+    to: &CommitId,
+) -> anyhow::Result<Vec<PathBuf>> {
     let out = Command::new("git")
         .arg("-C")
         .arg(root)
