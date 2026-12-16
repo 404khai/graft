@@ -500,7 +500,7 @@ impl GraftView {
     /// errors.
     pub fn dir_entry_plus(&self, fh: u64, i: usize) -> Result<(DirEntry, Attr), Errno> {
         let listing = self.listing(fh)?;
-        Ok((Self::entry_at(&listing, i)?, self.attr_of(&listing, i)?))
+        self.entry_and_attr(&listing, i)
     }
 
     /// Reads through handle `fh`. A file another handle has open for

@@ -181,6 +181,37 @@ fn assert_replays(env: &Env, v: &GraftView) {
     assert_eq!(Delta::replay(&log, v.lower()), stored, "replay differs");
 }
 
+/// A listing is a snapshot of names, not of contents: the attributes a
+/// `readdirplus` reply carries are the ones the files have when the reply is
+/// made (KHA-9). A build tool creates an object file empty and writes it
+/// through the same mount, and a kernel told size 0 holds that answer for
+/// its whole attribute timeout, so the linker sees an empty file.
+#[test]
+fn a_listing_answers_the_sizes_the_files_have_now() {
+    let env = Env::new();
+    let v = env.view();
+    v.mkdir(ROOT_INO, OsStr::new("deps"), 0o755, 0o022).unwrap();
+    let deps = dir_of(&v, "deps");
+    // Created empty, as `rustc` creates an object file before writing it.
+    let (_, fh) = v.create(deps, OsStr::new("c.o"), 0o644, 0o022).unwrap();
+    v.release(fh).unwrap();
+    // The listing is taken while the file is still empty.
+    let listing = v.opendir(deps).unwrap();
+    let body = vec![0x5au8; 4 << 20];
+    let fh = v.open(ino(&v, "deps/c.o"), W).unwrap();
+    v.write(fh, 0, &body).unwrap();
+    v.release(fh).unwrap();
+    assert_eq!(v.getattr(ino(&v, "deps/c.o")).unwrap().size, 4 << 20);
+    let (entry, attr) = v.dir_entry_plus(listing, 0).unwrap();
+    assert_eq!(entry.name, "c.o");
+    assert_eq!(
+        attr.size,
+        u64::try_from(body.len()).unwrap(),
+        "a listing must not answer with the size the file had when it opened"
+    );
+    v.releasedir(listing);
+}
+
 #[test]
 fn creates_writes_and_journals_files() {
     let env = Env::new();
