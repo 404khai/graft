@@ -238,6 +238,72 @@ fn a_successful_run_warns_about_refused_writes() {
     assert!(stderr.contains("--write PATH"), "{stderr}");
 }
 
+/// Probe (KHA-7): with the log caught up before a run is called
+/// denial-free, does every refused write get named, and what does a run that
+/// refuses nothing cost? `GRAFT_DENIAL_REPEAT` sets the refused writes,
+/// `GRAFT_DENIAL_QUIET` the silent runs and `GRAFT_DENIAL_LOAD` busy children.
+#[cfg(target_os = "macos")]
+#[allow(clippy::print_stdout)] // a rate probe: its output is the evidence
+#[test]
+fn probe_after_the_settle() {
+    let env = |name: &str, or: usize| {
+        std::env::var(name)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(or)
+    };
+    let repeat = env("GRAFT_DENIAL_REPEAT", 12);
+    let quiet = env("GRAFT_DENIAL_QUIET", 6);
+    let load = env("GRAFT_DENIAL_LOAD", 0);
+    let f = Fixture::new();
+    f.new_graft("a");
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+    for i in 0..quiet {
+        let started = std::time::Instant::now();
+        f.graft()
+            .args(["run", "a", "--", "true"])
+            .assert()
+            .success();
+        println!("quiet-probe {i}: run={:?}", started.elapsed());
+    }
+    let mut spinners: Vec<std::process::Child> = (0..load)
+        .map(|_| {
+            std::process::Command::new("yes")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        })
+        .collect();
+    let pid = std::process::id();
+    let mut unnamed = 0;
+    for i in 0..repeat {
+        let escape = home.join(format!("graft-run-settled-{pid}-{i}"));
+        let _cleanup = Cleanup(escape.clone());
+        let started = std::time::Instant::now();
+        let out = f
+            .graft()
+            .args(["run", "a", "--", "sh", "-c"])
+            .arg(format!("echo x > {}; exit 0", sh_quote(&escape)))
+            .output()
+            .unwrap();
+        let took = started.elapsed();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        let named = stderr.contains("the sandbox refused");
+        println!("denied-probe {i}: named={named} run={took:?}\n{stderr}");
+        if !named {
+            unnamed += 1;
+        }
+    }
+    for c in &mut spinners {
+        let _ = c.kill();
+        let _ = c.wait();
+    }
+    assert_eq!(
+        unnamed, 0,
+        "{unnamed} of {repeat} refused writes went unnamed"
+    );
+}
+
 /// `--write` and `--dev-caches` widen one run only; `$HOME` stays read-only.
 #[test]
 fn write_and_dev_caches_widen_one_run() {

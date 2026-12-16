@@ -200,6 +200,38 @@ jobs:
       - name: graft doctor
         run: cargo run --locked -q -p graft-cli -- doctor
 
+  denial-probe:
+    # Temporary (KHA-7): the denials the settle fix names, and what a run
+    # that refuses nothing costs, on macOS. Never gates a merge.
+    name: denial log settle probe (macos-latest)
+    if: ${{ github.head_ref == 'test/denial-log-settle-probe' }}
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --workspace --locked
+      - name: Probe after the settle
+        continue-on-error: true
+        run: cargo test --locked -p graft-cli --test e2e run::probe_after_the_settle -- --nocapture
+        env:
+          GRAFT_DENIAL_REPEAT: "12"
+          GRAFT_DENIAL_QUIET: "6"
+      - name: Probe under load
+        continue-on-error: true
+        run: cargo test --locked -p graft-cli --test e2e run::probe_after_the_settle -- --nocapture
+        env:
+          GRAFT_DENIAL_REPEAT: "12"
+          GRAFT_DENIAL_QUIET: "6"
+          GRAFT_DENIAL_LOAD: "6"
+      - name: The whole suite, with the probe inside it
+        continue-on-error: true
+        run: cargo test --locked -p graft-cli --test e2e -- --nocapture
+        env:
+          GRAFT_DENIAL_REPEAT: "6"
+          GRAFT_DENIAL_QUIET: "0"
+
   blueprint-services:
     name: blueprint services (linux)
     runs-on: ubuntu-latest
