@@ -204,7 +204,7 @@ pub enum StoreError {
 /// Result alias using [`StoreError`].
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
 
-/// What follows "not a git repository: <dir>": the Roots that are registered
+/// What follows `not a git repository: <dir>`: the Roots that are registered
 /// elsewhere, so the next step can name one instead of sounding like a fresh
 /// machine.
 fn roots_suffix(roots: &[PathBuf]) -> String {
