@@ -1,9 +1,11 @@
-//! Measuring the disk space a directory tree does not share with anything.
+//! Measuring the disk space a directory tree occupies and does not share
+//! with anything, and when it was last written.
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::sys;
 
@@ -20,6 +22,30 @@ fn allocated(meta: &std::fs::Metadata) -> u64 {
     }
 }
 
+/// One walk's measurements of a tree.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TreeUsage {
+    /// Allocated bytes of everything under the path, shared blocks included.
+    pub allocated: u64,
+    /// Allocated bytes no other file shares: what removing the tree frees.
+    pub unshared: u64,
+    /// The newest modification time of anything under the path (or of the
+    /// path itself), in milliseconds since the Unix epoch.
+    pub newest_write: Option<i64>,
+}
+
+/// What `path` occupies, what of that is unshared, and when it was last
+/// written, in one walk on several threads: a build tree has hundreds of
+/// thousands of files, each needing its own system call.
+///
+/// # Errors
+///
+/// If any entry cannot be read.
+pub fn tree_usage(path: &Path) -> io::Result<TreeUsage> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    tree_usage_with(path, threads)
+}
+
 /// Bytes of disk used by `path` and everything under it that are not shared
 /// with any other file: data blocks a reflink still shares do not count.
 ///
@@ -29,29 +55,47 @@ fn allocated(meta: &std::fs::Metadata) -> u64 {
 /// blocks. Directories and symlinks count their allocated size. Symlinks
 /// are never followed.
 ///
-/// Directories are walked on several threads: a build tree has hundreds of
-/// thousands of files, each needing its own system call.
-///
 /// # Errors
 ///
 /// If any entry cannot be read.
 pub fn unshared_bytes(path: &Path) -> io::Result<u64> {
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
-    unshared_bytes_with(path, threads)
+    Ok(tree_usage(path)?.unshared)
 }
 
-/// One entry's own bytes, and whether it is a directory to descend into.
-fn own_bytes(path: &Path) -> io::Result<(u64, bool)> {
+/// One entry's measurements, and whether it is a directory to descend into.
+struct Own {
+    /// Allocated bytes.
+    allocated: u64,
+    /// Of those, the bytes no other file shares.
+    unshared: u64,
+    /// Its modification time in milliseconds since the Unix epoch.
+    mtime: Option<i64>,
+    /// Whether to descend into it.
+    is_dir: bool,
+}
+
+/// One entry's own bytes and time, and whether it is a directory to descend
+/// into.
+fn own_bytes(path: &Path) -> io::Result<Own> {
     let meta = std::fs::symlink_metadata(path)?;
-    let own = if meta.is_file() {
-        match sys::unshared_data_bytes(path)? {
-            Some(bytes) => bytes,
-            None => allocated(&meta),
-        }
+    let allocated = allocated(&meta);
+    let unshared = if meta.is_file() {
+        sys::unshared_data_bytes(path)?.unwrap_or(allocated)
     } else {
-        allocated(&meta)
+        allocated
     };
-    Ok((own, meta.is_dir()))
+    Ok(Own {
+        allocated,
+        unshared,
+        mtime: meta.modified().ok().and_then(millis),
+        is_dir: meta.is_dir(),
+    })
+}
+
+/// `time` in milliseconds since the Unix epoch, `None` before it.
+fn millis(time: SystemTime) -> Option<i64> {
+    let since = time.duration_since(UNIX_EPOCH).ok()?;
+    Some(i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// Shared state of a parallel walk.
@@ -59,7 +103,9 @@ struct Walk {
     /// Directories still to list, and how many workers are busy.
     queue: Mutex<(Vec<PathBuf>, usize)>,
     ready: Condvar,
-    total: AtomicU64,
+    allocated: AtomicU64,
+    unshared: AtomicU64,
+    newest: AtomicI64,
     error: Mutex<Option<io::Error>>,
 }
 
@@ -83,19 +129,22 @@ impl Walk {
         }
     }
 
-    /// Lists `dir`: adds its entries' bytes and queues its subdirectories.
+    /// Lists `dir`: adds its entries' bytes and times, queues its
+    /// subdirectories.
     fn list(&self, dir: &Path) -> io::Result<()> {
         let mut found = Vec::new();
-        let mut bytes = 0u64;
         for entry in std::fs::read_dir(dir)? {
             let path = entry?.path();
-            let (own, is_dir) = own_bytes(&path)?;
-            bytes = bytes.saturating_add(own);
-            if is_dir {
+            let own = own_bytes(&path)?;
+            self.allocated.fetch_add(own.allocated, Ordering::Relaxed);
+            self.unshared.fetch_add(own.unshared, Ordering::Relaxed);
+            if let Some(mtime) = own.mtime {
+                self.newest.fetch_max(mtime, Ordering::Relaxed);
+            }
+            if own.is_dir {
                 found.push(path);
             }
         }
-        self.total.fetch_add(bytes, Ordering::Relaxed);
         if !found.is_empty() {
             lock(&self.queue).0.extend(found);
             self.ready.notify_all();
@@ -119,16 +168,23 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// [`unshared_bytes`] on `threads` threads.
-fn unshared_bytes_with(path: &Path, threads: usize) -> io::Result<u64> {
-    let (own, is_dir) = own_bytes(path)?;
-    if !is_dir {
-        return Ok(own);
+/// [`tree_usage`] on `threads` threads.
+fn tree_usage_with(path: &Path, threads: usize) -> io::Result<TreeUsage> {
+    let own = own_bytes(path)?;
+    let mut usage = TreeUsage {
+        allocated: own.allocated,
+        unshared: own.unshared,
+        newest_write: own.mtime,
+    };
+    if !own.is_dir {
+        return Ok(usage);
     }
     let walk = Walk {
         queue: Mutex::new((vec![path.to_path_buf()], 0)),
         ready: Condvar::new(),
-        total: AtomicU64::new(own),
+        allocated: AtomicU64::new(own.allocated),
+        unshared: AtomicU64::new(own.unshared),
+        newest: AtomicI64::new(own.mtime.unwrap_or(i64::MIN)),
         error: Mutex::new(None),
     };
     std::thread::scope(|s| {
@@ -144,7 +200,11 @@ fn unshared_bytes_with(path: &Path, threads: usize) -> io::Result<u64> {
     {
         return Err(e);
     }
-    Ok(walk.total.into_inner())
+    usage.allocated = walk.allocated.into_inner();
+    usage.unshared = walk.unshared.into_inner();
+    let newest = walk.newest.into_inner();
+    usage.newest_write = (newest != i64::MIN).then_some(newest);
+    Ok(usage)
 }
 
 /// Formats a byte count for people: `0 B`, `4.0 KiB`, `1.2 MiB`.
@@ -186,6 +246,44 @@ mod tests {
         assert!(n >= 1 << 20, "{n}");
     }
 
+    #[test]
+    fn allocated_covers_the_whole_tree_and_includes_unshared() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("a"), vec![7u8; 1 << 20]).unwrap();
+        std::fs::write(dir.path().join("sub/b"), vec![7u8; 1 << 20]).unwrap();
+        let usage = tree_usage(dir.path()).unwrap();
+        assert!(usage.allocated >= 2 << 20, "{usage:?}");
+        assert!(usage.unshared <= usage.allocated, "{usage:?}");
+        assert!(usage.unshared >= 2 << 20, "{usage:?}");
+        assert_eq!(usage.unshared, unshared_bytes(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn the_newest_write_is_the_youngest_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("old"), b"x").unwrap();
+        let past = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join("old"))
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+        std::fs::write(dir.path().join("sub/new"), b"x").unwrap();
+        let newest = tree_usage(dir.path()).unwrap().newest_write.unwrap();
+        let now = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap();
+        assert!(newest > 1_600_000_000_000, "{newest}");
+        assert!(now - newest < 60_000, "{newest} vs {now}");
+    }
+
     #[cfg(unix)]
     #[test]
     fn symlinks_are_not_followed() {
@@ -207,20 +305,20 @@ mod tests {
             }
         }
         std::os::unix::fs::symlink("/", dir.path().join("d0/up")).unwrap();
-        let serial = unshared_bytes_with(dir.path(), 1).unwrap();
-        assert!(serial >= 20 * 15 * 5000, "{serial}");
+        let serial = tree_usage_with(dir.path(), 1).unwrap();
+        assert!(serial.allocated >= 20 * 15 * 5000, "{serial:?}");
+        assert_eq!(serial.unshared, serial.allocated);
         for threads in [2, 4, 8, 32] {
-            assert_eq!(
-                unshared_bytes_with(dir.path(), threads).unwrap(),
-                serial,
-                "{threads} threads"
-            );
+            let usage = tree_usage_with(dir.path(), threads).unwrap();
+            assert_eq!(usage.allocated, serial.allocated, "{threads} threads");
+            assert_eq!(usage.unshared, serial.unshared, "{threads} threads");
+            assert_eq!(usage.newest_write, serial.newest_write, "{threads} threads");
         }
     }
 
     #[test]
     fn a_missing_tree_is_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(unshared_bytes_with(&dir.path().join("gone"), 4).is_err());
+        assert!(tree_usage_with(&dir.path().join("gone"), 4).is_err());
     }
 }

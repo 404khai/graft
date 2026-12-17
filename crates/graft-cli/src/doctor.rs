@@ -32,6 +32,10 @@ pub(crate) struct Args {
     /// `--report`.
     #[arg(long, value_name = "FILE")]
     report_to: Option<PathBuf>,
+    /// Skip the space accounting, which walks every Root, graft and layer
+    /// (slow for a large tree).
+    #[arg(long)]
+    no_space: bool,
 }
 
 /// Doctor's findings, as text rows and as JSON fields.
@@ -212,42 +216,20 @@ fn inspect(args: &Args, env: &Environment) -> (Report, bool) {
         report_deps(&mut out, &t.top);
     }
 
+    let repo = target.as_ref().map(|t| t.top.as_path());
     match &env.home {
-        Ok(home) => {
-            report_home(&mut out, home, target.as_ref().map(|t| t.top.as_path()));
-        }
+        Ok(home) => report_home(&mut out, home, repo),
         Err(e) => {
             healthy = false;
             out.row("graft_home", "graft home", format_args!("error: {e}"));
         }
     }
-
-    if let (Ok(home), Some(config)) = (&env.home, &env.config) {
-        let path = home.config_file();
-        let status = match config {
-            Ok(_) if path.is_file() => "loaded".to_owned(),
-            Ok(_) => "not present, using defaults".to_owned(),
-            Err(e) => {
-                healthy = false;
-                format!("error: {e}")
-            }
-        };
-        out.row(
-            "config",
-            "config",
-            format_args!("{} ({status})", path.display()),
-        );
-        if let Ok(c) = config {
-            out.row(
-                "copy_warning",
-                "  copy warn",
-                describe_copy_warning(c.fs.copy_warning),
-            );
-        }
+    if !report_config(&mut out, env) {
+        healthy = false;
     }
 
     let unreadable_target = match &env.home {
-        Ok(home) => report_roots(&mut out, home, target.as_ref().map(|t| t.top.as_path())),
+        Ok(home) => report_registry(&mut out, home, repo, args.no_space),
         Err(_) => false,
     };
     if unreadable_target {
@@ -275,6 +257,34 @@ fn inspect(args: &Args, env: &Environment) -> (Report, bool) {
     (out, healthy)
 }
 
+/// Where config was loaded from, and how `graft new` warns about copies.
+/// Returns whether the config is usable (invalid config is unhealthy).
+fn report_config(out: &mut Report, env: &Environment) -> bool {
+    let (Ok(home), Some(config)) = (&env.home, &env.config) else {
+        return true;
+    };
+    let path = home.config_file();
+    let status = match config {
+        Ok(_) if path.is_file() => "loaded".to_owned(),
+        Ok(_) => "not present, using defaults".to_owned(),
+        Err(e) => format!("error: {e}"),
+    };
+    let ok = config.is_ok();
+    out.row(
+        "config",
+        "config",
+        format_args!("{} ({status})", path.display()),
+    );
+    if let Ok(c) = config {
+        out.row(
+            "copy_warning",
+            "  copy warn",
+            describe_copy_warning(c.fs.copy_warning),
+        );
+    }
+    ok
+}
+
 /// The dependency trees under `top`, each package manager's store and
 /// whether a graft there will keep the tree trusted (ADR 0084).
 fn report_deps(out: &mut Report, top: &Path) {
@@ -282,6 +292,20 @@ fn report_deps(out: &mut Report, top: &Path) {
     out.row("deps", "deps", crate::deps::describe(&trees, top));
     out.fields
         .insert("dependency_trees".to_owned(), crate::deps::json(&trees));
+}
+
+/// Every Root this host knows: its schema state, then what it and its
+/// grafts occupy. Returns whether the Root doctor was asked about cannot be
+/// opened by this build.
+fn report_registry(
+    out: &mut Report,
+    home: &GraftHome,
+    target: Option<&Path>,
+    no_space: bool,
+) -> bool {
+    let unreadable = report_roots(out, home, target);
+    report_space(out, home, no_space);
+    unreadable
 }
 
 /// What every Root's database says about its schema, read without opening
@@ -385,6 +409,38 @@ fn describe_root(root: &graft_store::RootSchema, supported: u32) -> String {
             root.error.as_deref().unwrap_or("unknown error")
         ),
     }
+}
+
+/// What every Root and its grafts occupy, graft by graft, and which of
+/// those bytes pruning a graft would free (ADR 0085).
+fn report_space(out: &mut Report, home: &GraftHome, skip: bool) {
+    if skip {
+        out.row(
+            "space",
+            "space",
+            "not measured (--no-space); `graft ls` shows each graft's disk use",
+        );
+        return;
+    }
+    let roots = match graft_store::inspect_roots(home) {
+        Ok(roots) => roots,
+        Err(e) => {
+            out.row("space", "space", format_args!("error: {e}"));
+            return;
+        }
+    };
+    let now = graft_core::Timestamp::now().as_millis();
+    let mut json = Vec::new();
+    for root in &roots {
+        let space = crate::space::measure(root);
+        let rendered = crate::space::render(root, &space, now);
+        out.text.push_str(&rendered.text);
+        json.push(rendered.json);
+    }
+    if roots.is_empty() {
+        out.row("space", "space", "no Root registered, so no graft data");
+    }
+    out.fields.insert("space".to_owned(), json.into());
 }
 
 fn report_fs(out: &mut Report, key: &str, path: &Path) -> Option<FsType> {

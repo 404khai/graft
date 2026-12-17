@@ -370,6 +370,22 @@ impl Repo {
         Ok(name.map(|n| n.as_bstr().to_string()))
     }
 
+    /// Whether `rev` names a branch: a local branch (`main`, `feature/x`)
+    /// or a remote-tracking one (`origin/main`), rather than a tag or a
+    /// commit. A name already written in full (`refs/heads/x`) is checked
+    /// as given.
+    #[must_use]
+    pub fn names_branch(&self, rev: &str) -> bool {
+        let candidates: Vec<String> = if rev.starts_with("refs/") {
+            vec![rev.to_owned()]
+        } else {
+            vec![format!("refs/heads/{rev}"), format!("refs/remotes/{rev}")]
+        };
+        candidates
+            .iter()
+            .any(|name| self.repo.find_reference(name.as_str()).is_ok())
+    }
+
     /// Resolves a revision (`main`, `HEAD~2`, a commit hash, a tag) to the
     /// commit it names, peeling annotated tags.
     ///

@@ -82,7 +82,7 @@ graft init                # register this repository as a Root
 graft new auth            # a graft checked out at HEAD
 graft adopt ./scratch     # or register a workspace that already exists
 graft exec auth -- git status   # run one command without changing directories
-graft ls                  # name, base, state, changed files, unshared disk
+graft ls                  # name, base, state, changed, unshared disk, branch, last use
 graft status auth         # what changed since the base
 graft diff auth           # as a unified diff; --stat for a summary
 graft diff                # in a graft, its diff; in Root, a summary of every live graft
@@ -412,6 +412,21 @@ default branch (`default_branch: {name, behind, ahead}`), so a stale graft
 is visible without recreating it. An explicitly chosen base is never
 warned about. See
 [ADR 0073](docs/decisions/0073-warn-when-a-grafts-base-is-not-the-default-branch.md).
+
+`graft ls` also names the branch a graft's work lands on and when it was
+last used, so deciding what to prune needs no archaeology: BRANCH is the
+branch a landed graft landed on, else the branch it was cut from, and
+LAST USE is how long ago its newest file was written (the exact instant and
+which source said so are in `--json` as `landing_branch`, `last_used_at`
+and `last_used_source`). Neither column appears when no graft has one.
+
+When space is the question, `graft doctor` accounts for it per Root: what
+Root's working tree and `.git` hold, what Graft's own data holds (delta
+blobs, layers, metadata), and every graft largest first with the bytes it
+occupies, the bytes pruning it frees, and the bytes it shares with Root and
+the layer cache — a graft's unchanged files and its dependency layers are
+not its own to free. See
+[ADR 0085](docs/decisions/0085-listing-names-branch-last-use-and-space.md).
 
 ### Use it from an agent (MCP)
 

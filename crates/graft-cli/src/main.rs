@@ -36,6 +36,7 @@ mod run;
 mod schema_note;
 mod shell;
 mod sidecars;
+mod space;
 mod stats;
 mod telemetry;
 mod timing;
@@ -87,7 +88,7 @@ enum Command {
     /// an agent's copy) as a graft, so status, diff, radar and integrate
     /// work on it where it is.
     Adopt(adopt::AdoptArgs),
-    /// List grafts with their state, changes and disk use.
+    /// List grafts with their state, branch, last use, changes and disk use.
     Ls(grafts::LsArgs),
     /// Print a graft's working-tree path, e.g. `cd "$(graft path auth)"`.
     Path(grafts::PathArgs),
@@ -287,7 +288,8 @@ stay unless `--all` is given. `--dry-run` lists them and removes nothing.",
     Daemon(daemon::Args),
     /// Serve Graft's tools to an agent over MCP (stdio), for this Root.
     Mcp,
-    /// Report platform, filesystem, reflink and FUSE/NFS support.
+    /// Report platform, filesystem, reflink and FUSE/NFS support, and what
+    /// each Root and its grafts occupy.
     Doctor(doctor::Args),
     /// Show what graftd has served: operations, latency, cache, memory.
     Stats(stats::Args),

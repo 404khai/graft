@@ -349,7 +349,8 @@ fn ls_no_disk_skips_measuring() {
     s.run(&["new", "a"]).success();
     let ls = s.stdout(&["ls", "--no-disk"]);
     let row = ls.lines().nth(1).unwrap();
-    assert!(row.trim_end().ends_with(" -"), "{ls}");
+    let cells: Vec<&str> = row.split_whitespace().collect();
+    assert_eq!(cells[4], "-", "DISK is not measured: {ls}");
     let v: serde_json::Value =
         serde_json::from_str(&s.stdout(&["ls", "--json", "--no-disk"])).unwrap();
     assert!(v["grafts"][0]["disk_bytes"].is_null(), "{v}");
@@ -1597,4 +1598,84 @@ fn new_says_how_big_the_working_tree_it_made_is() {
     assert_eq!(json["tree"]["files"], files, "{json}");
     assert_eq!(json["tree"]["bytes"], bytes, "{json}");
     assert_eq!(json["tree"]["symlinks"], 1, "{json}");
+}
+
+#[test]
+fn ls_names_the_branch_a_graft_lands_on_and_when_it_was_last_used() {
+    let s = Setup::new();
+    s.run(&["new", "auth"]).success();
+    let ls = s.stdout(&["ls"]);
+    let header = ls.lines().next().unwrap();
+    assert!(
+        header.contains("BRANCH") && header.contains("LAST USE"),
+        "{ls}"
+    );
+    let row = ls.lines().nth(1).unwrap();
+    assert!(row.contains("main"), "the branch it was cut from: {ls}");
+    assert!(row.contains("just now"), "created a moment ago: {ls}");
+
+    // A write into the graft is what "last used" tracks: the column shows
+    // the age of the newest file, not of the record.
+    let dir = s.path("auth");
+    std::fs::write(dir.join("README.md"), "changed\n").unwrap();
+    let json: serde_json::Value = serde_json::from_str(&s.stdout(&["ls", "--json"])).unwrap();
+    let g = &json["grafts"][0];
+    assert_eq!(g["landing_branch"], "main");
+    assert_eq!(g["landing_branch_source"], "base_ref");
+    assert_eq!(g["last_used_source"], "working tree");
+    let at = g["last_used_at"].as_str().unwrap();
+    assert!(at.ends_with('Z'), "an RFC 3339 instant: {at}");
+    let shown = s.stdout(&["ls"]);
+    assert!(
+        shown.lines().nth(1).unwrap().contains("just now"),
+        "{shown}"
+    );
+}
+
+#[test]
+fn ls_leaves_the_branch_column_out_when_no_graft_has_a_branch() {
+    let s = Setup::new();
+    let sha = git_out(s.repo.path(), &["rev-parse", "HEAD"])
+        .trim()
+        .to_owned();
+    s.run(&["new", "pinned", "--from", &sha]).success();
+    let ls = s.stdout(&["ls"]);
+    let header = ls.lines().next().unwrap();
+    assert!(!header.contains("BRANCH"), "a commit is not a branch: {ls}");
+    assert!(header.contains("LAST USE"), "{ls}");
+    let json: serde_json::Value = serde_json::from_str(&s.stdout(&["ls", "--json"])).unwrap();
+    let g = &json["grafts"][0];
+    assert!(g["landing_branch"].is_null(), "{g}");
+    assert!(g["landing_branch_source"].is_null(), "{g}");
+}
+
+#[test]
+fn ls_names_the_branch_a_landed_graft_landed_on() {
+    let s = Setup::new();
+    git_out(s.repo.path(), &["branch", "land"]);
+    s.run(&["new", "shipped", "--from", "land"]).success();
+    let dir = s.path("shipped");
+    std::fs::write(dir.join("new-file"), "x\n").unwrap();
+    git(&dir, &["add", "-A"]);
+    git(&dir, &["commit", "-qm", "feat: x"]);
+    s.run(&["integrate", "shipped", "--onto", "land"]).success();
+    let json: serde_json::Value = serde_json::from_str(&s.stdout(&["ls", "--json"])).unwrap();
+    let g = &json["grafts"][0];
+    assert_eq!(g["state"], "integrated");
+    assert_eq!(g["landing_branch"], "land");
+    assert_eq!(g["landing_branch_source"], "landed");
+    let ls = s.stdout(&["ls"]);
+    assert!(ls.lines().nth(1).unwrap().contains("land"), "{ls}");
+}
+
+#[test]
+fn ls_without_disk_says_last_use_came_from_the_record() {
+    let s = Setup::new();
+    s.run(&["new", "auth"]).success();
+    let json: serde_json::Value =
+        serde_json::from_str(&s.stdout(&["ls", "--json", "--no-disk"])).unwrap();
+    let g = &json["grafts"][0];
+    assert!(g["disk_bytes"].is_null(), "{g}");
+    assert_eq!(g["last_used_source"], "record", "{g}");
+    assert!(g["last_used_at"].as_str().is_some(), "{g}");
 }

@@ -161,3 +161,67 @@ fn read_database(db: &Path) -> std::result::Result<(u32, Option<PathBuf>), Strin
         .map(path_from_bytes);
     Ok((found, path))
 }
+
+/// One graft, as its Root's database has it, read without opening the Root.
+#[derive(Debug, Clone)]
+pub struct GraftSummary {
+    /// The graft's name.
+    pub name: String,
+    /// Its recorded state (`created`, `live`, `integrated`).
+    pub state: String,
+    /// The backend that materialises it, when the schema records one.
+    pub backend: Option<String>,
+    /// When its record last changed, in milliseconds since the Unix epoch.
+    pub updated_at: Option<i64>,
+}
+
+/// The grafts (not ref grafts, not pruned ones) a Root's database records,
+/// read through a read-only connection so `graft doctor` can account for
+/// their disk without migrating the Root (ADR 0079).
+///
+/// # Errors
+///
+/// The database's error as text; a Root this build cannot read is reported
+/// by [`inspect_roots`] as well, so the caller decides what to say.
+pub fn inspect_grafts(root_dir: &Path) -> std::result::Result<Vec<GraftSummary>, String> {
+    let conn =
+        Connection::open_with_flags(Store::db_path(root_dir), OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(|e| e.to_string())?;
+    conn.busy_timeout(BUSY_TIMEOUT).map_err(|e| e.to_string())?;
+    // `backend` and `kind` arrived in later schemas; an older Root is still
+    // worth accounting for, without them.
+    let full = "SELECT name, state, backend, updated_at FROM grafts \
+                WHERE state <> 'pruned' AND kind <> 'ref' ORDER BY name";
+    let rows = conn
+        .prepare(full)
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(GraftSummary {
+                        name: r.get(0)?,
+                        state: r.get(1)?,
+                        backend: r.get(2)?,
+                        updated_at: r.get(3)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+        .or_else(|_| {
+            let mut stmt = conn.prepare(
+                "SELECT name, state, NULL, updated_at FROM grafts WHERE state <> 'pruned' \
+                 ORDER BY name",
+            )?;
+            stmt.query_map([], |r| {
+                Ok(GraftSummary {
+                    name: r.get(0)?,
+                    state: r.get(1)?,
+                    backend: None,
+                    updated_at: r.get(3)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(rows)
+}
