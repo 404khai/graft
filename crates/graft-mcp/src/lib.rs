@@ -418,9 +418,9 @@ impl ServerHandler for GraftServer {
              overlaps with other agents with graft_radar or by subscribing to graft://radar/<graft>, \
              and land it with graft_integrate. Failed calls return JSON \
              {{code, message, hint, output}}; codes include not_found, invalid_name, \
-             invalid_arguments, confirm_required, layer_build_failed, backend_unsupported, \
-             work_would_be_lost, graft_in_use, checkout_would_fall_behind, command_failed, timed_out \
-             and failed.",
+             invalid_arguments, confirm_required, not_registered, not_a_repository, \
+             layer_build_failed, backend_unsupported, work_would_be_lost, graft_in_use, \
+             checkout_would_fall_behind, command_failed, timed_out and failed.",
             self.cwd.display(),
             env!("CARGO_PKG_VERSION"),
         ))

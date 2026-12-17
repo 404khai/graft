@@ -59,7 +59,7 @@ pub(crate) fn coded(
 }
 
 /// The code of `e`: the first [`Coded`] in its chain, `invalid_name` for
-/// a bad graft name, else `failed`.
+/// a bad graft name, else the code its store refusal carries, else `failed`.
 pub(crate) fn code_of(e: &anyhow::Error) -> &'static str {
     for cause in e.chain() {
         if let Some(c) = cause.downcast_ref::<Coded>() {
@@ -68,28 +68,114 @@ pub(crate) fn code_of(e: &anyhow::Error) -> &'static str {
         if cause.downcast_ref::<InvalidGraftName>().is_some() {
             return "invalid_name";
         }
-        if not_registered(cause) {
-            return "not_registered";
+        if let Some(store) = cause.downcast_ref::<graft_store::StoreError>() {
+            match store {
+                graft_store::StoreError::NotRegistered { .. } => return "not_registered",
+                graft_store::StoreError::NoRepositoryHere { .. } => return "not_a_repository",
+                _ => {}
+            }
         }
     }
     "failed"
 }
 
-fn not_registered(cause: &(dyn std::error::Error + 'static)) -> bool {
-    matches!(
-        cause.downcast_ref::<graft_store::StoreError>(),
-        Some(graft_store::StoreError::NotRegistered { .. })
-    )
+/// The one next step a store refusal implies, worded for the surface this
+/// process serves. The refusal itself states the facts; which command or
+/// tool turns them into a Root, an adopted directory or a created graft is
+/// this layer's to say, because only it knows whether it is `graft` or
+/// `graft mcp` that will be read.
+fn store_hint(store: &graft_store::StoreError) -> Option<String> {
+    match store {
+        graft_store::StoreError::NotRegistered {
+            path,
+            adoptable,
+            shares_history_with,
+        } => Some(not_registered_hint(
+            path,
+            adoptable.as_deref(),
+            shares_history_with.as_deref(),
+        )),
+        graft_store::StoreError::NoRepositoryHere { roots, .. } => Some(no_repository_hint(roots)),
+        _ => None,
+    }
 }
 
-/// The hint of the first [`Coded`] in `e`'s chain.
-fn hint_of(e: &anyhow::Error) -> Option<&str> {
-    if e.chain().any(not_registered) {
-        return Some(suggest("run `graft init`", "call graft_init"));
+/// The step for a repository that is not a Root yet: adopt it where it is
+/// when it reads a Root's objects, else make it a Root of its own, saying
+/// when that Root is a second one for the same project.
+fn not_registered_hint(
+    path: &std::path::Path,
+    adoptable: Option<&std::path::Path>,
+    shares_history_with: Option<&std::path::Path>,
+) -> String {
+    let dir = path.display();
+    if let Some(root) = adoptable {
+        return if is_mcp() {
+            format!(
+                "this checkout reads the Root at {}, so graft_adopt with path: \"{dir}\" registers it there where it is; graft_init would make it a Root of its own instead",
+                root.display()
+            )
+        } else {
+            format!(
+                "this checkout reads the Root at {}, so `graft adopt {dir}` in that Root registers it there where it is; `graft init` here would make it a Root of its own instead",
+                root.display()
+            )
+        };
+    }
+    if let Some(root) = shares_history_with {
+        return if is_mcp() {
+            format!(
+                "call graft_init to register it as its own Root: it shares history with the Root at {}, and a graft of one Root never lands in another",
+                root.display()
+            )
+        } else {
+            format!(
+                "run `graft init` to register it as its own Root: it shares history with the Root at {}, and a graft of one Root never lands in another",
+                root.display()
+            )
+        };
+    }
+    suggest(
+        "run `graft init` to register it as a Root; its files stay where they are",
+        "call graft_init to register it as a Root; its files stay where they are",
+    )
+    .to_owned()
+}
+
+/// The step for a directory in no repository: start from the directory, not
+/// from a Root, unless one is registered elsewhere and can be named.
+fn no_repository_hint(roots: &[std::path::PathBuf]) -> String {
+    if let Some(first) = roots.first() {
+        let first = first.display();
+        return if is_mcp() {
+            format!(
+                "this server runs in a directory that is not a git repository; start graft mcp in {first} instead, or `git init` here and then graft_init"
+            )
+        } else {
+            format!(
+                "graft runs inside a git repository: `cd` into {first} (or pass `--root {first}`), or `git init` here and then `graft init`"
+            )
+        };
+    }
+    suggest(
+        "graft runs inside a git repository: `cd` into your project, or `git init` here and then `graft init`",
+        "graft runs inside a git repository: start graft mcp in the repository, or `git init` here and then call graft_init",
+    )
+    .to_owned()
+}
+
+/// The hint of `e`: a store refusal's next step, else the first [`Coded`]'s.
+fn hint_of(e: &anyhow::Error) -> Option<String> {
+    for cause in e.chain() {
+        if let Some(store) = cause.downcast_ref::<graft_store::StoreError>()
+            && let Some(hint) = store_hint(store)
+        {
+            return Some(hint);
+        }
     }
     e.chain()
         .find_map(|c| c.downcast_ref::<Coded>())
-        .and_then(|c| c.hint.as_deref())
+        .and_then(|c| c.hint.clone())
 }
 
 /// `e`'s message chain without the hint, which is reported on its own.
@@ -103,9 +189,17 @@ fn message_of(e: &anyhow::Error) -> String {
         .join(": ")
 }
 
+/// `e` as the CLI prints it: what is wrong, then the one next step.
+pub(crate) fn text(e: &anyhow::Error) -> String {
+    match hint_of(e) {
+        Some(hint) => format!("{}; {hint}", message_of(e)),
+        None => message_of(e),
+    }
+}
+
 /// The JSON line that reports `e` to `graft mcp`.
 pub(crate) fn error_json(e: &anyhow::Error) -> String {
-    line(code_of(e), &message_of(e), hint_of(e))
+    line(code_of(e), &message_of(e), hint_of(e).as_deref())
 }
 
 fn line(code: &str, message: &str, hint: Option<&str>) -> String {

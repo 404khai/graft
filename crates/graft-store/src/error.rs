@@ -67,11 +67,33 @@ pub enum StoreError {
         found: RootId,
     },
 
-    /// The repository has not been registered with `graft init`.
-    #[error("{} is not registered as a Root; run `graft init` first", path.display())]
+    /// The repository has not been registered as a Root. What it can become
+    /// is not in the message: a registered Root whose object store it reads
+    /// can adopt it where it is, one it only shares history with makes it a
+    /// Root of its own, and the command that does either differs, so
+    /// callers word that step for their own surface.
+    #[error("{} is a git repository but not a Root", path.display())]
     NotRegistered {
         /// The repository's working tree.
         path: PathBuf,
+        /// A registered Root this directory can be adopted into: it reads
+        /// that Root's object store (a worktree of it, or a checkout listing
+        /// it in `objects/info/alternates`).
+        adoptable: Option<PathBuf>,
+        /// A registered Root whose first commit this repository contains:
+        /// an independent Root of the same project, whose grafts can never
+        /// land in it.
+        shares_history_with: Option<PathBuf>,
+    },
+
+    /// The directory is in no git repository, and no registered Root is
+    /// below it either.
+    #[error("not a git repository: {}{}", path.display(), roots_suffix(roots))]
+    NoRepositoryHere {
+        /// The directory graft was run in.
+        path: PathBuf,
+        /// The Roots registered elsewhere on this machine, sorted.
+        roots: Vec<PathBuf>,
     },
 
     /// The path is outside any git repository but holds several registered
@@ -181,3 +203,27 @@ pub enum StoreError {
 
 /// Result alias using [`StoreError`].
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
+
+/// What follows "not a git repository: <dir>": the Roots that are registered
+/// elsewhere, so the next step can name one instead of sounding like a fresh
+/// machine.
+fn roots_suffix(roots: &[PathBuf]) -> String {
+    if roots.is_empty() {
+        return String::new();
+    }
+    let shown: Vec<String> = roots
+        .iter()
+        .take(3)
+        .map(|root| root.display().to_string())
+        .collect();
+    let more = roots.len() - shown.len();
+    format!(
+        " (registered Roots are elsewhere: {}{})",
+        shown.join(", "),
+        if more > 0 {
+            format!(" and {more} more")
+        } else {
+            String::new()
+        }
+    )
+}

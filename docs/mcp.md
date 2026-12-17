@@ -21,7 +21,8 @@ object ([ADR 0025](decisions/0025-mcp-errors-for-agents.md)):
 | --- | --- |
 | `invalid_arguments` | The arguments do not match the tool's schema. |
 | `confirm_required` | A destructive call without `confirm: true`. |
-| `not_registered` | The repository is not a Root yet; call `graft_init`. |
+| `not_registered` | The repository is not a Root yet. The `hint` says which step makes it usable: `graft_adopt` when the directory reads an existing Root's object store (so it can be registered where it is), else `graft_init`, which makes it its own Root — naming the Root it shares history with, whose grafts can never land in it. |
+| `not_a_repository` | The directory is not in a git repository (`graft mcp` must start inside one), or `git init` has not run there yet. |
 | `invalid_name` | Not a valid graft name. |
 | `not_found` | No such graft (or ring). |
 | `layer_build_failed` | A `graft.toml` layer build failed; nothing was created. `message` ends with the build's output. |

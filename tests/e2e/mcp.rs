@@ -220,7 +220,10 @@ fn an_agent_runs_the_whole_cycle_over_mcp() {
     // init: an unregistered repository says how to register it.
     let e = error_of(&mut c, "graft_list", json!({}));
     assert_eq!(e["code"], "not_registered", "{e}");
-    assert_eq!(e["hint"], "call graft_init", "{e}");
+    assert_eq!(
+        e["hint"], "call graft_init to register it as a Root; its files stay where they are",
+        "{e}"
+    );
     let init: Value = serde_json::from_str(&c.ok("graft_init", json!({}))).unwrap();
     assert_eq!(init["registered"], true, "{init}");
     let again: Value = serde_json::from_str(&c.ok("graft_init", json!({}))).unwrap();
@@ -553,7 +556,12 @@ fn failures_have_codes_and_mcp_hints() {
             .contains("no graft named nosuch"),
         "{e}"
     );
-    assert_eq!(e["hint"], "see graft_list", "{e}");
+    // A Root with no grafts at all: the name is not a typo of one, so the
+    // step is creation, named as the tool it is under MCP.
+    assert_eq!(
+        e["hint"], "this Root has no grafts yet: graft_new with name: \"nosuch\" creates one",
+        "{e}"
+    );
     assert!(!e.to_string().contains("graft ls"), "{e}");
 
     let e = error_of(&mut c, "graft_new", json!({"name": "Bad_Name"}));

@@ -135,7 +135,7 @@ fn root_reports_an_unregistered_repository() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "is not registered as a Root; run `graft init` first",
+            "is a git repository but not a Root; run `graft init` to register it as a Root",
         ));
 }
 
@@ -671,7 +671,9 @@ fn forget_takes_a_path_or_the_current_directory_and_names_an_unknown_root() {
         .args(["forget", "--path", repo.path().to_str().unwrap()])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("is not registered as a Root"));
+        .stderr(predicate::str::contains(
+            "is a git repository but not a Root",
+        ));
 }
 
 #[test]
