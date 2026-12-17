@@ -249,15 +249,17 @@ pub(crate) fn open_named(
     name: &GraftName,
 ) -> anyhow::Result<(Ctx, GraftRecord)> {
     let home = env.require_home()?;
-    let near = match locate(home, env.start()) {
+    let mut near = None;
+    let mut near_error = None;
+    match locate(home, env.start()) {
         Ok(located) => {
             if let Some(record) = located.store.graft(name)? {
                 return Ok((Ctx::new(home, located), record));
             }
-            None
+            near = Some(located);
         }
-        Err(e) => Some(e.into()),
-    };
+        Err(e) => near_error = Some(e.into()),
+    }
     let mut elsewhere = graft_store::registry::grafts_named(home, name)?;
     if elsewhere.len() > 1 {
         return Err(ambiguous_graft(name, &elsewhere));
@@ -265,12 +267,28 @@ pub(crate) fn open_named(
     match elsewhere.pop() {
         Some(only) => Ok((Ctx::new(home, only.located), only.graft)),
         // No Root has the graft. With Roots to search, the name is the
-        // problem; with none, the directory is ("not a git repository", or
-        // "run graft init first"), which is what astray callers hit.
+        // problem; with none, the directory is (no repository here, or a
+        // repository that is not a Root), which is what astray callers hit.
         None if graft_store::registry::list_roots(home)?.is_empty() => {
-            Err(near.unwrap_or_else(|| not_found(name)))
+            Err(near_error.unwrap_or_else(|| not_found(name)))
         }
-        None => Err(not_found(name)),
+        // Inside a Root that holds no grafts at all, the name is not a typo
+        // of one: the workspace it names was never created, so name creation.
+        None => {
+            let empty = match &near {
+                Some(located) => located
+                    .store
+                    .grafts()?
+                    .iter()
+                    .all(|g| g.state == graft_core::GraftState::Pruned),
+                None => false,
+            };
+            Err(if empty {
+                no_grafts_yet(name)
+            } else {
+                not_found(name)
+            })
+        }
     }
 }
 
@@ -358,6 +376,22 @@ fn not_found(name: &GraftName) -> anyhow::Error {
         Some(format!(
             "see {}",
             crate::agent::suggest("`graft ls`", "graft_list")
+        )),
+    )
+}
+
+/// The error for a graft name in a Root that holds no graft yet: nothing is
+/// misspelled, the workspace it asks about was never created.
+fn no_grafts_yet(name: &GraftName) -> anyhow::Error {
+    crate::agent::coded(
+        "not_found",
+        format!("no graft named {name}"),
+        Some(format!(
+            "this Root has no grafts yet: {} creates one",
+            crate::agent::suggest(
+                &format!("`graft new {name}`"),
+                &format!("graft_new with name: \"{name}\""),
+            )
         )),
     )
 }

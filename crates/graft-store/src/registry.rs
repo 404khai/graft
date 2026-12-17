@@ -7,7 +7,7 @@
 //! database whose recorded path is this repository and whose first commit
 //! the repository still contains.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use graft_core::{GraftHome, GraftName, RootId, Timestamp};
 use graft_root::Repo;
@@ -147,8 +147,10 @@ pub struct Located {
 /// # Errors
 ///
 /// [`StoreError::NotRegistered`] if the repository is not a Root,
-/// [`StoreError::AmbiguousRoot`] if `start` is in no repository and several
-/// Roots are registered below it, plus repository and store errors.
+/// [`StoreError::NoRepositoryHere`] if `start` is in no repository and none
+/// is registered below it, [`StoreError::AmbiguousRoot`] if `start` is in no
+/// repository and several Roots are registered below it, plus repository and
+/// store errors.
 pub fn locate(home: &GraftHome, start: &Path) -> Result<Located> {
     let start = start.canonicalize().map_err(|source| StoreError::Io {
         action: "resolving",
@@ -179,11 +181,20 @@ pub fn locate(home: &GraftHome, start: &Path) -> Result<Located> {
     }
     let repo = match Repo::discover(&start) {
         Ok(repo) => repo,
-        Err(e @ graft_root::RootError::NotARepository { .. }) => {
+        Err(graft_root::RootError::NotARepository { .. }) => {
             if let Some(found) = find_adopted(home, &start)? {
                 return Ok(found);
             }
-            return locate_below(home, &start).and_then(|found| found.ok_or(e.into()));
+            if let Some(found) = locate_below(home, &start)? {
+                return Ok(found);
+            }
+            return Err(StoreError::NoRepositoryHere {
+                path: start,
+                roots: list_roots(home)?
+                    .into_iter()
+                    .map(|(record, _)| record.path)
+                    .collect(),
+            });
         }
         Err(e) => return Err(e.into()),
     };
@@ -214,8 +225,11 @@ pub fn locate(home: &GraftHome, start: &Path) -> Result<Located> {
     if let Some(e) = unreadable_root(home, &repo) {
         return Err(e);
     }
+    let roots = list_roots(home)?;
     Err(StoreError::NotRegistered {
         path: repo.workdir().to_owned(),
+        adoptable: root_reading_objects(&repo, &roots),
+        shares_history_with: root_sharing_history(&repo, &roots),
     })
 }
 
@@ -448,6 +462,49 @@ fn find_by_common_dir(home: &GraftHome, repo: &Repo) -> Result<Option<(RootRecor
         }
     }
     Ok(found)
+}
+
+/// A registered Root whose object store `repo` reads, so the directory can
+/// be adopted as a graft of it where it is: a worktree of that Root, or a
+/// checkout listing its objects in `objects/info/alternates`.
+fn root_reading_objects(repo: &Repo, roots: &[(RootRecord, Store)]) -> Option<PathBuf> {
+    let common = repo.common_dir().canonicalize().ok()?;
+    let objects = common.join("objects");
+    let alternates: Vec<PathBuf> = std::fs::read_to_string(objects.join("info/alternates"))
+        .map(|text| {
+            text.lines()
+                .map(|line| {
+                    let line = PathBuf::from(line.trim());
+                    if line.is_absolute() {
+                        line
+                    } else {
+                        objects.join(line)
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    roots.iter().find_map(|(record, _)| {
+        let other = Repo::discover(&record.path).ok()?;
+        let other_common = other.common_dir().canonicalize().ok()?;
+        if other_common == common {
+            return Some(record.path.clone());
+        }
+        let other_objects = other_common.join("objects").canonicalize().ok()?;
+        alternates
+            .iter()
+            .any(|line| line.canonicalize().ok().as_deref() == Some(other_objects.as_path()))
+            .then(|| record.path.clone())
+    })
+}
+
+/// A registered Root whose first commit `repo` contains: the same project
+/// registered once already, under a path that has moved or been copied.
+fn root_sharing_history(repo: &Repo, roots: &[(RootRecord, Store)]) -> Option<PathBuf> {
+    roots
+        .iter()
+        .find(|(record, _)| repo.has_commit(&record.first_commit))
+        .map(|(record, _)| record.path.clone())
 }
 
 /// The adopted graft of `store` whose directory holds `path`, if any.

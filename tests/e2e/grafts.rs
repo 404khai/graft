@@ -168,7 +168,9 @@ fn new_requires_a_registered_root() {
         .current_dir(repo.path())
         .assert()
         .failure()
-        .stderr(predicate::str::contains("run `graft init` first"));
+        .stderr(predicate::str::contains(
+            "is a git repository but not a Root; run `graft init` to register it as a Root",
+        ));
 }
 
 /// AGENTS.md Phase 2: two grafts can be created, edited and pruned

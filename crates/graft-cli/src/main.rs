@@ -589,7 +589,17 @@ fn execute(command: Command, env: &Environment) -> anyhow::Result<ExitCode> {
             // repository. An unregistered one is fine: graft_init
             // registers it.
             env.require_home()?;
-            graft_root::Repo::discover(std::path::Path::new("."))?;
+            graft_root::Repo::discover(std::path::Path::new(".")).map_err(|e| match e {
+                graft_root::RootError::NotARepository { path } => agent::coded(
+                    "not_a_repository",
+                    format!("not a git repository: {}", path.display()),
+                    Some(
+                        "start `graft mcp` inside the repository's working tree, or pass --root PATH"
+                            .to_owned(),
+                    ),
+                ),
+                e => e.into(),
+            })?;
             let bin = std::env::current_exe().context("finding the graft binary")?;
             let cwd = std::env::current_dir().context("reading the current directory")?;
             graft_mcp::serve_stdio(bin, cwd).map_err(|e| anyhow::anyhow!("MCP server: {e}"))?;
@@ -613,7 +623,7 @@ fn main() -> ExitCode {
             // Last-resort error report from the binary itself.
             #[allow(clippy::print_stderr)]
             {
-                eprintln!("graft: {e:#}");
+                eprintln!("graft: {}", agent::text(&e));
                 // For graft mcp: the same failure, with a code (ADR 0025).
                 if agent::is_mcp() {
                     eprintln!("{}", agent::error_json(&e));
