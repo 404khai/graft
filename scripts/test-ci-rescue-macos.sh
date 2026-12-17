@@ -52,14 +52,15 @@ fixture() { # fixture <path> <json>
 }
 capacity='Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer queue times.\nThe job was not acquired by Runner of type hosted even after multiple attempts'
 
-# A timestamp `$1` minutes ago, for fixtures whose age the rescue reads.
+# Fixture timestamps are relative to now: a date written into a fixture
+# ages past the script's own limits and turns this test red a day later (#165).
 minutes_ago() { date -u -d "-$1 min" +%Y-%m-%dT%H:%M:%SZ; }
 
 # One run whose only failure was an unprovisioned runner, on an open PR at
 # the tested commit.
 healthy() {
     fixture repos_404khai_graft_actions_runs_4711 \
-        "{\"conclusion\":\"failure\",\"status\":\"completed\",\"run_attempt\":1,\"created_at\":\"$(minutes_ago 60)\",\"event\":\"pull_request\",\"head_branch\":\"feat/x\",\"head_sha\":\"run-head\",\"pull_requests\":[{\"number\":7,\"head\":{\"sha\":\"run-head\"}}]}"
+        "{\"conclusion\":\"failure\",\"status\":\"completed\",\"run_attempt\":1,\"created_at\":\"$(minutes_ago 30)\",\"event\":\"pull_request\",\"head_branch\":\"feat/x\",\"head_sha\":\"run-head\",\"pull_requests\":[{\"number\":7,\"head\":{\"sha\":\"run-head\"}}]}"
     fixture repos_404khai_graft_actions_runs_4711_jobs \
         '{"jobs":[{"id":900,"name":"nfs tests (macos)","conclusion":"cancelled"},{"id":901,"name":"test (macos-latest)","conclusion":"failure"}]}'
     fixture repos_404khai_graft_check-runs_900_annotations \
@@ -125,7 +126,7 @@ run_case "leaves a closed pull request alone" 0 "is closed" 4711
 # Attempts are bounded.
 healthy
 fixture repos_404khai_graft_actions_runs_4711 \
-    "{\"conclusion\":\"failure\",\"status\":\"completed\",\"run_attempt\":3,\"created_at\":\"$(minutes_ago 60)\",\"event\":\"pull_request\",\"head_branch\":\"feat/x\",\"head_sha\":\"run-head\",\"pull_requests\":[{\"number\":7,\"head\":{\"sha\":\"run-head\"}}]}"
+    "{\"conclusion\":\"failure\",\"status\":\"completed\",\"run_attempt\":3,\"created_at\":\"$(minutes_ago 30)\",\"event\":\"pull_request\",\"head_branch\":\"feat/x\",\"head_sha\":\"run-head\",\"pull_requests\":[{\"number\":7,\"head\":{\"sha\":\"run-head\"}}]}"
 run_case "stops at the attempt limit" 0 "already attempted 3 times" 4711
 
 # Old runs are left to history.
@@ -137,7 +138,7 @@ run_case "leaves old runs alone" 0 "started " 4711 --max-age-hours 24
 # A successful run is not a failure at all.
 healthy
 fixture repos_404khai_graft_actions_runs_4711 \
-    "{\"conclusion\":\"success\",\"status\":\"completed\",\"run_attempt\":1,\"created_at\":\"$(minutes_ago 60)\",\"event\":\"pull_request\",\"head_branch\":\"feat/x\",\"head_sha\":\"run-head\",\"pull_requests\":[{\"number\":7,\"head\":{\"sha\":\"run-head\"}}]}"
+    "{\"conclusion\":\"success\",\"status\":\"completed\",\"run_attempt\":1,\"created_at\":\"$(minutes_ago 30)\",\"event\":\"pull_request\",\"head_branch\":\"feat/x\",\"head_sha\":\"run-head\",\"pull_requests\":[{\"number\":7,\"head\":{\"sha\":\"run-head\"}}]}"
 run_case "ignores a successful run" 0 "not a failure" 4711
 
 
@@ -280,7 +281,7 @@ if grep -q '^POST' "$work/log"; then echo "FAIL real failure: sent a POST"; exit
 # A finished run is not waiting for a runner; the completed-run path owns it.
 queued
 fixture repos_404khai_graft_actions_runs_4800 \
-    "{\"conclusion\":\"success\",\"status\":\"completed\",\"run_attempt\":1,\"created_at\":\"$(minutes_ago 60)\",\"head_branch\":\"feat/y\",\"head_sha\":\"run-head\",\"pull_requests\":[{\"number\":7,\"head\":{\"sha\":\"run-head\"}}]}"
+    "{\"conclusion\":\"success\",\"status\":\"completed\",\"run_attempt\":1,\"created_at\":\"$(minutes_ago 30)\",\"head_branch\":\"feat/y\",\"head_sha\":\"run-head\",\"pull_requests\":[{\"number\":7,\"head\":{\"sha\":\"run-head\"}}]}"
 run_stuck_case "leaves a finished run to the rerun path" "not waiting for a runner" 4800 --stuck
 if grep -q '^POST' "$work/log"; then echo "FAIL finished run: sent a POST"; exit 1; fi
 

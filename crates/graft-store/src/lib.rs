@@ -49,7 +49,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
 pub use claims::{AdmissionRow, ClaimRow};
 pub use error::{Result, StoreError};
-pub use inspect::{RootSchema, Standing, inspect, inspect_roots};
+pub use inspect::{GraftSummary, RootSchema, Standing, inspect, inspect_grafts, inspect_roots};
 pub use journal::{Journaled, Staged, StagedChange};
 pub use queue::{Integration, IntegrationState};
 pub use radar::{CheckOutcome, RadarCheck};

@@ -101,7 +101,7 @@ pub fn settle_client_writes(kind: graft_core::BackendKind) -> io::Result<()> {
     let _ = kind;
     Ok(())
 }
-pub use usage::{human_bytes, unshared_bytes};
+pub use usage::{TreeUsage, human_bytes, tree_usage, unshared_bytes};
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub use virtual_backend::{Unmounted, VirtualBackend};
 /// The virtual backend on Linux: grafts served over FUSE (ADR 0006).

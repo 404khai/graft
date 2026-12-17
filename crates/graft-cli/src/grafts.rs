@@ -167,14 +167,17 @@ pub(crate) struct StatusArgs {
 #[derive(Debug, clap::Args)]
 pub(crate) struct LsArgs {
     /// Print JSON: `{root, version, grafts: [{name, path, backend, state,
-    /// base, recorded_base, published_on, branch, head, ahead,
+    /// base, recorded_base, published_on, branch, landing_branch,
+    /// landing_branch_source, last_used_at, last_used_source, head, ahead,
     /// ahead_of_recorded, changed, stale, disk_bytes, note, git_worktree}]}`
     /// (`changed` and `disk_bytes` are null when unknown, with the reason in
     /// `note`; see docs/mcp.md).
     #[arg(long)]
     json: bool,
     /// Skip measuring disk use, which walks every file (slow for a large
-    /// build tree such as `target/`). `disk_bytes` is then null.
+    /// build tree such as `target/`). `disk_bytes` is then null, and
+    /// `last_used_at` falls back to the graft's record (its creation or
+    /// last state change) instead of the newest file in it.
     #[arg(long)]
     no_disk: bool,
 }
@@ -1221,6 +1224,18 @@ fn report_layers(applied: &[layers::Applied], out: &mut Output) {
     }
 }
 
+/// What `graft ls` measured about one graft: changed files, unshared disk
+/// bytes and the newest write in its working tree, or why any is unknown.
+#[derive(Default)]
+struct Measure {
+    changed: Option<usize>,
+    disk: Option<u64>,
+    /// The newest modification time in the graft's working tree, when the
+    /// walk that measured its disk saw one.
+    newest_write: Option<graft_core::Timestamp>,
+    note: Option<String>,
+}
+
 /// What `graft ls` shows for one graft: changed files and unshared disk
 /// bytes, or why either is unknown.
 fn measure(
@@ -1231,9 +1246,12 @@ fn measure(
     mounted: &[GraftName],
     want_disk: bool,
     warnings: &mut Vec<String>,
-) -> (Option<usize>, Option<u64>, Option<String>) {
+) -> Measure {
     if g.state == GraftState::Created {
-        return (None, None, Some("creating".to_owned()));
+        return Measure {
+            note: Some("creating".to_owned()),
+            ..Measure::default()
+        };
     }
     let Ctx { home, located, .. } = ctx;
     if g.backend.is_virtual() {
@@ -1249,30 +1267,49 @@ fn measure(
             }
             .map_err(|e| format!("error: {e:#}"));
             let note = changed.as_ref().err().or(disk.as_ref().err()).cloned();
-            (changed.ok(), disk.ok().flatten(), note)
+            Measure {
+                changed: changed.ok(),
+                disk: disk.ok().flatten(),
+                // A virtual graft's writes are journaled, not stamped on
+                // files: `last_use` reads the op log for those.
+                newest_write: None,
+                note,
+            }
         } else {
-            (None, None, Some("unmounted".to_owned()))
+            Measure {
+                note: Some("unmounted".to_owned()),
+                ..Measure::default()
+            }
         }
     } else if path.is_dir() {
         let changed = GraftRepo::open(path)
             .and_then(|repo| repo.changes_since(base))
             .map(|c| c.len())
             .map_err(|e| format!("error: {e}"));
-        let disk = if want_disk {
-            graft_fs::unshared_bytes(path)
+        // One walk answers both questions: what the tree costs on disk and
+        // when it was last written.
+        let usage = if want_disk {
+            graft_fs::tree_usage(path)
                 .map(Some)
-                .map_err(|e| graft_root::RootError::Io {
-                    path: path.to_owned(),
-                    source: e,
-                })
+                .map_err(|e| format!("error: {e}"))
         } else {
             Ok(None)
+        };
+        let note = changed.as_ref().err().or(usage.as_ref().err()).cloned();
+        let usage = usage.ok().flatten();
+        Measure {
+            changed: changed.ok(),
+            disk: usage.map(|u| u.unshared),
+            newest_write: usage
+                .and_then(|u| u.newest_write)
+                .map(graft_core::Timestamp::from_millis),
+            note,
         }
-        .map_err(|e| format!("error: {e}"));
-        let note = changed.as_ref().err().or(disk.as_ref().err()).cloned();
-        (changed.ok(), disk.ok().flatten(), note)
     } else {
-        (None, None, Some("missing".to_owned()))
+        Measure {
+            note: Some("missing".to_owned()),
+            ..Measure::default()
+        }
     }
 }
 
@@ -1372,6 +1409,72 @@ fn head_state(
     }
 }
 
+/// The branch a graft's work lands on, and what said so: the branch its
+/// work landed on for a landed graft, otherwise the branch it was cut from
+/// (ADR 0085). `None` when nothing recorded one, or when the ref it was cut
+/// from names no branch (a tag or a commit).
+fn landing_branch(ctx: &Ctx, g: &GraftRecord) -> Option<(String, &'static str)> {
+    if g.state == GraftState::Integrated
+        && let Ok(Some(landed)) = landed(ctx, g)
+        && let Some(target) = landed.target
+    {
+        return Some((target, "landed"));
+    }
+    let base_ref = g.base_ref.as_deref()?;
+    ctx.located.repo.names_branch(base_ref).then(|| {
+        (
+            base_ref
+                .strip_prefix("refs/heads/")
+                .or_else(|| base_ref.strip_prefix("refs/remotes/"))
+                .unwrap_or(base_ref)
+                .to_owned(),
+            "base_ref",
+        )
+    })
+}
+
+/// When a graft was last used or written, and what said so: the newest
+/// write into its working tree, the newest op log entry for a virtual
+/// graft, or its record's own timestamp (its creation, a state change).
+///
+/// Reads are not tracked: nothing observes an agent reading a graft, so a
+/// graft whose files nobody wrote since it was built keeps the time of the
+/// build that created them.
+fn last_use(
+    ctx: &Ctx,
+    g: &GraftRecord,
+    measured: &Measure,
+) -> Option<(graft_core::Timestamp, &'static str)> {
+    let mut newest = Some((g.updated_at, "record"));
+    let mut consider = |at: Option<graft_core::Timestamp>, source: &'static str| {
+        if let Some(at) = at
+            && newest.is_none_or(|(seen, _)| at > seen)
+        {
+            newest = Some((at, source));
+        }
+    };
+    consider(measured.newest_write, "working tree");
+    match ctx.located.store.last_op_at(g.id) {
+        Ok(at) => consider(at, "op log"),
+        Err(e) => tracing::debug!(graft = %g.name, "cannot read op log times: {e:#}"),
+    }
+    newest
+}
+
+/// How long ago `then` was, as `graft ls` shows it: `just now`, `5m ago`,
+/// `3h ago`, `2d ago`, `6w ago`, `1y ago`.
+fn ago(then: graft_core::Timestamp, now: graft_core::Timestamp) -> String {
+    let secs = (now.as_millis() - then.as_millis()).max(0) / 1000;
+    match secs {
+        0..60 => "just now".to_owned(),
+        60..3600 => format!("{}m ago", secs / 60),
+        3600..86_400 => format!("{}h ago", secs / 3600),
+        86_400..2_592_000 => format!("{}d ago", secs / 86_400),
+        2_592_000..31_536_000 => format!("{}w ago", secs / 604_800),
+        _ => format!("{}y ago", secs / 31_536_000),
+    }
+}
+
 /// One graft's `graft ls` row and `graft ls --json` object.
 fn ls_row(
     ctx: &Ctx,
@@ -1379,8 +1482,9 @@ fn ls_row(
     g: &GraftRecord,
     mounted: &[GraftName],
     want_disk: bool,
+    now: graft_core::Timestamp,
     warnings: &mut Vec<String>,
-) -> ([String; 5], serde_json::Value) {
+) -> ([String; 7], serde_json::Value) {
     let path = ctx.dir(g);
     let EffectiveBase {
         commit: base,
@@ -1393,19 +1497,27 @@ fn ls_row(
     };
     let stale = matches!(g.state, GraftState::Live | GraftState::Integrated) && !reachable;
     let head = head_state(g, &base, &path, reachable, warnings);
-    let (changed, disk, note) = measure(ctx, g, &base, &path, mounted, want_disk, warnings);
-    let (registration, disk) = with_registration(&ctx.located.repo, g, &path, disk);
-    let shown = |v: Option<String>| v.or_else(|| note.clone()).unwrap_or_default();
+    let measured = measure(ctx, g, &base, &path, mounted, want_disk, warnings);
+    let (registration, disk) = with_registration(&ctx.located.repo, g, &path, measured.disk);
+    let shown = |v: Option<String>| v.or_else(|| measured.note.clone()).unwrap_or_default();
+    let branch = landing_branch(ctx, g);
+    let last = last_use(ctx, g, &measured);
     let row = [
         g.name.to_string(),
         base.short(7).to_owned(),
         g.state.to_string(),
-        changed.map_or_else(|| "-".to_owned(), |c| c.to_string()),
+        measured
+            .changed
+            .map_or_else(|| "-".to_owned(), |c| c.to_string()),
         if want_disk {
             shown(disk.map(human_bytes))
         } else {
             "-".to_owned()
         },
+        branch
+            .as_ref()
+            .map_or_else(|| "-".to_owned(), |(name, _)| name.clone()),
+        last.map_or_else(|| "-".to_owned(), |(at, _)| ago(at, now)),
     ];
     let json = serde_json::json!({
         "name": g.name.as_str(),
@@ -1417,6 +1529,10 @@ fn ls_row(
             .map(|a| a.json()),
         "published_on": published_on,
         "branch": head.branch,
+        "landing_branch": branch.as_ref().map(|(name, _)| name.clone()),
+        "landing_branch_source": branch.as_ref().map(|(_, source)| *source),
+        "last_used_at": last.map(|(at, _)| at.to_string()),
+        "last_used_source": last.map(|(_, source)| source),
         "head": head.commit,
         "ahead": head.ahead,
         "ahead_of_recorded": head.ahead_of_recorded,
@@ -1424,14 +1540,22 @@ fn ls_row(
         "stale": stale,
         "backend": g.backend.to_string(),
         "path": path,
-        "changed": changed,
+        "changed": measured.changed,
         "disk_bytes": disk,
-        "note": note.or_else(|| (!want_disk).then(|| "disk not measured".to_owned())),
+        "note": measured
+            .note
+            .clone()
+            .or_else(|| (!want_disk).then(|| "disk not measured".to_owned())),
         "git_worktree": registration.is_some(),
         "adopted": g.workdir.is_some(),
     });
     (row, json)
 }
+
+/// `graft ls`'s columns, in the order rows carry them.
+const HEADINGS: [&str; 7] = [
+    "NAME", "BASE", "STATE", "CHANGED", "DISK", "BRANCH", "LAST USE",
+];
 
 /// Lists grafts.
 pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
@@ -1468,17 +1592,8 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
     let mut listed = Vec::new();
     // A header only when there is something under it: a Root may hold only
     // ref grafts.
-    let mut rows = if grafts.is_empty() {
-        Vec::new()
-    } else {
-        vec![[
-            "NAME".to_owned(),
-            "BASE".to_owned(),
-            "STATE".to_owned(),
-            "CHANGED".to_owned(),
-            "DISK".to_owned(),
-        ]]
-    };
+    let now = graft_core::Timestamp::now();
+    let mut bodies = Vec::new();
     for g in &grafts {
         let (row, json) = ls_row(
             &ctx,
@@ -1486,9 +1601,10 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
             g,
             &mounted,
             !args.no_disk,
+            now,
             &mut out.warnings,
         );
-        rows.push(row);
+        bodies.push(row);
         listed.push(json);
     }
     if args.json {
@@ -1497,23 +1613,47 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
         out.json = Some(json);
         return Ok(out);
     }
-    let widths: Vec<usize> = (0..5)
+    // A column only when something is under it: no graft has a branch to
+    // land on, or a time it was used, in plenty of Roots.
+    let has = |i: usize| bodies.iter().any(|r| r[i] != "-");
+    let columns: Vec<usize> = [0, 1, 2, 3, 4, 5, 6]
+        .into_iter()
+        .filter(|&i| i < 5 || has(i))
+        .collect();
+    let mut rows = if bodies.is_empty() {
+        Vec::new()
+    } else {
+        vec![
+            columns
+                .iter()
+                .map(|&i| HEADINGS[i].to_owned())
+                .collect::<Vec<_>>(),
+        ]
+    };
+    rows.extend(
+        bodies
+            .iter()
+            .map(|r| columns.iter().map(|&i| r[i].clone()).collect::<Vec<_>>()),
+    );
+    let widths: Vec<usize> = (0..columns.len())
         .map(|i| rows.iter().map(|r| r[i].len()).max().unwrap_or(0))
         .collect();
     for row in rows {
-        let line = format!(
-            "{:<w0$}  {:<w1$}  {:<w2$}  {:>w3$}  {:>w4$}",
-            row[0],
-            row[1],
-            row[2],
-            row[3],
-            row[4],
-            w0 = widths[0],
-            w1 = widths[1],
-            w2 = widths[2],
-            w3 = widths[3],
-            w4 = widths[4],
-        );
+        let mut line = String::new();
+        for (i, cell) in row.iter().enumerate() {
+            if i > 0 {
+                line.push_str("  ");
+            }
+            // Numbers and times read right-aligned; names and branches do
+            // not.
+            let numeric = columns[i] == 3 || columns[i] == 4 || columns[i] == 6;
+            let width = widths[i];
+            let _ = if numeric {
+                write!(line, "{cell:>width$}")
+            } else {
+                write!(line, "{cell:<width$}")
+            };
+        }
         out.stdout.push_str(line.trim_end());
         out.stdout.push('\n');
     }
