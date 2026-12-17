@@ -2,7 +2,7 @@ use std::path::Path;
 
 use predicates::prelude::*;
 
-use crate::{fake_repo, graft};
+use crate::{fake_repo, git, git_repo, graft};
 
 fn doctor_stdout(home: &Path, repo: &Path) -> String {
     let out = graft(home)
@@ -532,4 +532,105 @@ fn reports_a_root_written_by_a_newer_graft_and_refuses_to_open_it() {
         .stderr(predicate::str::contains(format!("has schema v{newer}")))
         .stderr(predicate::str::contains("upgrade graft"))
         .stderr(predicate::str::contains("not registered as a Root").not());
+}
+
+#[test]
+fn space_names_each_graft_and_what_pruning_would_free() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    std::fs::write(repo.path().join(".gitignore"), "dep/\n").unwrap();
+    std::fs::write(repo.path().join("lock"), "v1\n").unwrap();
+    std::fs::write(
+        repo.path().join("graft.toml"),
+        "[[layer]]\npath = \"dep\"\ninputs = [\"lock\"]\n\
+         build = \"mkdir -p dep && dd if=/dev/zero of=dep/blob bs=1M count=2 status=none\"\n",
+    )
+    .unwrap();
+    git(repo.path(), &["add", "-A"]);
+    git(repo.path(), &["commit", "-qm", "fixture"]);
+    let run = |args: &[&str]| {
+        graft(home.path())
+            .args(args)
+            .current_dir(repo.path())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone()
+    };
+    run(&["init"]);
+    run(&["trust"]);
+    for name in ["big", "small"] {
+        run(&["new", name]);
+    }
+
+    let stdout = String::from_utf8(run(&["doctor", "--json"])).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let space = &json["space"][0];
+    assert_eq!(space["grafts"].as_array().unwrap().len(), 2, "{space}");
+    let names: Vec<&str> = space["grafts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        names.contains(&"big") && names.contains(&"small"),
+        "{names:?}"
+    );
+    // The layer's bytes are accounted for, apart from the grafts' trees.
+    let layers = space["graft_data_parts"]["layers"].as_u64().unwrap();
+    assert!(layers >= 2 << 20, "the layer is 2 MiB: {space}");
+    // Per graft, freed + shared is exactly what it occupies: the accounting
+    // never claims pruning frees bytes another file still holds.
+    for g in space["grafts"].as_array().unwrap() {
+        let on_disk = g["on_disk_bytes"].as_u64().unwrap();
+        let freed = g["freed_by_prune_bytes"].as_u64().unwrap();
+        let shared = g["shared_bytes"].as_u64().unwrap();
+        assert_eq!(freed + shared, on_disk, "{g}");
+        assert!(freed <= on_disk, "{g}");
+        if graft_fs::probe_reflink(repo.path()).unwrap() {
+            // Reflinked from the layer cache and Root's files: some of every
+            // graft's tree is shared, so pruning frees less than it holds.
+            assert!(shared >= 2 << 20, "reflinked layer is shared: {g}");
+        }
+    }
+    let total = space["total_bytes"].as_u64().unwrap();
+    let parts = space["worktree_bytes"].as_u64().unwrap()
+        + space["git_dir_bytes"].as_u64().unwrap()
+        + space["graft_data_bytes"].as_u64().unwrap()
+        + space["grafts_on_disk_bytes"].as_u64().unwrap();
+    assert!(total >= parts, "{total} < {parts}");
+
+    let text = String::from_utf8(run(&["doctor"])).unwrap();
+    assert!(line(&text, "space").contains("in all"), "{text}");
+    assert!(
+        text.contains("graft data ") && text.contains("layers"),
+        "{text}"
+    );
+    let grafts = line(&text, "grafts");
+    assert!(
+        grafts.contains("frees") && grafts.contains("shared"),
+        "the summary names both halves: {text}"
+    );
+    assert!(text.contains("big") && text.contains("small"), "{text}");
+    assert!(text.contains("pruning frees"), "{text}");
+}
+
+#[test]
+fn space_is_skipped_with_no_space() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let stdout = String::from_utf8(
+        graft(home.path())
+            .args(["doctor", "--no-space"])
+            .arg(repo.path())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(line(&stdout, "space").contains("not measured"), "{stdout}");
 }

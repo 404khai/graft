@@ -330,6 +330,25 @@ impl Store {
         Ok(u64::try_from(seq).unwrap_or(0))
     }
 
+    /// When graft `id`'s newest op log entry was journaled: the last write
+    /// graft itself served into the graft, or `None` for a graft with no op
+    /// log (a reflink graft is written by git, not by graft).
+    ///
+    /// # Errors
+    ///
+    /// SQLite errors.
+    pub fn last_op_at(&self, id: GraftId) -> Result<Option<graft_core::Timestamp>> {
+        let at: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT MAX(at) FROM op_log WHERE graft_id = ?1",
+                [id.to_string()],
+                |r| r.get(0),
+            )
+            .map_err(|e| self.sql(e))?;
+        Ok(at.map(graft_core::Timestamp::from_millis))
+    }
+
     /// The op log of graft `id`, oldest first.
     ///
     /// # Errors
