@@ -674,52 +674,122 @@ button.btn { border: 0; cursor: pointer; }
 .hook { max-width: 1100px; font: 800 clamp(48px, 8vw, 124px)/0.95 var(--font-display); letter-spacing: -0.045em; }
 .hook span { transition: color .12s linear; }
 
-.root-delta {
-  display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 48px; align-items: center;
-  padding: 0 var(--gutter) 80px;
+/* ---------- plain terms: the staggered card row ---------- */
+.plain {
+  /* warm parchment stage, mixed from the page's own tokens */
+  --stage: color-mix(in srgb, var(--panel) 93%, var(--sev-symbol));
+  background: var(--stage);
+  border-top: 1px solid var(--rule);
+  padding: 60px var(--gutter) 76px;
 }
-.rd-figure { background: #fbfbfa; border: 1px solid var(--rule); padding: 24px; }
-.rd-copy { display: flex; flex-direction: column; gap: 22px; }
-.rd-lede { font: 600 28px/1.25 var(--font-display); letter-spacing: -0.015em; color: var(--ink); }
-.rd-plain { margin: 0; padding: 0; list-style: none; counter-reset: plain; display: grid; gap: 12px; }
-.rd-plain li { counter-increment: plain; display: grid; grid-template-columns: 30px 1fr; gap: 8px; font-size: 15px; line-height: 1.6; color: var(--ink-2); }
-.rd-plain li::before { content: counter(plain, decimal-leading-zero); font-size: 12px; line-height: 1.6rem; color: var(--green); }
-.rd-plain b { color: var(--ink); font-weight: 600; }
-.rd-plain code { font-size: 13px; }
-.rd-terms { display: grid; grid-template-columns: 1fr 1fr; gap: 28px; }
-.rd-terms > div { display: flex; flex-direction: column; gap: 10px; padding-top: 18px; border-top: 2px solid var(--ink); }
-.rd-terms > div + div { border-top-color: var(--green); }
-.rd-terms h3 { font: 600 22px/1.2 var(--font-display); }
-.rd-terms p { font-size: 14px; line-height: 1.65; color: var(--ink-2); }
-.rd-terms code { font-size: 13px; }
-.rd-more { align-self: flex-start; color: var(--green); text-decoration: underline; text-underline-offset: 4px; font-size: 14px; }
+.plain-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
+.plain-head { display: flex; flex-direction: column; gap: 16px; max-width: 780px; margin-bottom: 48px; }
+.plain-lede { font: 600 clamp(24px, 2.7vw, 40px)/1.18 var(--font-display); letter-spacing: -0.022em; color: var(--ink); text-wrap: balance; }
 
+.plain-row {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 40px;
+  /* cards run wider than the column, with the panels flush to the page rails */
+  margin-inline: calc(18px - var(--gutter));
+}
+.step { position: relative; min-width: 0; /* each card steps lower than the one before */ margin-top: calc(var(--i) * 34px); }
+
+/* the panel: a soft dome that slips out from under the card, its bottom edge
+   cropped hard by the card itself. Dithered by #rd-dither, never blurred. */
+.step-panel {
+  position: absolute; z-index: 0; pointer-events: none;
+  left: -18px; right: -18px; bottom: -34px; top: 34%;
+  border-radius: 160px 160px 30px 30px / 120px 120px 30px 30px;
+  filter: url(#rd-dither);
+}
+/* every panel is mixed from the page's own tokens: sprout, green, green-deep
+   and the amber accent, never a new hue */
+.step:nth-child(1) .step-panel {
+  background: linear-gradient(168deg,
+    color-mix(in srgb, var(--sprout) 26%, transparent) 0%,
+    color-mix(in srgb, var(--green) 94%, transparent) 46%,
+    var(--green-deep) 100%);
+}
+.step:nth-child(2) .step-panel {
+  background: linear-gradient(168deg,
+    color-mix(in srgb, var(--sev-symbol) 26%, transparent) 0%,
+    color-mix(in srgb, var(--sev-symbol) 90%, transparent) 46%,
+    color-mix(in srgb, var(--sev-symbol) 72%, var(--ink)) 100%);
+}
+.step:nth-child(3) .step-panel {
+  background: linear-gradient(168deg,
+    color-mix(in srgb, var(--sprout) 18%, transparent) 0%,
+    color-mix(in srgb, color-mix(in srgb, var(--green) 60%, var(--sev-symbol)) 92%, transparent) 46%,
+    color-mix(in srgb, var(--green-deep) 74%, var(--sev-symbol)) 100%);
+}
+.step:nth-child(4) .step-panel {
+  background: linear-gradient(168deg,
+    color-mix(in srgb, var(--sprout) 20%, transparent) 0%,
+    color-mix(in srgb, color-mix(in srgb, var(--green) 62%, var(--sprout)) 92%, transparent) 46%,
+    color-mix(in srgb, var(--green) 62%, var(--green-deep)) 100%);
+}
+
+.step-card {
+  position: relative; z-index: 1; height: 100%;
+  display: flex; flex-direction: column; gap: 12px;
+  padding: 28px 26px 26px; border-radius: 28px; min-width: 0;
+  background: #fdfdfb;
+  box-shadow: 0 24px 50px -30px rgba(14, 18, 15, 0.45), 0 1px 0 rgba(255, 255, 255, 0.9) inset;
+}
+/* the first card is the one that sits proud of the row */
+.step:nth-child(1) .step-card { box-shadow: 0 34px 70px -34px rgba(14, 18, 15, 0.55), 0 1px 0 rgba(255, 255, 255, 0.9) inset; }
+
+.step-label { display: flex; align-items: baseline; gap: 9px; font: 400 11px/1 var(--font-mono); letter-spacing: 0.14em; text-transform: uppercase; }
+.step-n { color: var(--green); }
+.step-term { color: var(--muted); }
+.step-title { font: 600 21px/1.16 var(--font-display); letter-spacing: -0.012em; color: var(--ink); text-wrap: balance; }
+.step-body { font-size: 14px; line-height: 1.62; color: var(--ink-2); }
+.step-body code, .step-list code { font-size: 12.5px; padding: 1px 5px; border-radius: 4px; background: color-mix(in srgb, var(--panel) 74%, #fff); color: var(--ink); }
+.step-list { display: grid; gap: 11px; margin-top: 2px; }
+.step-list li { position: relative; padding-left: 15px; font-size: 12.5px; line-height: 1.55; color: var(--ink-2); }
+.step-list li::before { content: ""; position: absolute; left: 0; top: 0.52em; width: 5px; height: 5px; border-radius: 50%; background: var(--green); }
+
+/* the real graft output, as the first card's workspace widget */
+.step-widget {
+  margin-top: auto; padding: 13px 14px 12px; border-radius: 16px;
+  background: #fff; border: 1px solid color-mix(in srgb, var(--rule) 62%, #fff);
+  box-shadow: 0 14px 28px -20px rgba(14, 18, 15, 0.5);
+  font: 400 11px/1.7 var(--font-mono); color: var(--ink-2);
+  display: flex; flex-direction: column; min-width: 0; overflow: hidden;
+}
+.step-widget > p { min-width: 0; }
+.step-widget .prompt { color: var(--green); margin-right: 4px; }
+.step-widget .w-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.step-widget .w-head { display: grid; grid-template-columns: 1fr 56px 54px; gap: 10px; text-align: right; font-size: 9.5px; letter-spacing: 0.1em; color: var(--muted); border-bottom: 1px solid color-mix(in srgb, var(--rule) 55%, #fff); padding-bottom: 3px; margin-top: 2px; }
+.step-widget .w-row { display: grid; grid-template-columns: 1fr 56px 54px; gap: 10px; text-align: right; color: var(--ink); }
+.step-widget .w-head span:first-child, .step-widget .w-row span:first-child { text-align: left; }
+.step-widget .w-row span:last-child { color: var(--green); }
+
+.plain-more { display: inline-block; margin-top: 40px; color: var(--green); text-decoration: underline; text-underline-offset: 4px; font-size: 14px; }
+
+@media (max-width: 1180px) {
+  .plain-row { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 24px 26px; margin-inline: 0; }
+  .step-panel { left: -10px; right: -10px; bottom: -22px; }
+  .step { margin-top: calc((var(--i) % 2) * 28px); }
+}
 @media (max-width: 900px) {
-  .root-delta { grid-template-columns: 1fr; gap: 32px; padding-bottom: 80px; }
+  .plain { padding: 56px var(--gutter) 72px; }
+  .plain-head { margin-bottom: 40px; }
+  .plain-row { grid-template-columns: 1fr; gap: 26px; margin-inline: 0; }
+  .step { margin-top: 0; }
+  .step-panel { left: -9px; right: -9px; bottom: -20px; }
 }
 @media (max-width: 640px) {
   .hook-pin { height: 150vh; }
-  .rd-terms { grid-template-columns: 1fr; }
-  .rd-lede { font-size: 20px; }
+  .plain { padding: 44px var(--gutter) 60px; }
+  .step-card { padding: 22px 20px 20px; gap: 12px; }
+  .step-title { font-size: 19px; }
+  .plain-more { margin-top: 32px; }
 }
 @media (prefers-reduced-motion: reduce) {
   .hook-pin { height: auto; }
   .hook-sticky { position: static; height: auto; padding-block: 64px 40px; }
 }
 
-/* the Root/delta figure: grafts drop onto Root, reads flow down, deltas pulse */
-.rd-figure { position: sticky; top: 100px; }
-.rd-figure.is-on .lz-graft { animation: lz-drop .9s cubic-bezier(.2, 1.2, .4, 1) both; animation-delay: calc(var(--i) * 220ms + 150ms); }
-@keyframes lz-drop { from { transform: translateY(-36px); opacity: 0; } }
-.rd-figure .lz-read { stroke-dasharray: 2 4; }
-.rd-figure.is-on .lz-read { stroke: var(--green); animation: lz-flow 1.2s linear infinite; }
-@keyframes lz-flow { to { stroke-dashoffset: -12; } }
-.rd-figure.is-on .lz-delta .iso-top { animation: lz-pulse 2.4s ease-in-out infinite; animation-delay: calc(var(--i) * 400ms + 1.2s); }
-@keyframes lz-pulse { 0%, 100% { fill: var(--anatomy-lit-top); } 50% { fill: #b8f28c; } }
-@media (max-width: 900px) { .rd-figure { position: static; } }
-@media (prefers-reduced-motion: reduce) {
-  .rd-figure.is-on .lz-graft, .rd-figure.is-on .lz-read, .rd-figure.is-on .lz-delta .iso-top { animation: none; }
-}
 .shot-wrap { padding-bottom: 64px; }
 .statement-sec .hook-sticky { padding-top: 24px; }
 
