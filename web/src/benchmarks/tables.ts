@@ -4,10 +4,11 @@
  * Cells the bench gate marks not like-for-like carry a flag and are never
  * highlighted; see 404khai/graft#138.
  *
- * The home section (components/Compare.tsx) shows HOME_TABLES and the
- * /benchmarks page shows all of TABLES, so a number exists here once.
- * scripts/check-benchmarks.mjs reads this module and fails when a cited run
- * directory or file is not in bench/results/.
+ * The /benchmarks page shows all of TABLES and the home band (components/
+ * BenchBand.tsx) reads its three headline numbers out of CREATE through BAND,
+ * so a number exists here once. scripts/check-benchmarks.mjs reads this module
+ * and fails when a cited run directory or file is not in bench/results/, or
+ * when a band figure is not a cell of CREATE.
  */
 export type Cell = { text: string; flag?: "†"; muted?: boolean };
 export type Row = { method: string; worktree?: boolean; cells: Cell[] };
@@ -212,5 +213,46 @@ export const WORKSPACE: Table = {
 /** Every table, in the order /benchmarks shows them. */
 export const TABLES: Table[] = [CREATE, EXT4_TABLE, LANDING_TABLE, WORKSPACE];
 
-/** The home section's condensed view: the two head-to-head tables. */
-export const HOME_TABLES: Table[] = [CREATE, EXT4_TABLE];
+/**
+ * One figure the home band shows: a cell from CREATE, with the git worktree
+ * row's cell in the same column beside it. Read, never retyped, so the band
+ * cannot drift from /benchmarks.
+ */
+export type Figure = {
+  value: string;
+  against: string;
+  /** The fixture's directory name in CREATE, e.g. "tree-10k". */
+  fixture: string;
+  /** Its size without the agent count, e.g. "10,001 files". */
+  files: string;
+  column: string;
+  method: string;
+};
+
+function figure(fixture: string, column: string, method: string): Figure {
+  const group = CREATE.groups.find((g) => g.name === fixture);
+  const at = CREATE.columns.indexOf(column);
+  if (!group || at < 0) throw new Error(`CREATE has no "${fixture}" group with a "${column}" column`);
+  const row = group.rows.find((r) => r.method === method);
+  const base = group.rows.find((r) => r.worktree);
+  if (!row || !base) throw new Error(`CREATE's "${fixture}" group has no "${method}" and worktree rows`);
+  const value = row.cells[at];
+  const other = base.cells[at];
+  // A flagged cell is not like-for-like; the band may only headline a fair one.
+  if (value.flag) throw new Error(`CREATE ${fixture} ${column} ${method} is flagged`);
+  return {
+    value: value.text,
+    against: other.text,
+    fixture,
+    files: group.files.replace(/ · \d+ agents?$/, ""),
+    column,
+    method,
+  };
+}
+
+/** The home band's three numbers: create, disk per agent, and the largest fixture. */
+export const BAND = {
+  create: figure("tree-10k", "Create", "graft (FUSE)"),
+  disk: figure("tree-10k", "Disk per agent", "graft (FUSE)"),
+  largest: figure("tree-100k", "Create", "graft (FUSE)"),
+};

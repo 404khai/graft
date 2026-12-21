@@ -3,9 +3,9 @@
 // its table's columns. Run from the `ci scripts` job (node --experimental-strip-types
 // not needed: Node 22.18+ strips types from the imported module on its own).
 //
-// The tables live in src/benchmarks/tables.ts, which both the home section and
-// /benchmarks import, so a number or a citation exists once and this check
-// watches that one copy.
+// The tables live in src/benchmarks/tables.ts, which both /benchmarks and the
+// home page's band import, so a number or a citation exists once and this check
+// watches that one copy: a band figure has to be the cell CREATE holds.
 import { existsSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,7 +15,7 @@ const WEB = resolve(HERE, "..");
 const REPO = resolve(WEB, "..");
 const RESULTS_DIR = join(REPO, "bench", "results");
 
-const { RESULTS, TABLES, HOME_TABLES } = await import(join(WEB, "src/benchmarks/tables.ts"));
+const { RESULTS, TABLES, CREATE, BAND } = await import(join(WEB, "src/benchmarks/tables.ts"));
 
 const problems = [];
 const fail = (where, why) => problems.push(`${where}: ${why}`);
@@ -67,8 +67,21 @@ for (const table of TABLES) {
   }
 }
 
-for (const table of HOME_TABLES) {
-  if (!TABLES.includes(table)) fail(`home table "${table.id}"`, "is not one of TABLES");
+// The home band shows three figures; each must be a cell CREATE holds, and a
+// fair one (no flag), or the band is quoting something /benchmarks does not.
+for (const [name, figure] of Object.entries(BAND)) {
+  const where = `home band "${name}"`;
+  const group = CREATE.groups.find((g) => g.name === figure.fixture);
+  const at = CREATE.columns.indexOf(figure.column);
+  const row = group?.rows.find((r) => r.method === figure.method);
+  const base = group?.rows.find((r) => r.worktree);
+  if (!group || at < 0 || !row || !base) {
+    fail(where, `names fixture "${figure.fixture}", column "${figure.column}" and method "${figure.method}", which CREATE does not hold`);
+    continue;
+  }
+  if (row.cells[at].text !== figure.value) fail(where, `shows "${figure.value}", but CREATE holds "${row.cells[at].text}"`);
+  if (base.cells[at].text !== figure.against) fail(where, `compares against "${figure.against}", but the worktree row holds "${base.cells[at].text}"`);
+  if (row.cells[at].flag) fail(where, "shows a cell the gate marks not like-for-like");
 }
 
 if (problems.length) {
@@ -77,4 +90,5 @@ if (problems.length) {
 }
 
 const cited = new Set(TABLES.flatMap((t) => t.sources.map((s) => s.href.slice(RESULTS.length + 1))));
-console.log(`benchmark tables ok: ${TABLES.length} tables, ${cited.size} run files, all present in bench/results/`);
+const band = Object.keys(BAND).length;
+console.log(`benchmark tables ok: ${TABLES.length} tables, ${band} home-band figures from CREATE, ${cited.size} run files, all present in bench/results/`);
