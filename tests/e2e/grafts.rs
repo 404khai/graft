@@ -760,6 +760,12 @@ fn prune_dry_run_reports_freed_beside_shared_as_doctor_counts_it() {
 #[test]
 fn prune_dry_run_of_a_landed_graft_names_what_it_did_not_land() {
     let s = Setup::new();
+    // The landing commits in Root with git, which needs an identity.
+    git(s.repo.path(), &["config", "user.name", "Graft Test"]);
+    git(
+        s.repo.path(),
+        &["config", "user.email", "test@graft.invalid"],
+    );
     git(s.repo.path(), &["branch", "land"]);
     s.run(&["new", "landed", "--from", "land"]).success();
     let path = s.path("landed");
