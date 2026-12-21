@@ -171,7 +171,9 @@ pub(crate) struct LsArgs {
     /// landing_branch_source, last_used_at, last_used_source, head, ahead,
     /// ahead_of_recorded, changed, stale, disk_bytes, note, git_worktree}]}`
     /// (`changed` and `disk_bytes` are null when unknown, with the reason in
-    /// `note`; see docs/mcp.md).
+    /// `note`; see docs/mcp.md). Outside every Root: `{roots: [{id, path,
+    /// schema_version, supported_schema_version, standing, written_by,
+    /// written_at, error, database}], version}`.
     #[arg(long)]
     json: bool,
     /// Skip measuring disk use, which walks every file (slow for a large
@@ -1557,9 +1559,19 @@ const HEADINGS: [&str; 7] = [
     "NAME", "BASE", "STATE", "CHANGED", "DISK", "BRANCH", "LAST USE",
 ];
 
-/// Lists grafts.
+/// Lists grafts, or the Roots when the directory is in none of them.
 pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
-    let ctx = open(env)?;
+    let ctx = match open(env) {
+        Ok(ctx) => ctx,
+        // Outside every Root there are no grafts to list here, and that is
+        // not a failure: the question a script asks `graft ls` from a
+        // directory is answered by the Roots `$GRAFT_HOME` records, on
+        // stdout and successful, with where it ran and what would make the
+        // directory a Root on stderr. `graft doctor` already reports the
+        // same registry from any directory and exits 0.
+        Err(e) if outside_every_root(&e) => return roots_listing(env, &e, args.json),
+        Err(e) => return Err(e),
+    };
     let grafts = ctx.located.store.grafts()?;
     let mut out = Output::default();
     // Grafts of two Roots for one repository can never be integrated with
@@ -1658,6 +1670,103 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
         out.stdout.push('\n');
     }
     print_refs(&ctx, &refs, &mut out.stdout);
+    Ok(out)
+}
+
+/// Whether `e` is `locate` saying this directory is in no Root: it is in no
+/// repository, several Roots are registered below it, or the repository it
+/// is in was never registered.
+fn outside_every_root(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<graft_store::StoreError>(),
+            Some(
+                graft_store::StoreError::NoRepositoryHere { .. }
+                    | graft_store::StoreError::AmbiguousRoot { .. }
+                    | graft_store::StoreError::NotRegistered { .. }
+            )
+        )
+    })
+}
+
+/// What `graft ls` reports from outside every Root: each Root `$GRAFT_HOME`
+/// records, and why listing grafts here was not the question.
+///
+/// Every Root's database is read without opening it, so listing the Roots
+/// migrates none of them and a Root this build cannot open still appears
+/// (ADR 0079), as `graft doctor`'s `roots` section does.
+fn roots_listing(env: &Environment, e: &anyhow::Error, json: bool) -> anyhow::Result<Output> {
+    let home = env.require_home()?;
+    let roots = graft_store::inspect_roots(home)?;
+    let mut out = Output::default();
+    out.notes.push(match roots.len() {
+        0 => "not inside a Root; no Root is registered on this machine yet".to_owned(),
+        1 => "not inside a Root; listing the 1 Root registered on this machine".to_owned(),
+        n => format!("not inside a Root; listing the {n} Roots registered on this machine"),
+    });
+    // Why this directory is not a Root, and the one step that changes
+    // that. Several Roots below it is the one state no refusal words
+    // (it already lists them), so it gets its step here.
+    out.notes.push(crate::agent::hint_of(e).unwrap_or_else(|| {
+        crate::agent::suggest(
+            "pick one with `graft ls --root <path>`, or `cd` into it",
+            "start graft mcp in the Root it should work on",
+        )
+        .to_owned()
+    }));
+    if json {
+        let supported = graft_store::SCHEMA_VERSION;
+        out.json = Some(serde_json::json!({
+            "roots": roots
+                .iter()
+                .map(|root| serde_json::json!({
+                    "id": root.id.map(|id| id.to_string()),
+                    "path": root.path.as_ref().map(|p| p.display().to_string()),
+                    "schema_version": root.found,
+                    "supported_schema_version": supported,
+                    "standing": crate::diagnostics::standing(root.found),
+                    "written_by": root.written_by(),
+                    "written_at": root.writer.as_ref().and_then(|w| w.opened.clone()),
+                    "error": root.error,
+                    "database": root.database().display().to_string(),
+                }))
+                .collect::<Vec<_>>(),
+            "version": env!("CARGO_PKG_VERSION"),
+        }));
+        return Ok(out);
+    }
+    if roots.is_empty() {
+        let _ = writeln!(
+            out.stdout,
+            "No Roots. Register one with {}.",
+            crate::agent::suggest("`graft init` inside a git repository", "graft_init")
+        );
+        return Ok(out);
+    }
+    // Paths are printed as they are, spaces included, and the columns are
+    // aligned by the longest one: `--json` is what a script reads.
+    let rows: Vec<(String, String)> = roots
+        .iter()
+        .map(|root| {
+            let path = root.path.as_ref().map_or_else(
+                || root.dir.display().to_string(),
+                |p| p.display().to_string(),
+            );
+            let schema = match root.found {
+                Some(version) => format!("v{version} {}", crate::diagnostics::standing(root.found)),
+                None => "unreadable".to_owned(),
+            };
+            (path, schema)
+        })
+        .collect();
+    let widths = [
+        rows.iter().map(|r| r.0.len()).max().unwrap_or(0).max(5),
+        rows.iter().map(|r| r.1.len()).max().unwrap_or(0).max(6),
+    ];
+    let _ = writeln!(out.stdout, "{:<width$}  SCHEMA", "ROOT", width = widths[0]);
+    for (path, schema) in &rows {
+        let _ = writeln!(out.stdout, "{path:<width$}  {schema}", width = widths[0]);
+    }
     Ok(out)
 }
 

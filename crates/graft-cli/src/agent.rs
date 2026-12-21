@@ -123,14 +123,20 @@ fn not_registered_hint(
         };
     }
     if let Some(root) = shares_history_with {
+        // `graft init` gives this checkout a Root of its own, and so grafts
+        // of its own: work done in them lands here and never in the Root
+        // this one shares history with. A checkout that reads that Root's
+        // objects is the one case where the work *can* land there, through
+        // `graft adopt` (which refuses a clone with its own object store,
+        // saying why).
         return if is_mcp() {
             format!(
-                "call graft_init to register it as its own Root: it shares history with the Root at {}, and a graft of one Root never lands in another",
+                "call graft_init to register it as its own Root, with its own grafts: it shares history with the Root at {}, and a graft of either Root can never land in the other; a checkout that reads that Root's object store (a worktree of it, or a clone whose objects/info/alternates lists it) is registered where it is by graft_adopt with path: \"{dir}\"",
                 root.display()
             )
         } else {
             format!(
-                "run `graft init` to register it as its own Root: it shares history with the Root at {}, and a graft of one Root never lands in another",
+                "run `graft init` to register it as its own Root, with its own grafts: it shares history with the Root at {}, and a graft of either Root can never land in the other; a checkout that reads that Root's object store (a worktree of it, or a clone whose objects/info/alternates lists it) is registered where it is by `graft adopt {dir}` in that Root",
                 root.display()
             )
         };
@@ -165,7 +171,7 @@ fn no_repository_hint(roots: &[std::path::PathBuf]) -> String {
 }
 
 /// The hint of `e`: a store refusal's next step, else the first [`Coded`]'s.
-fn hint_of(e: &anyhow::Error) -> Option<String> {
+pub(crate) fn hint_of(e: &anyhow::Error) -> Option<String> {
     for cause in e.chain() {
         if let Some(store) = cause.downcast_ref::<graft_store::StoreError>()
             && let Some(hint) = store_hint(store)

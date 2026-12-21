@@ -6,6 +6,11 @@ import { copyText } from "./CopyCommand";
 const METHODS = [
   { id: "brew", label: "brew", command: "brew install 404khai/graft/graft" },
   {
+    id: "curl",
+    label: "curl | sh",
+    command: "curl -fsSL https://raw.githubusercontent.com/404khai/graft/main/scripts/install.sh | sh",
+  },
+  {
     id: "cargo",
     label: "cargo",
     command: "cargo install --locked --git https://github.com/404khai/graft graft-cli graft-daemon",

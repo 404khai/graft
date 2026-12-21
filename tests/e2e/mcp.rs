@@ -217,8 +217,18 @@ fn an_agent_runs_the_whole_cycle_over_mcp() {
     git(r, &["branch", "land"]);
     let mut c = Client::start(home.path(), r);
 
-    // init: an unregistered repository says how to register it.
-    let e = error_of(&mut c, "graft_list", json!({}));
+    // before init: the listing answers with the Roots registered on the
+    // machine (none yet) and says how to register one; a tool that needs a
+    // Root refuses, with the code and the step.
+    let listing: Value = serde_json::from_str(&c.ok("graft_list", json!({}))).unwrap();
+    assert_eq!(listing["roots"], json!([]), "{listing}");
+    assert!(
+        listing["warnings"]
+            .to_string()
+            .contains("call graft_init to register it as a Root; its files stay where they are"),
+        "{listing}"
+    );
+    let e = error_of(&mut c, "graft_status", json!({}));
     assert_eq!(e["code"], "not_registered", "{e}");
     assert_eq!(
         e["hint"], "call graft_init to register it as a Root; its files stay where they are",

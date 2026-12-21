@@ -362,18 +362,50 @@ fn a_parent_directory_with_several_roots_lists_them() {
     registered_repo(home.path(), &one);
     registered_repo(home.path(), &two);
 
-    graft(home.path())
+    // Outside every Root `graft ls` answers with the Roots it can see, and
+    // succeeds: a script asking what is here is not met with a failure.
+    let listed = graft(home.path())
         .arg("ls")
         .current_dir(workspace.path())
         .assert()
-        .failure()
-        .stderr(predicate::str::contains("holds 2 registered Roots"))
-        .stderr(predicate::str::contains(format!(
-            "  {}\n  {}\n",
-            one.canonicalize().unwrap().display(),
-            two.canonicalize().unwrap().display()
-        )))
-        .stderr(predicate::str::contains("graft --root <path>"));
+        .success()
+        .stderr(predicate::str::contains(
+            "not inside a Root; listing the 2 Roots registered on this machine",
+        ))
+        .stderr(predicate::str::contains("graft ls --root <path>"))
+        .get_output()
+        .stdout
+        .clone();
+    let listed = String::from_utf8(listed).unwrap();
+    assert!(listed.starts_with("ROOT "), "{listed}");
+    for root in [&one, &two] {
+        assert!(
+            listed.contains(&root.canonicalize().unwrap().display().to_string()),
+            "{listed}"
+        );
+    }
+
+    let json: serde_json::Value = serde_json::from_str(&stdout_of(
+        graft(home.path())
+            .args(["ls", "--json"])
+            .current_dir(workspace.path()),
+    ))
+    .unwrap();
+    assert!(json.get("grafts").is_none(), "{json}");
+    let paths: Vec<&str> = json["roots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|root| root["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            one.canonicalize().unwrap().display().to_string(),
+            two.canonicalize().unwrap().display().to_string()
+        ]
+    );
+    assert_eq!(json["roots"][0]["standing"], "current", "{json}");
 
     // --root picks one, before or after the subcommand.
     for args in [&["--root", "two", "root"][..], &["root", "--root", "two"]] {
@@ -386,17 +418,95 @@ fn a_parent_directory_with_several_roots_lists_them() {
 }
 
 #[test]
-fn a_directory_with_no_root_below_it_is_still_not_a_repository() {
+fn a_directory_with_no_root_below_it_lists_the_roots_elsewhere() {
     let home = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
-    registered_repo(home.path(), &elsewhere.path().join("repo"));
+    let repo = elsewhere.path().join("repo");
+    registered_repo(home.path(), &repo);
+
+    // The answer is the Root that exists, on stdout, and the exit code says
+    // the question was answered. Where the command ran, and what would make
+    // it a Root, goes to stderr.
+    let repo = repo.canonicalize().unwrap().display().to_string();
+    let text = stdout_of(graft(home.path()).arg("ls").current_dir(workspace.path()));
+    assert!(text.contains(&repo), "{text}");
+    let json: serde_json::Value = serde_json::from_str(&stdout_of(
+        graft(home.path())
+            .args(["ls", "--json"])
+            .current_dir(workspace.path()),
+    ))
+    .unwrap();
+    assert_eq!(json["roots"][0]["path"], repo.as_str(), "{json}");
+    assert_eq!(json["version"], env!("CARGO_PKG_VERSION"), "{json}");
+
+    // Several other commands still refuse here: only the listing changed.
     graft(home.path())
-        .arg("ls")
+        .args(["new", "w"])
         .current_dir(workspace.path())
         .assert()
         .failure()
         .stderr(predicate::str::starts_with("graft: not a git repository: "));
+}
+
+#[test]
+fn ls_with_no_roots_registered_succeeds_and_lists_none() {
+    let home = tempfile::tempdir().unwrap();
+    let stray = tempfile::tempdir().unwrap();
+    graft(home.path())
+        .arg("ls")
+        .current_dir(stray.path())
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No Roots"))
+        .stderr(predicate::str::contains(
+            "not inside a Root; no Root is registered on this machine yet",
+        ));
+    let json: serde_json::Value = serde_json::from_str(&stdout_of(
+        graft(home.path())
+            .args(["ls", "--json"])
+            .current_dir(stray.path()),
+    ))
+    .unwrap();
+    assert_eq!(json["roots"], serde_json::json!([]), "{json}");
+}
+
+#[test]
+fn ls_in_a_clone_of_a_root_lists_the_roots_it_came_from() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let top = repo.path().canonicalize().unwrap();
+    graft(home.path())
+        .arg("init")
+        .current_dir(repo.path())
+        .assert()
+        .success();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let clone = elsewhere.path().join("clone");
+    git(
+        elsewhere.path(),
+        &["clone", "-q", repo.path().to_str().unwrap(), "clone"],
+    );
+
+    // No Root here, so the listing is the Roots; stderr says which step
+    // makes this checkout one, and what its grafts could then land in.
+    graft(home.path())
+        .arg("ls")
+        .current_dir(&clone)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(top.display().to_string()))
+        .stderr(predicate::str::contains(
+            "not inside a Root; listing the 1 Root",
+        ))
+        .stderr(predicate::str::contains(
+            "run `graft init` to register it as its own Root, with its own grafts",
+        ))
+        .stderr(predicate::str::contains(format!(
+            "shares history with the Root at {}",
+            top.display()
+        )))
+        .stderr(predicate::str::contains("`graft adopt"));
 }
 
 /// The id `graft root --json` reports for `dir`.
