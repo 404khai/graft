@@ -12,6 +12,7 @@ type Step = {
   title: string;
   body: string;
   points?: string[];
+  artifact?: "paths" | "layer" | "landing";
 };
 
 /**
@@ -26,6 +27,7 @@ const STEPS: Step[] = [
       "Each agent gets its own folder that looks and works like a normal git checkout.",
       "Virtual grafts appear in milliseconds, however big the repo is.",
     ],
+    artifact: "paths",
   },
   {
     term: "Delta",
@@ -38,13 +40,15 @@ const STEPS: Step[] = [
   },
   {
     term: "Dependencies",
-    title: "Dependencies are installed once",
-    body: "and shared, so the second agent doesn't wait for `npm install`.",
+    title: "Installed once",
+    body: "Dependencies are installed once and shared, so the second agent doesn't wait for `npm install`.",
+    artifact: "layer",
   },
   {
     term: "Landing",
     title: "When an agent is done",
     body: "Graft tests its work and lands it as an ordinary git commit.",
+    artifact: "landing",
   },
 ];
 
@@ -60,10 +64,33 @@ function Code({ text }: { text: string }) {
 }
 
 /**
- * Real output from `graft path` and `graft ls`, drawn as the widget inside the
- * first card: the folder an agent works in, and what it costs on disk.
+ * The artefact in each card is output in the shape graft prints it, quoted from
+ * `crates/graft-cli`: `graft path` and `graft ls`'s columns (`grafts.rs`), a
+ * layer line from `graft new` (`report_layers`), and `graft land`'s numbered
+ * steps and closing line (`land.rs`, `Landing::summary`).
  */
-function GraftWidget() {
+function Artifact({ kind }: { kind: NonNullable<Step["artifact"]> }) {
+  if (kind === "layer") {
+    return (
+      <div className="step-widget">
+        <p><span className="prompt">$</span> graft new api-tests</p>
+        <p className="w-line">layer node_modules: built (a91c3f0d72b8)</p>
+        <p><span className="prompt">$</span> graft new checkout-fix</p>
+        <p className="w-line">layer node_modules: reused (a91c3f0d72b8)</p>
+      </div>
+    );
+  }
+  if (kind === "landing") {
+    return (
+      <div className="step-widget">
+        <p><span className="prompt">$</span> graft land api-tests --no-push</p>
+        <p className="w-line">1. integrate: api-tests → main 4f2a1c9e2b01 (1 commit)</p>
+        <p className="w-line">2. commit: committed 9c41ab3d5f20 on main</p>
+        <p className="w-line">3. landing: 12 paths (8 added, 3 modified, 1 deleted)</p>
+        <p className="w-dim">landed api-tests on main (9c41ab3d5f20)</p>
+      </div>
+    );
+  }
   return (
     <div className="step-widget">
       <p><span className="prompt">$</span> graft path api-tests</p>
@@ -175,7 +202,7 @@ export function ScrollStatement() {
                     ))}
                   </ul>
                 )}
-                {i === 0 && <GraftWidget />}
+                {s.artifact && <Artifact kind={s.artifact} />}
               </div>
             </li>
           ))}

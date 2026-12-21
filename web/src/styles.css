@@ -745,6 +745,8 @@ button.btn { border: 0; cursor: pointer; }
 .step-body { font-size: 14px; line-height: 1.62; color: var(--ink-2); }
 .step-body code, .step-list code { font-size: 12.5px; padding: 1px 5px; border-radius: 4px; background: color-mix(in srgb, var(--panel) 74%, #fff); color: var(--ink); }
 .step-list { display: grid; gap: 11px; margin-top: 2px; }
+/* whichever block ends a card sits on its floor, so no card trails dead space */
+.step-card > :last-child { margin-top: auto; }
 .step-list li { position: relative; padding-left: 15px; font-size: 12.5px; line-height: 1.55; color: var(--ink-2); }
 .step-list li::before { content: ""; position: absolute; left: 0; top: 0.52em; width: 5px; height: 5px; border-radius: 50%; background: var(--green); }
 
@@ -753,12 +755,14 @@ button.btn { border: 0; cursor: pointer; }
   margin-top: auto; padding: 13px 14px 12px; border-radius: 16px;
   background: #fff; border: 1px solid color-mix(in srgb, var(--rule) 62%, #fff);
   box-shadow: 0 14px 28px -20px rgba(14, 18, 15, 0.5);
-  font: 400 11px/1.7 var(--font-mono); color: var(--ink-2);
+  font: 400 10.5px/1.72 var(--font-mono); color: var(--ink-2);
   display: flex; flex-direction: column; min-width: 0; overflow: hidden;
 }
 .step-widget > p { min-width: 0; }
 .step-widget .prompt { color: var(--green); margin-right: 4px; }
 .step-widget .w-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); }
+.step-widget .w-line { padding-left: 9px; text-indent: -9px; }
+.step-widget .w-dim { color: var(--muted); }
 .step-widget .w-head { display: grid; grid-template-columns: 1fr 56px 54px; gap: 10px; text-align: right; font-size: 9.5px; letter-spacing: 0.1em; color: var(--muted); border-bottom: 1px solid color-mix(in srgb, var(--rule) 55%, #fff); padding-bottom: 3px; margin-top: 2px; }
 .step-widget .w-row { display: grid; grid-template-columns: 1fr 56px 54px; gap: 10px; text-align: right; color: var(--ink); }
 .step-widget .w-head span:first-child, .step-widget .w-row span:first-child { text-align: left; }
