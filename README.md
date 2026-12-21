@@ -27,16 +27,23 @@ history.
 
 ## Install
 
-- **Prebuilt** (Linux x86_64 and aarch64 with glibc 2.35+, macOS arm64):
+- **Prebuilt** (Linux x86_64 and aarch64 with glibc 2.34+, macOS arm64).
+  Homebrew is one way to install Graft, not the way: on Linux this one
+  line is the whole install, with no package manager and no tap.
 
   ```sh
   curl -fsSL https://raw.githubusercontent.com/404khai/graft/main/scripts/install.sh | sh
   ```
 
-  It installs the latest release's `graft` and `graftd` into `~/.local/bin`
-  after checking the archive's SHA-256 ([script](scripts/install.sh); set
-  `GRAFT_INSTALL_DIR` for another directory, or pass a version: `sh -s --
-  0.4.0`). To install by hand instead, note that each archive holds a
+  It picks the archive for your platform, installs the latest release's
+  `graft` and `graftd` into `~/.local/bin` after checking the archive's
+  SHA-256 ([script](scripts/install.sh); set `GRAFT_INSTALL_DIR` for another
+  directory, or pass a version: `sh -s -- 0.4.0`). There are three release
+  archives, one per supported platform:
+  `graft-<version>-x86_64-unknown-linux-gnu.tar.gz`,
+  `graft-<version>-aarch64-unknown-linux-gnu.tar.gz` and
+  `graft-<version>-aarch64-apple-darwin.tar.gz`, each with a `.sha256`
+  beside it. To install by hand instead, note that each archive holds a
   `graft-<version>-<target>/` directory:
 
   ```sh
@@ -64,9 +71,14 @@ history.
   checkout, `cargo install --locked --path crates/graft-cli` and
   `--path crates/graft-daemon` (graftd serves virtual grafts).
 
-`graft doctor` reports what this machine supports. When reporting a bug,
-attach the file `graft doctor --report` writes (read it first: it names
-paths on your machine).
+`graft doctor` reports what this machine supports, and where Graft keeps
+its state (`$GRAFT_HOME`): `~/.local/share/graft` on Linux, `~/.graft` on
+macOS, or `~/Library/Application Support/graft` on a macOS install older
+than 0.2.0, which keeps the home it already had. That last path contains a
+space, so a script that reads it should quote it or set `GRAFT_HOME` to a
+path without one. When reporting a bug, attach the file
+`graft doctor --report` writes (read it first: it names paths on your
+machine).
 
 Graft sends no telemetry unless you opt in with `graft telemetry on`, and
 even then only to an endpoint you set in `config.toml`; there is no
