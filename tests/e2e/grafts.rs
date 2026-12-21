@@ -567,6 +567,278 @@ fn prune_allows_work_that_root_already_has() {
     s.run(&["prune", "landed"]).success();
 }
 
+/// Every file under `dir`, its name and a hash of its bytes: a whole
+/// directory's fingerprint, to say that nothing changed. Files only: a
+/// refused prune builds a scratch checkout under `$GRAFT_HOME` to see
+/// whether a branch already saves the work, and removes it again, so the
+/// only thing either leaves is its empty parent directory.
+fn fingerprint(dir: &Path) -> Vec<String> {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash as _, Hasher as _};
+
+    fn walk(dir: &Path, base: &Path, into: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let shown = path.strip_prefix(base).unwrap().display().to_string();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                let target = std::fs::read_link(&path).unwrap();
+                into.push(format!("{shown} -> {}", target.display()));
+            } else if meta.is_dir() {
+                walk(&path, base, into);
+            } else {
+                let mut hasher = DefaultHasher::new();
+                std::fs::read(&path).unwrap().hash(&mut hasher);
+                into.push(format!("{shown} {:016x}", hasher.finish()));
+            }
+        }
+    }
+
+    let mut found = Vec::new();
+    walk(dir, dir, &mut found);
+    found.sort();
+    found
+}
+
+/// `graft prune --dry-run` decides what a prune would do — including whose
+/// work it would lose — and changes nothing: not a file in a graft, not a
+/// record in the store.
+#[test]
+fn prune_dry_run_decides_without_touching_anything() {
+    let s = Setup::new();
+    s.run(&["new", "clean"]).success();
+    s.run(&["new", "dirty"]).success();
+    let clean = s.path("clean");
+    let dirty = s.path("dirty");
+    std::fs::write(dirty.join("README.md"), "edited\n").unwrap();
+    let records = s.store().grafts().unwrap();
+    let before = fingerprint(s.home.path());
+    let root_before = fingerprint(s.repo.path());
+
+    s.run(&["prune", "clean", "dirty", "--dry-run"])
+        .failure()
+        .stdout(predicate::str::contains("would prune"))
+        .stdout(predicate::str::contains("would refuse"))
+        .stdout(predicate::str::contains("clean"))
+        .stdout(predicate::str::contains("uncommitted changes: README.md"))
+        .stdout(predicate::str::contains("frees "))
+        .stdout(predicate::str::contains(
+            "shared with Root and the layer cache",
+        ))
+        .stdout(predicate::str::contains(
+            "Nothing was moved, deleted or recorded (dry run).",
+        ));
+
+    assert_eq!(before, fingerprint(s.home.path()), "a dry run touched home");
+    assert_eq!(
+        root_before,
+        fingerprint(s.repo.path()),
+        "a dry run touched Root"
+    );
+    assert_eq!(
+        records,
+        s.store().grafts().unwrap(),
+        "a dry run wrote a record"
+    );
+    assert!(clean.is_dir() && dirty.is_dir(), "a dry run removed a tree");
+    // And both are still listed, exactly as before.
+    let ls = s.stdout(&["ls"]);
+    assert!(ls.contains("clean") && ls.contains("dirty"), "{ls}");
+    s.run(&["prune", "dirty"]).failure();
+}
+
+/// A dry run answers with the same facts a real prune acts on: the same
+/// decision, in the same words.
+#[test]
+fn prune_dry_run_and_a_real_prune_agree() {
+    let s = Setup::new();
+    s.run(&["new", "ready"]).success();
+    s.run(&["new", "busy-work"]).success();
+    let path = s.path("busy-work");
+    std::fs::write(path.join("src/lib.rs"), "pub fn b() {}\n").unwrap();
+
+    s.run(&["prune", "ready", "--dry-run"])
+        .success()
+        .stdout(predicate::str::contains("would prune"));
+    s.run(&["prune", "ready"]).success();
+
+    let dry = s.run(&["prune", "busy-work", "--dry-run"]).failure();
+    let dry = String::from_utf8_lossy(&dry.get_output().stdout).into_owned();
+    let real = s.run(&["prune", "busy-work"]).failure();
+    let real = String::from_utf8_lossy(&real.get_output().stderr).into_owned();
+    let reason = "uncommitted changes: src/lib.rs";
+    assert!(dry.contains(reason), "{dry}");
+    assert!(real.contains(reason), "{real}");
+    // The refusal the dry run predicted is the one the real prune gave, in
+    // the same words, so a script can read either.
+    assert!(dry.contains("has work that pruning would lose"), "{dry}");
+    assert!(real.contains("has work that pruning would lose"), "{real}");
+    assert!(path.join("src/lib.rs").exists());
+}
+
+/// The exit code says whether every named graft would go, the reasons come
+/// either way, and `--json` carries the same facts for an agent.
+#[test]
+fn prune_dry_run_exit_codes_and_json_are_scriptable() {
+    let s = Setup::new();
+    s.run(&["new", "ok"]).success();
+    s.run(&["new", "held-work"]).success();
+    let path = s.path("held-work");
+    std::fs::write(path.join("README.md"), "edited\n").unwrap();
+
+    s.run(&["prune", "ok", "--dry-run"]).success();
+    let json = s.stdout(&["prune", "ok", "--dry-run", "--json"]);
+    assert!(json.contains("\"dry_run\":true"), "{json}");
+
+    let refused = s.run(&["prune", "ok", "held-work", "--dry-run", "--json"]);
+    let out = refused.failure().get_output().stdout.clone();
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["would_prune"], 1, "{json}");
+    assert_eq!(json["refused"], 1, "{json}");
+    let grafts = json["grafts"].as_array().unwrap();
+    let held = grafts
+        .iter()
+        .find(|g| g["name"] == "held-work")
+        .unwrap_or_else(|| panic!("{json}"));
+    assert_eq!(held["decision"], "refuse");
+    assert_eq!(held["code"], "work_would_be_lost");
+    assert_eq!(held["discarded_files"], serde_json::json!(["README.md"]));
+    assert!(
+        held["reason"].as_str().unwrap().contains("--discard"),
+        "{json}"
+    );
+
+    // A name no Root has is a refusal too, with its own code: one report,
+    // one exit status, for a script.
+    let out = s
+        .run(&["prune", "ok", "ghost", "--dry-run", "--json"])
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
+    let json: serde_json::Value = serde_json::from_slice(&out).unwrap();
+    assert_eq!(json["refused"], 1, "{json}");
+    assert_eq!(json["would_prune"], 1, "{json}");
+}
+
+/// Freed and shared come from the same accounting `graft doctor` reports,
+/// side by side, so nobody deletes 26 GB expecting 26 GB back.
+#[test]
+fn prune_dry_run_reports_freed_beside_shared_as_doctor_counts_it() {
+    let s = Setup::new();
+    s.run(&["new", "sized"]).success();
+    let out = s.stdout(&["prune", "sized", "--dry-run", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+    let graft = &json["grafts"][0];
+    let freed = graft["freed_bytes"].as_u64().unwrap();
+    let shared = graft["shared_bytes"].as_u64().unwrap();
+    let on_disk = graft["on_disk_bytes"].as_u64().unwrap();
+    assert_eq!(freed + shared, on_disk, "{json}");
+    assert_eq!(json["freed_bytes"], freed, "{json}");
+    assert_eq!(json["shared_bytes"], shared, "{json}");
+
+    let doctor = s.stdout(&["doctor", "--json"]);
+    let doctor: serde_json::Value = serde_json::from_str(&doctor).unwrap();
+    let space = &doctor["space"][0]["grafts"][0];
+    assert_eq!(space["name"], "sized");
+    assert_eq!(
+        space["freed_by_prune_bytes"].as_u64().unwrap(),
+        freed,
+        "the dry run and doctor must count the same freed bytes: {doctor}"
+    );
+    assert_eq!(space["shared_bytes"].as_u64().unwrap(), shared, "{doctor}");
+}
+
+/// A landed graft's stale tree is the case a person decides on: the dry run
+/// names the files it did not land, and the size next to them.
+#[test]
+fn prune_dry_run_of_a_landed_graft_names_what_it_did_not_land() {
+    let s = Setup::new();
+    // The landing commits in Root with git, which needs an identity.
+    git(s.repo.path(), &["config", "user.name", "Graft Test"]);
+    git(
+        s.repo.path(),
+        &["config", "user.email", "test@graft.invalid"],
+    );
+    git(s.repo.path(), &["branch", "land"]);
+    s.run(&["new", "landed", "--from", "land"]).success();
+    let path = s.path("landed");
+    std::fs::write(path.join("README.md"), "landed\n").unwrap();
+    git(&path, &["commit", "-q", "-am", "land"]);
+    s.run(&["integrate", "landed", "--onto", "land"]).success();
+    std::fs::write(path.join("README.md"), "after landing\n").unwrap();
+
+    s.run(&["prune", "landed", "--dry-run"])
+        .failure()
+        .stdout(predicate::str::contains("would refuse"))
+        .stdout(predicate::str::contains("landed"))
+        .stdout(predicate::str::contains("would lose"))
+        .stdout(predicate::str::contains(
+            "uncommitted changes it did not land: README.md",
+        ))
+        .stdout(predicate::str::contains("frees "));
+    assert!(path.join("README.md").exists());
+}
+
+/// Several names: the ones that may go, go; the ones that must not are
+/// reported and stay. The exit code says it was not all of them.
+#[test]
+fn prune_several_names_removes_what_it_can_and_reports_the_rest() {
+    let s = Setup::new();
+    s.run(&["new", "go"]).success();
+    s.run(&["new", "keep"]).success();
+    let go = s.path("go");
+    let keep = s.path("keep");
+    std::fs::write(keep.join("README.md"), "edited\n").unwrap();
+
+    s.run(&["prune", "go", "keep"])
+        .failure()
+        .stdout(predicate::str::contains("Pruned graft go"))
+        .stderr(predicate::str::contains(
+            "graft keep has work that pruning would lose",
+        ));
+    assert!(!go.exists(), "the graft that could go went");
+    assert!(
+        keep.join("README.md").exists(),
+        "the refused one is untouched"
+    );
+    let ls = s.stdout(&["ls"]);
+    assert!(!ls.contains("go ") && ls.contains("keep"), "{ls}");
+}
+
+/// `--all` is the sweep a laptop with fourteen Roots needs: every graft of
+/// this Root, with its decision and its size.
+#[test]
+fn prune_all_dry_run_names_every_graft() {
+    let s = Setup::new();
+    for name in ["one", "two", "three"] {
+        s.run(&["new", name]).success();
+    }
+    let path = s.path("two");
+    std::fs::write(path.join("README.md"), "edited\n").unwrap();
+
+    let out = s.run(&["prune", "--all", "--dry-run"]).failure();
+    let out = String::from_utf8_lossy(&out.get_output().stdout).into_owned();
+    for name in ["one", "two", "three"] {
+        assert!(out.contains(name), "{name} missing from {out}");
+    }
+    assert!(out.contains("Would prune 2 of 3 grafts"), "{out}");
+
+    // And the real sweep removes the two that may go.
+    s.run(&["prune", "--all"])
+        .failure()
+        .stdout(predicate::str::contains("Pruned graft one"))
+        .stderr(predicate::str::contains("graft two has work"));
+    let ls = s.stdout(&["ls"]);
+    assert!(ls.contains("two") && !ls.contains("one "), "{ls}");
+}
+
 #[test]
 fn diff_and_status_report_changes_against_the_base() {
     let s = Setup::new();

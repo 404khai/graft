@@ -1415,4 +1415,65 @@ mod fuse {
             .success();
         assert!(!path.exists());
     }
+
+    /// `graft prune --dry-run` reads a virtual graft's delta — the only copy
+    /// of what it holds — decides as a real prune would, and writes nothing:
+    /// no op log entry, no unmount, no file touched.
+    #[test]
+    fn prune_dry_run_of_a_virtual_graft_changes_nothing() {
+        require_fuse();
+        let home = tempfile::tempdir().unwrap();
+        let _daemon = Daemon(home.path());
+        let repo = crate::git_repo();
+        init(home.path(), repo.path());
+        let name = "dry";
+        let path = new_fuse(home.path(), repo.path(), name);
+        std::fs::write(path.join("README.md"), "edited\n").unwrap();
+        let log = || {
+            let out = graft_d(home.path())
+                .current_dir(repo.path())
+                .args(["log", name])
+                .output()
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        // In pieces, then again: both must journal the write, so the dry run
+        // below has nothing left of its own to flush.
+        let before = log();
+
+        let out = graft_d(home.path())
+            .current_dir(repo.path())
+            .args(["prune", name, "--dry-run"])
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !out.status.success(),
+            "a dry run must not report success for a refusal: {stdout}"
+        );
+        assert!(stdout.contains("would refuse"), "{stdout}");
+        assert!(stdout.contains("changes since base"), "{stdout}");
+        assert!(stdout.contains("frees "), "{stdout}");
+
+        assert_eq!(before, log(), "a dry run wrote an op log entry");
+        assert_eq!(
+            std::fs::read_to_string(path.join("README.md")).unwrap(),
+            "edited\n",
+            "a dry run touched the graft"
+        );
+        graft_d(home.path())
+            .current_dir(repo.path())
+            .args(["ls"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains(name));
+
+        // The decision the dry run reported is the one the real prune makes.
+        graft_d(home.path())
+            .current_dir(repo.path())
+            .args(["prune", name])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("would lose"));
+    }
 }

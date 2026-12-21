@@ -43,7 +43,7 @@ pub(crate) enum Held {
 }
 
 impl Held {
-    fn describe(self) -> &'static str {
+    pub(crate) fn describe(self) -> &'static str {
         match self {
             Self::Cwd => "working directory",
             Self::Executable => "executable",

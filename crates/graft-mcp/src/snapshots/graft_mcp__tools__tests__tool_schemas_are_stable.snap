@@ -562,12 +562,16 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "readOnlyHint": false,
       "title": "Remove a graft"
     },
-    "description": "Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes in its working tree that are in no commit, including a landed graft's stale tree (it landed, so only what it holds beyond the landed commit counts), and commits Root does not have. Work whose files are already on a branch (materialized, or pushed for a PR) is not lost. Also refuses while a process is working in the graft (code graft_in_use): its working directory, executable or an open file is inside, and removing the tree would pull those files out from under it; the processes are named. force discards both and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. Returns JSON {name, pruned, saved_on?}.",
+    "description": "Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes in its working tree that are in no commit, including a landed graft's stale tree (it landed, so only what it holds beyond the landed commit counts), and commits Root does not have. Work whose files are already on a branch (materialized, or pushed for a PR) is not lost. Also refuses while a process is working in the graft (code graft_in_use): its working directory, executable or an open file is inside, and removing the tree would pull those files out from under it; the processes are named. force discards both and needs confirm: true. Its working tree is moved aside at once and deleted in the background, so the name is free again immediately. With dry_run: true it decides and reports the same facts - the decision, the files and commits pruning would discard, the processes inside, and the space it would free (freed_bytes, apart from shared_bytes that Root or the layer cache keeps) - and changes nothing. Returns JSON {name, pruned, saved_on?}, or with dry_run {dry_run, would_prune, refused, freed_bytes, shared_bytes, grafts: [...]}.",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
         "confirm": {
           "description": "Required (true) with force.",
+          "type": "boolean"
+        },
+        "dry_run": {
+          "description": "Report what pruning would do, and the space it would free, without removing anything. Returns JSON {dry_run, would_prune, refused, freed_bytes, shared_bytes, grafts: [{name, decision, code?, reason?, freed_bytes?, shared_bytes?, discarded_files?, discarded_commits?, processes?, saved_on, left_in_place}]}.",
           "type": "boolean"
         },
         "force": {

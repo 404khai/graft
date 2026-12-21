@@ -287,6 +287,35 @@ fn prune_leaves_an_adopted_directory_alone() {
     assert!(f.ok(&["ls"]).contains("No grafts"), "the record stayed");
 }
 
+/// A dry run of an adopted graft says its files stay where the agent put
+/// them, and forgets nothing.
+#[test]
+fn prune_dry_run_of_an_adopted_graft_says_its_files_stay() {
+    let f = Fixture::new(&[("src/a.txt", "a\n")]);
+    let wt = f.worktree("api");
+    f.ok(&["adopt", wt.to_str().unwrap()]);
+
+    let report = f.ok(&["prune", "api", "--dry-run"]);
+    assert!(report.contains("would prune"), "{report}");
+    assert!(
+        report.contains("it would be forgotten, not deleted"),
+        "{report}"
+    );
+    assert!(report.contains(wt.to_str().unwrap()), "{report}");
+    assert!(
+        f.ok(&["ls"]).contains("api"),
+        "a dry run dropped the record"
+    );
+
+    let json: serde_json::Value =
+        serde_json::from_str(&f.ok(&["prune", "api", "--dry-run", "--json"])).unwrap();
+    assert_eq!(json["grafts"][0]["decision"], "prune");
+    assert_eq!(
+        json["grafts"][0]["left_in_place"].as_str().unwrap(),
+        wt.canonicalize().unwrap().to_str().unwrap()
+    );
+}
+
 #[test]
 fn adopt_dry_run_writes_nothing() {
     let f = Fixture::new(&[("src/a.txt", "a\n")]);

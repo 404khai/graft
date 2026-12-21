@@ -103,6 +103,11 @@ graft prune auth          # refuses if work would be lost or a process is in it;
 graft forget              # remove this Root's records; no file is touched
 ```
 
+Deciding a cleanup costs nothing and changes nothing: `graft prune --all
+--dry-run` says what pruning every graft would do, names the work it would
+discard, and prints the bytes it frees beside the bytes Root and the layer
+cache keep.
+
 From outside the repository, use `graft exec auth --root /path/to/repo --
 git status`. Every command takes `--root PATH`; from a directory that is
 in no repository (say `/workspace`, holding `/workspace/repo`), graft uses
@@ -437,8 +442,11 @@ Root's working tree and `.git` hold, what Graft's own data holds (delta
 blobs, layers, metadata), and every graft largest first with the bytes it
 occupies, the bytes pruning it frees, and the bytes it shares with Root and
 the layer cache — a graft's unchanged files and its dependency layers are
-not its own to free. See
-[ADR 0085](docs/decisions/0085-listing-names-branch-last-use-and-space.md).
+not its own to free. `graft prune --dry-run` reports the same split per
+graft, so a cleanup can be priced before it is paid for. See
+[ADR 0085](docs/decisions/0085-listing-names-branch-last-use-and-space.md)
+and
+[ADR 0087](docs/decisions/0087-a-dry-run-decides-as-the-prune-does.md).
 
 ### Use it from an agent (MCP)
 

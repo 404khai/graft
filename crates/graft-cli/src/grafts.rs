@@ -6,6 +6,7 @@
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 
 use anyhow::{Context, bail};
 use graft_core::{BackendKind, CommitId, GraftHome, GraftName, GraftState};
@@ -20,7 +21,7 @@ use graft_store::{GraftRecord, Store};
 use crate::base;
 use crate::copy_warning::Gate;
 use crate::{Environment, Output};
-use crate::{layers, timing};
+use crate::{layers, space, timing};
 
 /// Arguments for `graft new`.
 #[derive(Debug, clap::Args)]
@@ -186,16 +187,26 @@ pub(crate) struct LsArgs {
 
 /// Arguments for `graft prune`.
 #[derive(Debug, clap::Args)]
+#[allow(clippy::struct_excessive_bools)] // independent command-line flags
+#[command(
+    after_help = "Examples:\n  graft prune auth\n  graft prune --all --dry-run\n  graft prune auth api --discard --wait"
+)]
 pub(crate) struct PruneArgs {
-    /// The graft's name.
-    name: String,
+    /// The grafts to prune.
+    #[arg(required_unless_present = "all")]
+    names: Vec<String>,
+    /// Every graft of this Root, except ref grafts (read-only views of a
+    /// commit, which are cheap and pruned by name).
+    #[arg(long, conflicts_with = "names")]
+    all: bool,
     /// Prune even if work would be lost: changes in the graft's working
     /// tree that are in no commit (a landed graft's stale tree has one too),
     /// or commits Root does not have, or a process working in it. That work
     /// is discarded, and the process loses its files.
     #[arg(long, visible_alias = "force")]
     discard: bool,
-    /// Print JSON: `{name, pruned}`.
+    /// Print JSON: `{name, pruned}` for one graft, `{grafts: [...]}` for
+    /// several; `--dry-run` prints what each prune would do.
     #[arg(long)]
     json: bool,
     /// Delete the working tree before returning. By default it is moved
@@ -203,6 +214,11 @@ pub(crate) struct PruneArgs {
     /// the job if that is interrupted).
     #[arg(long)]
     wait: bool,
+    /// Say what pruning each graft would do, and change nothing: no move
+    /// aside, no delete, no record written. Exits non-zero when any graft
+    /// could not be pruned.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 impl PruneArgs {
@@ -210,10 +226,12 @@ impl PruneArgs {
     /// work has landed elsewhere.
     pub(crate) fn forced(name: String) -> Self {
         Self {
-            name,
+            names: vec![name],
+            all: false,
             discard: true,
             json: false,
             wait: false,
+            dry_run: false,
         }
     }
 }
@@ -2407,25 +2425,24 @@ fn would_lose(name: &GraftName, why: &str, record: &GraftRecord) -> anyhow::Erro
     )
 }
 
-/// Refuses to remove `dir` while a process is working inside it, naming the
-/// processes (ADR 0077). `skip` holds pids that serve the directory rather
-/// than work in it (graftd, for a virtual graft).
-fn refuse_if_in_use(
+/// The processes working inside `dir`, or `None` when the scan could not
+/// look (ADR 0077). `skip` holds pids that serve the directory rather than
+/// work in it (graftd, for a virtual graft). Not being able to look is not a
+/// reason to refuse, but it is a reason not to claim the directory is free,
+/// which the warning says.
+fn holders(
     name: &GraftName,
     dir: &Path,
     skip: &[u32],
-    out: &mut Output,
-) -> anyhow::Result<()> {
+    warnings: &mut Vec<String>,
+) -> Option<Vec<crate::processes::Holder>> {
     match crate::processes::inside(dir, skip) {
-        crate::processes::Scan::Looked(found) if found.is_empty() => Ok(()),
-        crate::processes::Scan::Looked(found) => Err(in_use(name, &found)),
-        // Not being able to look is not a reason to refuse, but it is a
-        // reason not to claim the directory is free.
+        crate::processes::Scan::Looked(found) => Some(found),
         crate::processes::Scan::Unsupported(why) => {
-            out.warnings.push(format!(
+            warnings.push(format!(
                 "could not check whether a process is working in graft {name} ({why}); nothing was checked"
             ));
-            Ok(())
+            None
         }
     }
 }
@@ -2481,17 +2498,36 @@ pub(crate) fn describe_lost(lost: &graft_root::graft::Unintegrated) -> String {
     }
 }
 
+/// Work pruning would discard, as the refusal names it: the lines to print,
+/// and the same facts kept apart for `--json`.
+#[derive(Debug, Default)]
+pub(crate) struct Risk {
+    /// The lines a refusal prints under its lead.
+    pub text: String,
+    /// Paths whose changes are in no commit.
+    pub files: Vec<PathBuf>,
+    /// Commits no other branch holds, each as the refusal words it.
+    pub commits: Vec<String>,
+}
+
+impl Risk {
+    pub(crate) fn found(self) -> Option<Self> {
+        (!self.text.is_empty()).then_some(self)
+    }
+}
+
 /// Why pruning `path` would lose work, if it would.
-fn work_at_risk(ctx: &Ctx, path: &Path) -> anyhow::Result<Option<String>> {
+fn work_at_risk(ctx: &Ctx, path: &Path) -> anyhow::Result<Option<Risk>> {
     let graft = match GraftRepo::open(path) {
         Ok(g) => g,
         Err(e) => {
-            return Ok(Some(format!(
-                "  cannot inspect the graft's repository: {e}\n"
-            )));
+            return Ok(Some(Risk {
+                text: format!("  cannot inspect the graft's repository: {e}\n"),
+                ..Risk::default()
+            }));
         }
     };
-    let mut why = String::new();
+    let mut risk = Risk::default();
     let uncommitted = graft.uncommitted_paths()?;
     if !uncommitted.is_empty() {
         let shown: Vec<_> = uncommitted
@@ -2500,16 +2536,19 @@ fn work_at_risk(ctx: &Ctx, path: &Path) -> anyhow::Result<Option<String>> {
             .map(|p| p.display().to_string())
             .collect();
         let more = uncommitted.len() - shown.len();
-        let _ = write!(why, "  uncommitted changes: {}", shown.join(", "));
+        let _ = write!(risk.text, "  uncommitted changes: {}", shown.join(", "));
         if more > 0 {
-            let _ = write!(why, " (and {more} more)");
+            let _ = write!(risk.text, " (and {more} more)");
         }
-        why.push('\n');
+        risk.text.push('\n');
+        risk.files = uncommitted;
     }
     for lost in graft.unintegrated(&ctx.located.repo)? {
-        let _ = writeln!(why, "  {}", describe_lost(&lost));
+        let line = describe_lost(&lost);
+        let _ = writeln!(risk.text, "  {line}");
+        risk.commits.push(line);
     }
-    Ok((!why.is_empty()).then_some(why))
+    Ok(risk.found())
 }
 
 /// Why a landed graft's stale tree holds work pruning would lose, if it
@@ -2520,18 +2559,20 @@ fn work_at_risk(ctx: &Ctx, path: &Path) -> anyhow::Result<Option<String>> {
 /// A landing that merged the graft into a moved target leaves the graft on
 /// its own commit, which Root never took; that is not a loss, so commits are
 /// only counted when the landed commit is in HEAD's history.
-fn landed_at_risk(path: &Path, landed: &CommitId) -> anyhow::Result<Option<String>> {
+fn landed_at_risk(path: &Path, landed: &CommitId) -> anyhow::Result<Option<Risk>> {
     use crate::integrate::git;
     let graft = match GraftRepo::open(path) {
         Ok(g) => g,
         Err(e) => {
-            return Ok(Some(format!(
-                "  cannot inspect the graft's repository: {e}\n"
-            )));
+            return Ok(Some(Risk {
+                text: format!("  cannot inspect the graft's repository: {e}\n"),
+                ..Risk::default()
+            }));
         }
     };
     let uncommitted = graft.uncommitted_paths()?;
-    let mut why = String::new();
+    let mut risk = Risk::default();
+    let why = &mut risk.text;
     if !uncommitted.is_empty() {
         // `git diff` leaves new files out, so untracked ones count too: the
         // landed commit does not have what the graft just wrote.
@@ -2564,6 +2605,7 @@ fn landed_at_risk(path: &Path, landed: &CommitId) -> anyhow::Result<Option<Strin
             }
             why.push('\n');
         }
+        risk.files = at_risk.into_iter().cloned().collect();
     }
     let head = git(path, &["rev-parse", "HEAD"]).unwrap_or_default();
     if head.trim() != landed.as_str()
@@ -2587,8 +2629,14 @@ fn landed_at_risk(path: &Path, landed: &CommitId) -> anyhow::Result<Option<Strin
             "  {} commit{are} made since it landed: it {is} on no other branch in Root",
             count.trim()
         );
+        // The same commits, named, for `--json`.
+        risk.commits = git(path, &["rev-list", &format!("{}..HEAD", landed.as_str())])
+            .unwrap_or_default()
+            .lines()
+            .map(|sha| format!("commit {} made since it landed", &sha[..sha.len().min(7)]))
+            .collect();
     }
-    Ok((!why.is_empty()).then_some(why))
+    Ok(risk.found())
 }
 
 /// Whether the graft at `path` has work its checked-out files do not hold,
@@ -2622,78 +2670,564 @@ fn beyond_checkout(ctx: &Ctx, path: &Path) -> anyhow::Result<bool> {
     Ok(false)
 }
 
-/// Removes a graft: its working tree, its pin ref in Root and its record.
-pub(crate) fn prune(args: &PruneArgs, env: &Environment) -> anyhow::Result<Output> {
-    let name = parse_name(&args.name)?;
-    let (mut ctx, record) = open_prunable(env, &name)?;
-    let path = ctx.dir(&record);
+/// What pruning one graft decided, without changing anything: the same
+/// checks, in the same order, that a real prune runs before it writes.
+#[derive(Default)]
+struct Decision {
+    /// Why it must not be pruned: the error a real prune returns, in the
+    /// same words.
+    refusal: Option<anyhow::Error>,
+    /// Its code, for `--json`.
+    code: Option<&'static str>,
+    /// The processes working in it, when that is the refusal.
+    holders: Vec<crate::processes::Holder>,
+    /// The work pruning would discard, when that is the refusal.
+    risk: Risk,
+    /// The branch its work is already on, which pruning keeps.
+    saved: Option<String>,
+    /// Its working tree, when the caller asked for it.
+    usage: Option<space::Usage>,
+    /// Why its space could not be measured, when it could not.
+    space_note: Option<String>,
+    /// What the checks could not look at.
+    warnings: Vec<String>,
+}
+
+impl Decision {
+    fn refuses(&self) -> bool {
+        self.refusal.is_some()
+    }
+}
+
+/// How a prune is being asked: to remove the graft, or for what it would do.
+#[derive(Clone, Copy)]
+enum Asking {
+    /// A real prune: it acts on the decision, so it settles a virtual graft
+    /// before reading it and does not pay for measuring space.
+    Real,
+    /// `--dry-run`: it reports, so it measures the space and leaves every
+    /// write to where it was.
+    DryRun,
+}
+
+impl Asking {
+    fn dry_run(self) -> bool {
+        matches!(self, Self::DryRun)
+    }
+
+    /// Whether it walks the graft's working tree for its space.
+    fn measures(self) -> bool {
+        self.dry_run()
+    }
+
+    /// Whether it flushes a virtual graft's unjournaled writes first, which
+    /// a dry run must not do.
+    fn settles(self) -> bool {
+        !self.dry_run()
+    }
+}
+
+/// Decides what pruning `record` would do, changing nothing.
+fn decide(
+    ctx: &Ctx,
+    record: &GraftRecord,
+    discard: bool,
+    asking: Asking,
+) -> anyhow::Result<Decision> {
+    let mut d = Decision::default();
+    let path = ctx.dir(record);
     if record.backend.is_virtual() {
-        return prune_virtual(&mut ctx, &record, args.discard, args.json);
-    }
-    let mut out = Output::default();
-    // A process working in the tree loses the files under it. An adopted
-    // graft's directory is not graft's to delete, so nothing is taken from
-    // it (ADR 0077).
-    if !args.discard
-        && record.state != GraftState::Pruned
-        && record.workdir.is_none()
-        && path.is_dir()
-    {
-        refuse_if_in_use(&name, &path, &[], &mut out)?;
-    }
-    // The lost-work check below covers the graft's branch only when its
-    // working tree is still there to check.
-    let checked = args.discard
-        || matches!(record.state, GraftState::Pruned | GraftState::Integrated)
-        || path.is_dir();
-    // An integrated graft's tree is stale, but agents may have written to it
-    // after it landed, and an adopted graft's record is what graft would
-    // forget, so both are checked too (ADR 0060). What a landed graft
-    // already landed is in Root, so only what it holds beyond the landed
-    // commit counts.
-    let mut saved = None;
-    if !args.discard && record.state != GraftState::Pruned && path.is_dir() {
-        let why = if record.state == GraftState::Integrated {
-            landed_at_risk(&path, &since_base(&ctx, &record)?)?
-        } else {
-            work_at_risk(&ctx, &path)?
-        };
-        if let Some(why) = why {
-            // A landed graft's commits are checked by `landed_at_risk`, so
-            // only other states ask whether a branch could save the tree.
-            if record.state == GraftState::Integrated || !beyond_checkout(&ctx, &path)? {
-                saved = crate::materialize::saved_on(&ctx, &record)?;
-            }
-            if saved.is_none() {
-                return Err(would_lose(&name, &why, &record));
+        decide_virtual(ctx, record, discard, asking.settles(), &mut d)?;
+    } else {
+        // A process working in the tree loses the files under it. An adopted
+        // graft's directory is not graft's to delete, so nothing is taken
+        // from it (ADR 0077).
+        if !discard
+            && record.state != GraftState::Pruned
+            && record.workdir.is_none()
+            && path.is_dir()
+            && let Some(found) = holders(&record.name, &path, &[], &mut d.warnings)
+            && !found.is_empty()
+        {
+            d.refusal = Some(in_use(&record.name, &found));
+            d.code = Some("graft_in_use");
+            d.holders = found;
+        }
+        // The lost-work check only covers the graft's branch when its working
+        // tree is still there to check. An integrated graft's tree is stale,
+        // but agents may have written to it after it landed, and an adopted
+        // graft's record is what graft would forget, so both are checked too
+        // (ADR 0060).
+        if !discard && !d.refuses() && record.state != GraftState::Pruned && path.is_dir() {
+            let risk = if record.state == GraftState::Integrated {
+                landed_at_risk(&path, &since_base(ctx, record)?)?
+            } else {
+                work_at_risk(ctx, &path)?
+            };
+            if let Some(risk) = risk {
+                // A landed graft's commits are checked by `landed_at_risk`,
+                // so only other states ask whether a branch could save the
+                // tree.
+                if record.state == GraftState::Integrated || !beyond_checkout(ctx, &path)? {
+                    d.saved = crate::materialize::saved_on(ctx, record)?;
+                }
+                if d.saved.is_none() {
+                    d.refusal = Some(would_lose(&record.name, &risk.text, record));
+                    d.code = Some("work_would_be_lost");
+                }
+                d.risk = risk;
             }
         }
     }
+    if asking.measures() {
+        (d.usage, d.space_note) = measure_graft(ctx, record);
+    }
+    Ok(d)
+}
+
+/// The decision for a virtual graft: a process inside its mount, and what
+/// its delta holds beyond where it started.
+fn decide_virtual(
+    ctx: &Ctx,
+    record: &GraftRecord,
+    discard: bool,
+    settle: bool,
+    d: &mut Decision,
+) -> anyhow::Result<()> {
+    let name = &record.name;
+    if discard || record.is_ref() || record.state == GraftState::Pruned {
+        return Ok(());
+    }
+    let mount = ctx.backend.path(name);
+    // graftd serves the mount and holds it open; it is not a process working
+    // in the graft (ADR 0077). Connected to only: deciding a prune must not
+    // start graftd.
+    let serving: Vec<u32> = graft_daemon::Client::connect(&ctx.home)
+        .ok()
+        .and_then(|mut client| client.ping().ok())
+        .map(|ping| vec![ping.pid])
+        .unwrap_or_default();
+    if mount.is_dir()
+        && let Some(found) = holders(name, &mount, &serving, &mut d.warnings)
+        && !found.is_empty()
+    {
+        d.refusal = Some(in_use(name, &found));
+        d.code = Some("graft_in_use");
+        d.holders = found;
+    }
+    if !d.refuses() {
+        let since = since_base(ctx, record)?;
+        if let Some(risk) = crate::virtual_grafts::work_at_risk(
+            &ctx.home,
+            &ctx.located,
+            &ctx.root_dir(),
+            &mount,
+            record,
+            &since,
+            settle,
+        )? {
+            d.saved = crate::materialize::saved_on(ctx, record)?;
+            if d.saved.is_none() {
+                d.refusal = Some(would_lose(name, &risk.text, record));
+                d.code = Some("work_would_be_lost");
+            }
+            d.risk = risk;
+        }
+    }
+    Ok(())
+}
+
+/// What a graft's working tree holds and how much of it pruning frees, from
+/// the same accounting `graft doctor` reports (ADR 0085).
+fn measure_graft(ctx: &Ctx, record: &GraftRecord) -> (Option<space::Usage>, Option<String>) {
+    if record.backend.is_virtual() {
+        // A virtual graft's files are served, not stored: what pruning frees
+        // is its delta, which nothing else holds. Its layers are the layer
+        // cache's, and doctor counts those apart.
+        return match crate::virtual_grafts::disk(&ctx.located, &ctx.root_dir(), record) {
+            Ok(bytes) => (
+                Some(space::Usage {
+                    on_disk: bytes,
+                    freed: bytes,
+                    shared: 0,
+                    newest_write: None,
+                }),
+                None,
+            ),
+            Err(e) => (
+                None,
+                Some(format!("cannot measure graft {}: {e}", record.name)),
+            ),
+        };
+    }
+    let path = ctx.dir(record);
+    match space::usage(&path) {
+        Ok(usage) => (Some(usage), None),
+        Err(note) => (None, Some(note)),
+    }
+}
+
+/// What a prune of several grafts asked for, and what each one answered.
+#[derive(Default)]
+struct Report {
+    /// The grafts that were pruned, or would be.
+    pruned: usize,
+    /// The grafts that were refused, or would be.
+    refused: usize,
+    /// Bytes pruning the grafts that would go frees.
+    freed: u64,
+    /// Of their working trees, the bytes that stay because Root or the
+    /// layer cache holds the same blocks.
+    shared: u64,
+    /// One JSON object per graft, for `--json`.
+    grafts: Vec<serde_json::Value>,
+}
+
+/// The grafts a prune addresses: the names given, or with `--all` every
+/// graft of this Root except the ref grafts, which are read-only views of a
+/// commit and cheap to keep.
+fn addressed(args: &PruneArgs, env: &Environment) -> anyhow::Result<Vec<GraftName>> {
+    if !args.all {
+        return args.names.iter().map(|name| parse_name(name)).collect();
+    }
+    let ctx = open(env)?;
+    let mut names = Vec::new();
+    for record in ctx.located.store.grafts()? {
+        if record.is_ref() || record.state == GraftState::Pruned {
+            continue;
+        }
+        names.push(record.name.clone());
+    }
+    Ok(names)
+}
+
+/// Removes grafts: their working trees, their pin refs in Root and their
+/// records. A graft that must not go is reported and the others still go;
+/// the exit code says whether every graft addressed was removed. `--dry-run`
+/// decides each one and reports the same facts without writing anything.
+pub(crate) fn prune(args: &PruneArgs, env: &Environment) -> anyhow::Result<(Output, ExitCode)> {
+    let names = addressed(args, env)?;
+    let mut out = Output::default();
+    if names.is_empty() {
+        return Ok((nothing_to_prune(args), ExitCode::SUCCESS));
+    }
+    // One graft is one answer: its refusal is the command's error, as it has
+    // always been. Several grafts are a report, and one refusal does not
+    // stop the rest.
+    let single = names.len() == 1;
+    let mut report = Report::default();
+    for name in names {
+        prune_addressed(args, env, &name, single, &mut report, &mut out)?;
+    }
+    if args.dry_run {
+        dry_summary(&report, &mut out);
+    }
+    let code = if report.refused > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    };
+    out.json = args
+        .json
+        .then(|| report_json(&mut report, single, args.dry_run));
+    Ok((out, code))
+}
+
+/// Pruning one of the grafts a command addressed, recording its decision in
+/// `report` and its line in `out`.
+fn prune_addressed(
+    args: &PruneArgs,
+    env: &Environment,
+    name: &GraftName,
+    single: bool,
+    report: &mut Report,
+    out: &mut Output,
+) -> anyhow::Result<()> {
+    let (mut ctx, record) = match open_prunable(env, name) {
+        Ok(found) => found,
+        Err(e) if single && !args.dry_run => return Err(e),
+        Err(e) => {
+            report.refused += 1;
+            let text = crate::agent::text(&e);
+            if args.json {
+                report.grafts.push(serde_json::json!({
+                    "name": name.as_str(),
+                    "decision": "refuse",
+                    "code": "no_such_graft",
+                    "reason": text,
+                }));
+            } else {
+                let _ = writeln!(out.stdout, "would refuse  {name}: {text}");
+            }
+            return Ok(());
+        }
+    };
+    let asking = if args.dry_run {
+        Asking::DryRun
+    } else {
+        Asking::Real
+    };
+    let decision = decide(&ctx, &record, args.discard, asking)?;
+    out.warnings.extend(decision.warnings.iter().cloned());
+    if args.dry_run {
+        report.grafts.push(dry_object(&record, &decision));
+        dry_line(&record, &decision, out);
+        count(report, &decision);
+    } else if let Some(refusal) = decision.refusal {
+        if single {
+            return Err(refusal);
+        }
+        report.refused += 1;
+        report.grafts.push(serde_json::json!({
+            "name": record.name.as_str(),
+            "pruned": false,
+            "code": decision.code,
+            "reason": crate::agent::text(&refusal),
+        }));
+        out.notes.push(crate::agent::text(&refusal));
+    } else {
+        prune_one(&mut ctx, &record, &decision, args.wait, out)?;
+        report.pruned += 1;
+        // `{name, pruned}`, with `saved_on` when its work is safe on a
+        // branch and `left_in_place` for an adopted graft.
+        let mut v = serde_json::json!({"name": record.name.as_str(), "pruned": true});
+        if let Some(branch) = &decision.saved {
+            v["saved_on"] = serde_json::json!(branch);
+        }
+        if let Some(dir) = &record.workdir {
+            v["left_in_place"] = serde_json::json!(dir.display().to_string());
+        }
+        report.grafts.push(v);
+    }
+    Ok(())
+}
+
+/// The answer for `--all` on a Root with nothing to prune.
+fn nothing_to_prune(args: &PruneArgs) -> Output {
+    let mut out = Output::stdout("No grafts to prune.\n".to_owned());
+    out.json = args.json.then(|| {
+        if args.dry_run {
+            serde_json::json!({
+                "dry_run": true,
+                "would_prune": 0,
+                "refused": 0,
+                "freed_bytes": 0,
+                "shared_bytes": 0,
+                "grafts": [],
+            })
+        } else {
+            serde_json::json!({"pruned": 0, "refused": 0, "grafts": []})
+        }
+    });
+    out
+}
+
+/// What `--json` prints for the whole run.
+fn report_json(report: &mut Report, single: bool, dry_run: bool) -> serde_json::Value {
+    if dry_run {
+        return serde_json::json!({
+            "dry_run": true,
+            "would_prune": report.pruned,
+            "refused": report.refused,
+            "freed_bytes": report.freed,
+            "shared_bytes": report.shared,
+            "grafts": report.grafts,
+        });
+    }
+    if single {
+        return report.grafts.pop().unwrap_or_default();
+    }
+    serde_json::json!({
+        "pruned": report.pruned,
+        "refused": report.refused,
+        "grafts": report.grafts,
+    })
+}
+
+/// Adds a dry run's decision to the totals.
+fn count(report: &mut Report, decision: &Decision) {
+    if decision.refuses() {
+        report.refused += 1;
+        return;
+    }
+    report.pruned += 1;
+    if let Some(usage) = decision.usage {
+        report.freed = report.freed.saturating_add(usage.freed);
+        report.shared = report.shared.saturating_add(usage.shared);
+    }
+}
+
+/// One graft's dry-run line, with what a real prune would do about it.
+fn dry_line(record: &GraftRecord, decision: &Decision, out: &mut Output) {
+    let name = &record.name;
+    let verb = if decision.refuses() {
+        "would refuse"
+    } else {
+        "would prune"
+    };
+    let space = match decision.usage {
+        Some(usage) => format!(
+            "frees {}, {} shared with Root and the layer cache",
+            human_bytes(usage.freed),
+            human_bytes(usage.shared)
+        ),
+        None => decision
+            .space_note
+            .clone()
+            .unwrap_or_else(|| "space unknown".to_owned()),
+    };
+    let _ = writeln!(out.stdout, "{verb:<12}  {:<24} {space}", name.as_str());
+    if let Some(refusal) = &decision.refusal {
+        for line in crate::agent::text(refusal).lines() {
+            let _ = writeln!(out.stdout, "    {line}");
+        }
+    }
+    if let Some(branch) = &decision.saved
+        && !decision.refuses()
+    {
+        let _ = writeln!(
+            out.stdout,
+            "    its work is already on branch {branch}, so pruning keeps it"
+        );
+    }
+    if let Some(dir) = &record.workdir
+        && !decision.refuses()
+    {
+        let _ = writeln!(
+            out.stdout,
+            "    it would be forgotten, not deleted: its files stay in {} (adopted)",
+            dir.display()
+        );
+    }
+}
+
+/// The totals a dry run ends with, and the promise it keeps.
+fn dry_summary(report: &Report, out: &mut Output) {
+    let total = report.pruned + report.refused;
+    let grafts = if total == 1 { "graft" } else { "grafts" };
+    let mut line = if report.pruned == 0 {
+        format!("Would prune nothing: all {total} {grafts} would be refused.")
+    } else if total == 1 {
+        format!(
+            "Would prune the graft, freeing {}, with {} of what it holds shared with Root and \
+             the layer cache.",
+            human_bytes(report.freed),
+            human_bytes(report.shared),
+        )
+    } else {
+        format!(
+            "Would prune {} of {total} {grafts}, freeing {}, with {} of what those trees hold \
+             shared with Root and the layer cache.",
+            report.pruned,
+            human_bytes(report.freed),
+            human_bytes(report.shared),
+        )
+    };
+    if report.refused > 0 && report.pruned > 0 {
+        let _ = write!(line, " {} would be refused.", report.refused);
+    }
+    line.push('\n');
+    line.push_str("Nothing was moved, deleted or recorded (dry run).\n");
+    out.stdout.push_str(&line);
+}
+
+/// One graft's dry-run `--json` object: the decision, the work it would
+/// discard, the processes inside it and the space it would free.
+fn dry_object(record: &GraftRecord, decision: &Decision) -> serde_json::Value {
+    let mut v = serde_json::json!({
+        "name": record.name.as_str(),
+        "state": record.state.as_str(),
+        "decision": if decision.refuses() { "refuse" } else { "prune" },
+    });
+    if let Some(code) = decision.code {
+        v["code"] = serde_json::json!(code);
+    }
+    if let Some(refusal) = &decision.refusal {
+        v["reason"] = serde_json::json!(crate::agent::text(refusal));
+    }
+    if let Some(usage) = decision.usage {
+        v["on_disk_bytes"] = serde_json::json!(usage.on_disk);
+        v["freed_bytes"] = serde_json::json!(usage.freed);
+        v["shared_bytes"] = serde_json::json!(usage.shared);
+    }
+    if let Some(note) = &decision.space_note {
+        v["space_note"] = serde_json::json!(note);
+    }
+    if !decision.risk.files.is_empty() {
+        v["discarded_files"] = serde_json::json!(
+            decision
+                .risk
+                .files
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+        );
+    }
+    if !decision.risk.commits.is_empty() {
+        v["discarded_commits"] = serde_json::json!(decision.risk.commits);
+    }
+    if !decision.holders.is_empty() {
+        v["processes"] = serde_json::json!(
+            decision
+                .holders
+                .iter()
+                .map(|h| serde_json::json!({
+                    "pid": h.pid,
+                    "command": h.command,
+                    "path": h.path.display().to_string(),
+                    "held": h.held.describe(),
+                }))
+                .collect::<Vec<_>>()
+        );
+    }
+    v["saved_on"] = serde_json::json!(decision.saved);
+    v["left_in_place"] =
+        serde_json::json!(record.workdir.as_ref().map(|d| d.display().to_string()));
+    v
+}
+
+/// Removes one graft, once [`decide`] has said it may go.
+fn prune_one(
+    ctx: &mut Ctx,
+    record: &GraftRecord,
+    decision: &Decision,
+    wait: bool,
+    out: &mut Output,
+) -> anyhow::Result<()> {
+    if record.backend.is_virtual() {
+        return prune_virtual(ctx, record, decision.saved.as_deref(), out);
+    }
+    let name = &record.name;
+    let path = ctx.dir(record);
     if record.state != GraftState::Pruned {
         ctx.located.store.set_state(record.id, GraftState::Pruned)?;
     }
-    crate::blueprints::release(&mut ctx, &record, &mut out)?;
+    crate::blueprints::release(ctx, record, out)?;
     // An adopted graft is not graft's to remove: its directory stays where
     // the agent put it, and graft only forgets the record (ADR 0051).
     let adopted = record.workdir.clone();
     if adopted.is_none() {
         // The registration names the working tree's path, so it goes first,
         // while the tree is still where it names (ADR 0036).
-        unregister(&ctx, &name, checked, &mut out)?;
+        let checked =
+            matches!(record.state, GraftState::Pruned | GraftState::Integrated) || path.is_dir();
+        unregister(ctx, name, checked, out)?;
         // Deleting a large build tree takes seconds: move it aside, then
         // delete it after returning.
-        let retired = ctx.backend.retire(&name, record.id)?;
-        if retired && (args.wait || !spawn_trash_sweeper(&ctx)) {
-            sweep_trash(&ctx, true)?;
+        let retired = ctx.backend.retire(name, record.id)?;
+        if retired && (wait || !spawn_trash_sweeper(ctx)) {
+            sweep_trash(ctx, true)?;
         }
     }
-    remove_tmp(&ctx, record.id)?;
+    remove_tmp(ctx, record.id)?;
     ctx.located.repo.unpin(record.id)?;
     ctx.located.store.delete_graft(record.id)?;
-    out.stdout = pruned_line(&name, saved.as_deref(), adopted.as_deref());
-    Ok(out.json_if(args.json, || {
-        pruned_json(&name, saved.as_deref(), adopted.as_deref())
-    }))
+    out.stdout.push_str(&pruned_line(
+        name,
+        decision.saved.as_deref(),
+        adopted.as_deref(),
+    ));
+    Ok(())
 }
 
 /// What prune prints: the graft, the branch its work is safe on, and the
@@ -2711,19 +3245,6 @@ fn pruned_line(name: &GraftName, saved: Option<&str>, adopted: Option<&Path>) ->
         );
     }
     line
-}
-
-/// `{name, pruned}`, with `saved_on` when its work is safe on a branch and
-/// `left_in_place` for an adopted graft.
-fn pruned_json(name: &GraftName, saved: Option<&str>, adopted: Option<&Path>) -> serde_json::Value {
-    let mut v = serde_json::json!({"name": name.as_str(), "pruned": true});
-    if let Some(b) = saved {
-        v["saved_on"] = serde_json::json!(b);
-    }
-    if let Some(dir) = adopted {
-        v["left_in_place"] = serde_json::json!(dir);
-    }
-    v
 }
 
 /// Starts `graft __empty-trash` for this Root, detached, with no stdio
@@ -2816,46 +3337,21 @@ fn since_base(ctx: &Ctx, record: &GraftRecord) -> anyhow::Result<graft_core::Com
     Ok(record.base_commit.clone())
 }
 
-/// Prunes a FUSE graft: graftd unmounts it (lazily if busy), then the empty
-/// mount point, pin and record go. A virtual graft's delta is the only copy
-/// of what it holds, so work its files do not have elsewhere is refused.
+/// Removes a virtual graft: graftd unmounts it (lazily if busy) and drops its
+/// delta, then the mount point, pin and record go. [`decide`] has already
+/// refused it if its delta is the only copy of what it holds.
 fn prune_virtual(
     ctx: &mut Ctx,
     record: &GraftRecord,
-    force: bool,
-    json: bool,
-) -> anyhow::Result<Output> {
+    saved: Option<&str>,
+    out: &mut Output,
+) -> anyhow::Result<()> {
     let name = &record.name;
-    let mut out = Output::default();
-    let mut client = daemon(&ctx.home, &mut out)?;
-    let mut saved = None;
-    if !record.is_ref() && record.state != GraftState::Pruned && !force {
-        let mount = ctx.backend.path(name);
-        // graftd serves the mount and holds it open; it is not a process
-        // working in the graft (ADR 0077).
-        let serving: Vec<u32> = client.ping().map(|p| vec![p.pid]).unwrap_or_default();
-        if mount.is_dir() {
-            refuse_if_in_use(name, &mount, &serving, &mut out)?;
-        }
-        let since = since_base(ctx, record)?;
-        if let Some(why) = crate::virtual_grafts::work_at_risk(
-            &ctx.home,
-            &ctx.located,
-            &ctx.root_dir(),
-            &mount,
-            record,
-            &since,
-        )? {
-            saved = crate::materialize::saved_on(ctx, record)?;
-            if saved.is_none() {
-                return Err(would_lose(name, &why, record));
-            }
-        }
-    }
+    let mut client = daemon(&ctx.home, out)?;
     if record.state != GraftState::Pruned {
         ctx.located.store.set_state(record.id, GraftState::Pruned)?;
     }
-    crate::blueprints::release(ctx, record, &mut out)?;
+    crate::blueprints::release(ctx, record, out)?;
     // graftd unmounts and removes the mount point, staging files, .git,
     // delta and blobs nothing else uses.
     let pruned = client.prune(&ctx.located.record.id, name)?;
@@ -2871,17 +3367,16 @@ fn prune_virtual(
     }
     ReflinkBackend::new(ctx.backend.mounts().join(".layer-build")).prune(name, record.id)?;
     // A registered virtual graft is locked, so its registration is always
-    // there for the lost-work check above. Ref grafts are never registered.
+    // there for the lost-work check. Ref grafts are never registered.
     if !record.is_ref() {
-        unregister(ctx, name, true, &mut out)?;
+        unregister(ctx, name, true, out)?;
     }
     remove_tmp(ctx, record.id)?;
     ctx.located.repo.unpin(record.id)?;
     ctx.located.store.delete_graft(record.id)?;
-    out.stdout = pruned_line(name, saved.as_deref(), None);
-    Ok(out.json_if(json, || pruned_json(name, saved.as_deref(), None)))
+    out.stdout.push_str(&pruned_line(name, saved, None));
+    Ok(())
 }
-
 /// Arguments for `graft log`.
 #[derive(Debug, clap::Args)]
 pub(crate) struct LogArgs {

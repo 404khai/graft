@@ -141,6 +141,49 @@ fn prune_refuses_while_a_process_holds_a_file_open_in_the_graft() {
     s.run(&["prune", "held"]).success();
 }
 
+/// A dry run says the graft is in use, names the pid and its command, and
+/// leaves everything where it is.
+#[test]
+fn prune_dry_run_names_a_process_working_in_the_graft() {
+    let s = Setup::new();
+    s.run(&["new", "busy"]).success();
+    let path = s.path("busy");
+    let holder = Alive::spawn(&path, "exec sleep 60");
+
+    s.run(&["prune", "busy", "--dry-run"])
+        .failure()
+        .stdout(predicate::str::contains("would refuse"))
+        .stdout(predicate::str::contains(format!("pid {}", holder.0.id())))
+        // Linux reads the command line, macOS the command name from `lsof`.
+        .stdout(predicate::str::contains("(sleep"))
+        .stdout(predicate::str::contains("working directory"))
+        .stdout(predicate::str::contains(path.to_str().unwrap()));
+
+    let out = s.run(&["prune", "busy", "--dry-run", "--json"]);
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.failure().get_output().stdout).unwrap();
+    assert_eq!(json["grafts"][0]["decision"], "refuse");
+    assert_eq!(json["grafts"][0]["code"], "graft_in_use");
+    assert_eq!(json["grafts"][0]["processes"][0]["pid"], holder.0.id());
+    assert!(
+        json["grafts"][0]["processes"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("sleep"),
+        "{json}"
+    );
+    assert!(
+        path.join("src/lib.rs").exists(),
+        "a dry run touched the graft"
+    );
+
+    drop(holder);
+    s.run(&["prune", "busy", "--dry-run"])
+        .success()
+        .stdout(predicate::str::contains("would prune"));
+    assert!(path.exists());
+}
+
 /// `--discard` is the override, and it removes the tree anyway.
 #[test]
 fn prune_discards_a_graft_a_process_is_working_in() {
