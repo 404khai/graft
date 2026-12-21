@@ -195,8 +195,9 @@ pub(crate) fn work_at_risk(
     mount: &Path,
     record: &GraftRecord,
     since: &graft_core::CommitId,
-) -> anyhow::Result<Option<String>> {
-    let mut why = String::new();
+    settle: bool,
+) -> anyhow::Result<Option<crate::grafts::Risk>> {
+    let mut risk = crate::grafts::Risk::default();
     let mut warnings = Vec::new();
     let changes = diffs_since(
         home,
@@ -204,10 +205,7 @@ pub(crate) fn work_at_risk(
         root_dir,
         mount,
         record,
-        Read {
-            since,
-            settle: true,
-        },
+        Read { since, settle },
         &mut warnings,
     )?;
     if !changes.is_empty() {
@@ -221,11 +219,12 @@ pub(crate) fn work_at_risk(
         } else {
             format!("changes since it landed at {}", since.short(7))
         };
-        let _ = write!(why, "  {what}: {}", shown.join(", "));
+        let _ = write!(risk.text, "  {what}: {}", shown.join(", "));
         if changes.len() > shown.len() {
-            let _ = write!(why, " (and {} more)", changes.len() - shown.len());
+            let _ = write!(risk.text, " (and {} more)", changes.len() - shown.len());
         }
-        why.push('\n');
+        risk.text.push('\n');
+        risk.files = changes.iter().map(|d| d.change.path.clone()).collect();
     }
     if since == &record.base_commit && has_git(located, root_dir, mount, record) {
         // A landed graft's delta already holds what its own commits changed,
@@ -233,15 +232,17 @@ pub(crate) fn work_at_risk(
         match GraftRepo::open(mount).and_then(|g| g.unintegrated(&located.repo)) {
             Ok(lost) => {
                 for l in lost {
-                    let _ = writeln!(why, "  {}", crate::grafts::describe_lost(&l));
+                    let line = crate::grafts::describe_lost(&l);
+                    let _ = writeln!(risk.text, "  {line}");
+                    risk.commits.push(line);
                 }
             }
             Err(e) => {
-                let _ = writeln!(why, "  cannot inspect the graft's commits: {e}");
+                let _ = writeln!(risk.text, "  cannot inspect the graft's commits: {e}");
             }
         }
     }
-    Ok((!why.is_empty()).then_some(why))
+    Ok(risk.found())
 }
 
 /// Whether virtual graft `record`, mounted at `mount`, has git state yet:

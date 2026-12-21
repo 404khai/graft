@@ -124,6 +124,45 @@ fn bytes(path: &Path) -> Option<u64> {
     graft_fs::tree_usage(path).ok().map(|u| u.allocated)
 }
 
+/// One graft's working tree, measured once: what it holds, how much of that
+/// pruning frees, and how much stays because Root or the layer cache holds
+/// the same blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Usage {
+    /// Allocated bytes of the tree.
+    pub on_disk: u64,
+    /// Of those, the bytes no other file shares: what pruning frees.
+    pub freed: u64,
+    /// Of those, the bytes shared with Root's working tree or the layer
+    /// cache, which pruning does not free.
+    pub shared: u64,
+    /// The newest write the walk saw, in milliseconds since the Unix epoch.
+    pub newest_write: Option<i64>,
+}
+
+impl Usage {
+    /// One measurement split into what pruning frees and what it does not.
+    /// This is the only place freed bytes are computed, so `graft doctor`
+    /// and `graft prune --dry-run` cannot disagree about what pruning costs
+    /// a person their disk.
+    fn of(usage: &graft_fs::TreeUsage) -> Self {
+        Self {
+            on_disk: usage.allocated,
+            freed: usage.unshared,
+            shared: usage.allocated.saturating_sub(usage.unshared),
+            newest_write: usage.newest_write,
+        }
+    }
+}
+
+/// Walks a graft's working tree once and splits it (ADR 0085). `graft
+/// doctor` and `graft prune --dry-run` both measure through here.
+pub(crate) fn usage(path: &Path) -> Result<Usage, String> {
+    graft_fs::tree_usage(path)
+        .map(|u| Usage::of(&u))
+        .map_err(|e| format!("cannot measure {}: {e}", path.display()))
+}
+
 /// Measures one Root's directory and every graft it records.
 pub(crate) fn measure(root: &graft_store::RootSchema) -> RootSpace {
     let mut space = RootSpace::default();
@@ -208,14 +247,14 @@ fn graft_space(dir: &Path, g: &graft_store::GraftSummary) -> GraftSpace {
         ));
         return space;
     }
-    match graft_fs::tree_usage(&path) {
-        Ok(usage) => {
-            space.on_disk = Some(usage.allocated);
-            space.freed = Some(usage.unshared);
-            space.shared = Some(usage.allocated.saturating_sub(usage.unshared));
-            space.newest_write = usage.newest_write;
+    match usage(&path) {
+        Ok(measured) => {
+            space.on_disk = Some(measured.on_disk);
+            space.freed = Some(measured.freed);
+            space.shared = Some(measured.shared);
+            space.newest_write = measured.newest_write;
         }
-        Err(e) => space.note = Some(format!("cannot measure {}: {e}", path.display())),
+        Err(note) => space.note = Some(note),
     }
     space
 }

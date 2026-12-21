@@ -156,9 +156,10 @@ ends. Exit status 0 means your tree adds no failure.",
         after_help = "Examples:\n  graft compare auth -- cargo test -q\n  graft compare auth --against origin/main -- pnpm playwright test\n  graft compare auth -- pytest -q --json"
     )]
     Compare(compare::CompareArgs),
-    /// Remove a graft. Refuses if work would be lost (not on Root or a
+    /// Remove grafts. Refuses if work would be lost (not on Root or a
     /// branch, including edits made in a landed graft's stale tree), unless
-    /// --discard (or --force).
+    /// --discard (or --force). `--dry-run` says what each prune would do,
+    /// and the space it would free, without changing anything.
     Prune(grafts::PruneArgs),
     /// Write a graft's files out as a plain directory or a branch (commit, push) for a PR.
     Materialize(materialize::MaterializeArgs),
@@ -555,7 +556,7 @@ fn execute(command: Command, env: &Environment) -> anyhow::Result<ExitCode> {
         Command::Log(args) => ok(grafts::log(&args, env))?,
         Command::Ref(args) => ok(refs::run(&args, env))?,
         Command::Compare(args) => compare::run(&args, env)?,
-        Command::Prune(args) => ok(grafts::prune(&args, env))?,
+        Command::Prune(args) => grafts::prune(&args, env)?,
         Command::Materialize(args) => ok(materialize::materialize(&args, env))?,
         Command::Import(args) => ok(materialize::import(&args, env))?,
         Command::Bud(args) => ok(rings::bud(&args, env))?,
