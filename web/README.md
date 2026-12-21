@@ -10,7 +10,7 @@ npm run figures  # regenerate the blog's Anatomy figures (src/generated/)
 npm run og       # re-render public/og.png, the 1200×630 link preview (needs Chrome)
 ```
 
-Three pages: `index.html` (home), `docs.html` (`src/docs/`, hash-routed: `#quickstart`, `#commands`…) and `changelog.html` (`src/changelog/`).
+Pages: the home page (`src/App.tsx`), `docs.html` (`src/docs/`), `changelog.html` (`src/changelog/`), `benchmarks.html` (`src/benchmarks/`) and the blog.
 
 - `src/docs/content.tsx`: every docs page and section; add a page to `PAGES` and it appears in the sidebar, search and overview grid.
 - `src/changelog/main.tsx`: `ENTRIES`, newest first, one per merged PR or group of PRs.
@@ -18,11 +18,11 @@ Three pages: `index.html` (home), `docs.html` (`src/docs/`, hash-routed: `#quick
 - `src/components/Flora.tsx`: the `public/` illustrations, placed so they peek in from an edge.
 - `src/styles.css`: design tokens (`:root`) and all styles; breakpoints at 1100, 900 and 640px.
 - `src/components/`: one component per page section.
-- Benchmark figures name the directory under `bench/results` they were measured in; `Compare.tsx` links each run, and `AtWork.tsx` names the directories in each card's source line. The terminal in `ProductShot.tsx` is illustrative.
+- Benchmark figures live in `src/benchmarks/tables.ts` and nowhere else: the home section (`components/Compare.tsx`) renders the two head-to-head tables, and `/benchmarks` (`src/benchmarks/BenchmarksPage.tsx`) renders all of them. Every table names the files under `bench/results` it was measured in, and `scripts/check-benchmarks.mjs` (run by the `ci scripts` job) fails when one of them is renamed or deleted. `AtWork.tsx` names the directories in each card's source line. The terminal in `ProductShot.tsx` is illustrative.
 
 ## Routes
 
-One app (`index.html`, `src/main.tsx`, routes in `src/routes.tsx`): `/`, `/docs`, `/docs/<page>`, `/changelog`, `/blog` and `/blog/<slug>`. `npm run build` prerenders every route to HTML (`scripts/prerender.mjs`), so pages work with JavaScript off and crawlers, link previews and AI agents get real content; it also writes `llms.txt`, `llms-full.txt`, `blog/<slug>.md`, `sitemap.xml` and `robots.txt`. Fonts are self-hosted (Fontsource), preloaded and cached as immutable assets. The host must rewrite unknown paths to `/index.html`: `vercel.json` does this on Vercel (static files are still served first), and `npm run dev` and `npm run preview` already do.
+One app (`index.html`, `src/main.tsx`, routes in `src/routes.tsx`): `/`, `/docs`, `/docs/<page>`, `/benchmarks`, `/changelog`, `/blog` and `/blog/<slug>`. `npm run build` prerenders every route to HTML (`scripts/prerender.mjs`), so pages work with JavaScript off and crawlers, link previews and AI agents get real content; it also writes `llms.txt`, `llms-full.txt`, `blog/<slug>.md`, `sitemap.xml` and `robots.txt`. Fonts are self-hosted (Fontsource), preloaded and cached as immutable assets. The host must rewrite unknown paths to `/index.html`: `vercel.json` does this on Vercel (static files are still served first), and `npm run dev` and `npm run preview` already do.
 
 - `src/blog/posts.ts`: blog posts as blocks (render as HTML, copy as Markdown). Figures are built by `scripts/build-figures.mjs` with the vendored Anatomy kit (`vendor/anatomy/`, MIT).
 - `src/docs/brand.tsx`: the brand guidelines page.

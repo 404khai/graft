@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 import { App } from "./App";
+import { Benchmarks } from "./benchmarks/BenchmarksPage";
 import { Blog } from "./blog/BlogPage";
 import { POSTS } from "./blog/posts";
 import { Changelog } from "./changelog/ChangelogPage";
@@ -24,6 +25,13 @@ export const ROUTES: Route[] = [
     description: p.summary,
     element: () => <Docs initial={p.id} />,
   })),
+  {
+    path: "/benchmarks",
+    title: "Graft benchmarks: grafts against git worktrees",
+    description:
+      "Create, start, prune, landing and inside-the-workspace numbers for Graft against git worktrees, on XFS with reflinks and on ext4 without, each table linked to the run file it came from.",
+    element: () => <Benchmarks />,
+  },
   { path: "/changelog", title: "Graft changelog", description: "Everything that has landed in Graft, newest first, linked to its pull request.", element: () => <Changelog /> },
   {
     path: "/blog",
