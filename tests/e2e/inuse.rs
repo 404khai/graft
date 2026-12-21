@@ -154,7 +154,8 @@ fn prune_dry_run_names_a_process_working_in_the_graft() {
         .failure()
         .stdout(predicate::str::contains("would refuse"))
         .stdout(predicate::str::contains(format!("pid {}", holder.0.id())))
-        .stdout(predicate::str::contains("sleep 60"))
+        // Linux reads the command line, macOS the command name from `lsof`.
+        .stdout(predicate::str::contains("(sleep"))
         .stdout(predicate::str::contains("working directory"))
         .stdout(predicate::str::contains(path.to_str().unwrap()));
 
