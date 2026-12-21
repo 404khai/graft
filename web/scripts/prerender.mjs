@@ -90,6 +90,7 @@ const llms = [
   "",
   "## Optional",
   `- [Everything as one text file](${SITE}/llms-full.txt)`,
+  `- [Benchmarks](${SITE}/benchmarks): grafts against git worktrees, every table linked to its run`,
   `- [Changelog](${SITE}/changelog): every release, linked to its pull request`,
   "",
 ].join("\n");

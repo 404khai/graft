@@ -6,13 +6,13 @@ import { GraftLogo } from "./GraftLogo";
 const links = [
   { label: "Docs", href: "/docs" },
   { label: "Features", href: "/#features" },
-  { label: "Benchmarks", href: "/#at-work" },
+  { label: "Benchmarks", href: "/benchmarks" },
   { label: "MCP", href: "/docs/mcp" },
   { label: "Blog", href: "/blog" },
   { label: "Changelog", href: "/changelog" },
 ];
 
-export function Nav({ current }: { current?: "Docs" | "Changelog" | "Blog" }) {
+export function Nav({ current }: { current?: "Docs" | "Changelog" | "Blog" | "Benchmarks" }) {
   const [open, setOpen] = useState(false);
 
   return (

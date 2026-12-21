@@ -1,0 +1,19 @@
+/* Benchmarks page: the home section's tables in full, plus the runs behind them. */
+.bench-page { padding-bottom: 0; }
+.bench-page .section-head { padding-bottom: 40px; }
+.bench-page h1 {
+  max-width: 900px;
+  font: 700 clamp(40px, 5.4vw, 76px)/1 var(--font-display);
+  letter-spacing: -0.03em;
+}
+.bench-contents { display: flex; flex-wrap: wrap; gap: 10px; margin: 0 var(--gutter) 56px; }
+.bench-contents a {
+  display: inline-flex; align-items: center; gap: 8px;
+  padding: 8px 14px; border: 1px solid var(--rule);
+  font-size: 13px; color: var(--ink-2); transition: border-color .15s, color .15s;
+}
+.bench-contents a:hover { border-color: var(--ink); color: var(--ink); }
+.bench-contents span { font-size: 12px; color: var(--muted); }
+.compare-block[id] { scroll-margin-top: 96px; }
+.bench-loses { scroll-margin-top: 96px; padding-top: 56px; }
+.bench-page .compare-method-note { margin-bottom: 72px; }

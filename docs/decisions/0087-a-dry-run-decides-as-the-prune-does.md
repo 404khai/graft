@@ -1,4 +1,4 @@
-# 0086: A dry run decides with the same code as the prune it describes
+# 0087: A dry run decides with the same code as the prune it describes
 Status: accepted
 
 ## Context

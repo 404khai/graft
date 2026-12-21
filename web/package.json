@@ -9,7 +9,8 @@
     "preview": "vite preview",
     "figures": "node scripts/build-figures.mjs",
     "cli": "node scripts/build-cli-reference.mjs",
-    "og": "sh scripts/og.sh"
+    "og": "sh scripts/og.sh",
+    "check:benchmarks": "node scripts/check-benchmarks.mjs"
   },
   "dependencies": {
     "@fontsource-variable/funnel-display": "^5.3.0",

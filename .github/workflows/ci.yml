@@ -38,6 +38,13 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
+      # The site's benchmark tables cite run directories and files under
+      # bench/results/; this fails when one is renamed or deleted. Reading the
+      # TypeScript module needs a Node that strips types on import.
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - run: node web/scripts/check-benchmarks.mjs
       - run: shellcheck scripts/ci-rescue-macos.sh scripts/test-ci-rescue-macos.sh scripts/check-adrs.sh scripts/test-check-adrs.sh
       - run: bash scripts/test-ci-rescue-macos.sh
       - run: bash scripts/test-check-adrs.sh

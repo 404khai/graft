@@ -88,7 +88,8 @@ enum Command {
     /// an agent's copy) as a graft, so status, diff, radar and integrate
     /// work on it where it is.
     Adopt(adopt::AdoptArgs),
-    /// List grafts with their state, branch, last use, changes and disk use.
+    /// List grafts with their state, branch, last use, changes and disk use,
+    /// or, outside every Root, the Roots registered on this machine.
     Ls(grafts::LsArgs),
     /// Print a graft's working-tree path, e.g. `cd "$(graft path auth)"`.
     Path(grafts::PathArgs),

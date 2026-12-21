@@ -49,9 +49,21 @@ export const PAGES: DocPage[] = [
         body: (
           <>
             <p>
-              Prebuilt binaries cover Linux x86_64 and aarch64, and macOS arm64. Download an archive
-              from the <a href={`${GH}/releases`}>releases</a>, verify it, and put <code>graft</code>{" "}
-              and <code>graftd</code> on your <code>PATH</code>. Or install both with Homebrew:
+              Prebuilt binaries cover Linux x86_64 and aarch64 (glibc 2.34+) and macOS arm64.
+              Homebrew is one way to install Graft, not the way: on Linux this one line is the whole
+              install, and it needs no package manager. It downloads the archive for your platform,
+              checks its SHA-256, and puts <code>graft</code> and <code>graftd</code> in{" "}
+              <code>~/.local/bin</code>.
+            </p>
+            <Code>{`curl -fsSL https://raw.githubusercontent.com/404khai/graft/main/scripts/install.sh | sh`}</Code>
+            <p>
+              The archives are also on the <a href={`${GH}/releases`}>releases</a> page, one per
+              platform with a <code>.sha256</code> beside it:{" "}
+              <code>graft-&lt;version&gt;-x86_64-unknown-linux-gnu.tar.gz</code>,{" "}
+              <code>graft-&lt;version&gt;-aarch64-unknown-linux-gnu.tar.gz</code> and{" "}
+              <code>graft-&lt;version&gt;-aarch64-apple-darwin.tar.gz</code>. Each holds a{" "}
+              <code>graft-&lt;version&gt;-&lt;target&gt;/</code> directory with the two binaries. Or
+              install both with Homebrew:
             </p>
             <Code>{`brew install 404khai/graft/graft`}</Code>
             <p>To verify a downloaded archive:</p>
@@ -68,7 +80,11 @@ export const PAGES: DocPage[] = [
             <p>
               <code>graft doctor</code> reports the platform, the filesystem your repository is on,
               whether it supports reflinks (tested by cloning a scratch file), where{" "}
-              <code>$GRAFT_HOME</code> is, and whether FUSE and NFS are available.
+              <code>$GRAFT_HOME</code> is, and whether FUSE and NFS are available. The home is{" "}
+              <code>~/.local/share/graft</code> on Linux and <code>~/.graft</code> on macOS; an
+              install older than 0.2.0 keeps <code>~/Library/Application Support/graft</code>, whose
+              path contains a space, so quote it in a script or set <code>GRAFT_HOME</code> to a path
+              without one.
             </p>
             <Code>{`graft doctor`}</Code>
           </>
