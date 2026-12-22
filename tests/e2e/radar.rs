@@ -105,7 +105,7 @@ fn same_function_is_symbol_level_and_different_functions_path_level() {
     let c = f.new_graft("c");
     let early = f.ok(&["radar"]);
     assert!(
-        early.starts_with("No overlaps between live grafts.\n"),
+        early.starts_with("No overlaps between live grafts of this Root.\n"),
         "{early}"
     );
     assert_eq!(early.matches("nothing changed").count(), 3, "{early}");
@@ -809,7 +809,7 @@ fn json_keeps_its_keys_and_adds_hunks_additively() {
     edit(&b, DOCS, "line 30\n", "b 30\n");
     let v = f.json(&[]);
     let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
-    assert_eq!(keys, ["notes", "overlaps", "work"], "{v}");
+    assert_eq!(keys, ["notes", "overlaps", "second_roots", "work"], "{v}");
     let row = v["overlaps"][0].as_object().unwrap();
     let row_keys: Vec<&str> = row.keys().map(String::as_str).collect();
     assert_eq!(
@@ -865,4 +865,237 @@ fn notice_names_the_graft_toml_it_means_and_what_it_lacks() {
         "the note names the file and the base it read: {table}"
     );
     assert!(table.contains("add to graft.toml and commit"), "{table}");
+}
+
+/// The Root a directory belongs to, as `graft root --json` names it.
+fn root_id(home: &Path, dir: &Path) -> String {
+    let out = graft(home)
+        .args(["root", "--json"])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "graft root in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    v["root"].as_str().unwrap().to_owned()
+}
+
+/// Two Roots for one repository on one machine, each holding a live graft:
+/// the case radar cannot see across (ADR 0074). The first Root is
+/// registered from a worktree, then the worktree is removed and the
+/// repository registers again, which is the second Root this machine
+/// reports.
+struct TwoRoots {
+    home: tempfile::TempDir,
+    repo: tempfile::TempDir,
+    elsewhere: tempfile::TempDir,
+    worktree: PathBuf,
+    other: String,
+}
+
+impl TwoRoots {
+    fn new() -> Self {
+        let home = tempfile::tempdir().unwrap();
+        let repo = git_repo();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let worktree = elsewhere.path().join("wt");
+        git(
+            repo.path(),
+            &[
+                "worktree",
+                "add",
+                "-q",
+                worktree.to_str().unwrap(),
+                "-b",
+                "feat",
+            ],
+        );
+        graft(home.path())
+            .arg("init")
+            .current_dir(&worktree)
+            .assert()
+            .success();
+        let other = root_id(home.path(), &worktree);
+        let alpha = new_graft_at(home.path(), &worktree, "alpha");
+        std::fs::write(alpha.join("README.md"), "from the other Root\n").unwrap();
+        git(
+            repo.path(),
+            &["worktree", "remove", "--force", worktree.to_str().unwrap()],
+        );
+        graft(home.path())
+            .arg("init")
+            .current_dir(repo.path())
+            .assert()
+            .success();
+        let this = root_id(home.path(), repo.path());
+        assert_ne!(other, this);
+        let beta = new_graft_at(home.path(), repo.path(), "beta");
+        std::fs::write(beta.join("README.md"), "from this Root\n").unwrap();
+        Self {
+            home,
+            repo,
+            elsewhere,
+            worktree,
+            other,
+        }
+    }
+
+    fn run(&self, args: &[&str]) -> String {
+        let out = graft(self.home.path())
+            .args(args)
+            .current_dir(self.repo.path())
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn json(&self, args: &[&str]) -> serde_json::Value {
+        serde_json::from_str(&self.run(args)).unwrap()
+    }
+}
+
+/// `graft radar` searches one Root, so a graft of the same repository under
+/// another Root can collide with these and radar cannot see it. The report
+/// names the Root it did not search instead of leaving "no overlaps" alone,
+/// and the JSON carries it under its own key.
+#[test]
+fn radar_names_the_other_root_of_this_repository_it_did_not_search() {
+    let t = TwoRoots::new();
+    let text = t.run(&["radar"]);
+    assert!(
+        text.contains(&t.other) && text.contains("did not search"),
+        "the warning names the other Root: {text}"
+    );
+    assert!(
+        text.contains("a graft there can collide with these and radar cannot see it"),
+        "{text}"
+    );
+    assert!(
+        text.contains("the checkout it was registered from is gone"),
+        "the warning says why that Root is there: {text}"
+    );
+    // The green verdict is qualified by both the warning and its own scope.
+    assert!(
+        text.contains("No overlaps between live grafts of this Root."),
+        "{text}"
+    );
+
+    assert!(
+        t.worktree.starts_with(t.elsewhere.path()),
+        "{}",
+        t.worktree.display()
+    );
+    let v = t.json(&["radar", "--json"]);
+    assert_eq!(v["overlaps"].as_array().unwrap().len(), 0, "{v}");
+    assert_eq!(v["second_roots"][0]["root"], t.other, "{v}");
+    assert_eq!(
+        v["second_roots"][0]["path"],
+        t.worktree.display().to_string(),
+        "{v}"
+    );
+    assert_eq!(v["second_roots"][0]["path_state"], "missing", "{v}");
+}
+
+/// `--check` and `--forecast` search the same one Root, and forecast
+/// promises even less: it says so, and its JSON carries the Roots too.
+#[test]
+fn check_and_forecast_name_the_root_they_did_not_search() {
+    let t = TwoRoots::new();
+    let checked = t.run(&["radar", "--check"]);
+    assert!(checked.contains(&t.other), "{checked}");
+
+    let forecast = t.run(&["radar", "--forecast"]);
+    assert!(
+        forecast.contains(&t.other) && forecast.contains("radar --forecast cannot see it"),
+        "{forecast}"
+    );
+    assert!(
+        forecast.contains("No conflicts among these grafts:"),
+        "forecast's promise is bounded to the grafts it names: {forecast}"
+    );
+    let vf = t.json(&["radar", "--forecast", "--json"]);
+    assert_eq!(vf["second_roots"][0]["root"], t.other, "{vf}");
+}
+
+/// A graft of `name` in the Root of `dir`, and its directory.
+fn new_graft_at(home: &Path, dir: &Path, name: &str) -> PathBuf {
+    graft(home)
+        .args(["new", name, "--backend", "reflink"])
+        .current_dir(dir)
+        .assert()
+        .success();
+    let out = graft(home)
+        .args(["path", name])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    PathBuf::from(String::from_utf8(out.stdout).unwrap().trim())
+}
+
+/// One Root on the machine: nothing to say about Roots radar did not
+/// search, so the report says nothing and the key is an empty list.
+#[test]
+fn radar_says_nothing_about_roots_when_this_repository_has_one() {
+    let f = Fixture::new(&[("lib.rs", LIB)]);
+    let a = f.new_graft("a");
+    edit(&a, "lib.rs", "    1\n", "    10\n");
+    let text = f.ok(&["radar"]);
+    assert!(!text.contains("warning:"), "{text}");
+    assert!(text.contains("No overlaps between live grafts of this Root."));
+    let v = f.json(&[]);
+    assert_eq!(v["second_roots"].as_array().unwrap().len(), 0, "{v}");
+    let forecast = f.json(&["--forecast"]);
+    assert_eq!(
+        forecast["second_roots"].as_array().unwrap().len(),
+        0,
+        "{forecast}"
+    );
+}
+
+/// Two Roots on the machine, of different repositories: neither is the same
+/// repository as the other, so radar has nothing else to warn about.
+#[test]
+fn radar_does_not_warn_about_a_root_of_another_repository() {
+    let home = tempfile::tempdir().unwrap();
+    let one = git_repo();
+    let two = git_repo();
+    for repo in [one.path(), two.path()] {
+        graft(home.path())
+            .arg("init")
+            .current_dir(repo)
+            .assert()
+            .success();
+        graft(home.path())
+            .args(["new", "w", "--backend", "reflink"])
+            .current_dir(repo)
+            .assert()
+            .success();
+    }
+    let dir = PathBuf::from(
+        String::from_utf8(
+            graft(home.path())
+                .args(["path", "w"])
+                .current_dir(one.path())
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim(),
+    );
+    std::fs::write(dir.join("README.md"), "changed\n").unwrap();
+    let text = String::from_utf8(
+        graft(home.path())
+            .arg("radar")
+            .current_dir(one.path())
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(!text.contains("warning:"), "{text}");
 }

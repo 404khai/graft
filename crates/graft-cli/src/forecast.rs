@@ -329,6 +329,11 @@ pub(crate) fn run(
     )?;
     let order: Vec<String> = candidates.iter().map(|c| c.graft.clone()).collect();
     let onto = format!("Root's {} ({})", target.branch, target.head.short(7));
+    // A forecast replays this Root's grafts only, so a Root elsewhere holding
+    // grafts of the same repository is outside even its narrow promise.
+    let second = super::radar::unsearched_roots(ctx)?;
+    let warning =
+        (!second.is_empty()).then(|| super::radar::unsearched_warning(&second, "radar --forecast"));
     if json {
         out.json = Some(serde_json::json!({
             "target": {"branch": target.branch, "commit": target.head.to_string()},
@@ -336,12 +341,17 @@ pub(crate) fn run(
             "conflicts": rows.len(),
             "overlaps": rows,
             "notes": notes,
+            "second_roots": crate::root::second_roots_json(&second),
         }));
         return Ok(());
     }
-    let mut text = format!("forecast: {} onto {onto}\n", order.join(", "));
+    let mut text = String::new();
+    if let Some(warning) = &warning {
+        let _ = writeln!(text, "warning: {warning}");
+    }
+    let _ = writeln!(text, "forecast: {} onto {onto}", order.join(", "));
     if rows.is_empty() {
-        text.push_str("No conflicts: each graft merges cleanly in this order.\n");
+        text.push_str("No conflicts among these grafts: each merges cleanly in this order.\n");
     } else {
         let _ = writeln!(
             text,
