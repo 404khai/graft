@@ -1,3 +1,4 @@
+import { AtWork } from "./components/AtWork";
 import { BenchBand } from "./components/BenchBand";
 import { Cta } from "./components/Cta";
 import { Features } from "./components/Features";
@@ -18,6 +19,7 @@ export function App() {
         <ScrollStatement />
         <Showcase />
         <Features />
+        <AtWork />
         <BenchBand />
         <Cta />
       </main>

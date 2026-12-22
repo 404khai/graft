@@ -132,37 +132,48 @@
 .s-hair-lines path { stroke: var(--rule); stroke-width: 1.5; }
 .s-roots path { fill: none; stroke: var(--green); stroke-width: 3.4; stroke-linecap: round; opacity: .6; }
 .s-roots .is-hair { stroke-width: 1.4; opacity: .3; }
-.s-trunk { fill: none; stroke: var(--green-deep); stroke-width: 13; stroke-linecap: round; }
-.s-trunk.is-top { stroke-width: 7; }
-.s-bark { fill: none; stroke: #2f8e4d; stroke-width: 4; stroke-linecap: round; opacity: .8; }
+.s-wood { fill: var(--green-deep); }
+.s-wood-hi { fill: none; stroke: #2f8e4d; stroke-width: 3; stroke-linecap: round; opacity: .85; }
+.s-contact { fill: color-mix(in srgb, var(--green-deep) 10%, transparent); }
+.s-root-back path { fill: none; stroke: var(--green); stroke-width: 2; stroke-linecap: round; opacity: .3; }
 .s-branches path, .s-branch { fill: none; stroke: var(--green-deep); stroke-width: 6; stroke-linecap: round; }
 .s-branches .is-thin { stroke-width: 4.5; }
 .s-branches .is-twig { stroke-width: 2.5; }
 .s-sap-path { fill: none; stroke: var(--sprout); stroke-width: 4; stroke-linecap: round; stroke-dasharray: 16 260; }
-.s-chip { fill: #fff; stroke: var(--rule); stroke-width: 1.5; }
+.s-pill { fill: #fff; stroke: var(--rule); stroke-width: 1.5; }
+.s-pill.is-green { fill: color-mix(in srgb, var(--sprout) 30%, #fff); stroke: var(--green); }
+.s-panel { fill: #fff; stroke: var(--rule); stroke-width: 1.5; }
+.s-solid { fill: color-mix(in srgb, var(--sprout) 42%, #fff); stroke: var(--green); stroke-width: 1.2; }
+.s-rowline { fill: none; stroke: var(--rule); stroke-width: 1.2; opacity: .75; }
+.s-dot { fill: var(--green); }
+.s-dot.is-quiet { fill: var(--rule); }
 .s-text { font: 500 12px var(--font-mono); fill: var(--ink); }
 .s-note { font: 400 11px var(--font-mono); fill: var(--muted); }
 .s-leader { fill: none; stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 3 4; }
 .s-leader.is-solid { stroke: var(--rule); stroke-dasharray: none; }
-.s-leaf { fill: #84b688; opacity: .7; }
-.s-leaf.is-hl { fill: var(--green); opacity: 1; }
+.s-leaf-blade { fill: #9dc49c; }
+.s-leaf-fold { fill: #77a97a; opacity: .5; }
+.s-leaf-rib { fill: none; stroke: color-mix(in srgb, var(--green-deep) 30%, transparent); stroke-width: 1; }
+.s-leaf-stem { fill: none; stroke: #86b489; stroke-width: 1.6; stroke-linecap: round; }
+.is-hl .s-leaf-blade { fill: var(--green); }
+.is-hl .s-leaf-fold { fill: var(--green-deep); opacity: .34; }
+.is-hl .s-leaf-rib { stroke: #e6f7d6; opacity: .8; }
+.is-hl .s-leaf-stem { stroke: var(--green-deep); }
+.s-leaf-dot { fill: var(--green); }
 .s-halo { fill: none; stroke: var(--green); stroke-width: 1.5; opacity: .4; }
 .s-mark { fill: none; stroke: var(--green); stroke-width: 1.2; stroke-dasharray: 4 5; opacity: .65; }
-.s-vein { stroke: #e6f7d6; stroke-width: 1.4; fill: none; }
-.s-bar { fill: var(--rule); }
-.s-bar.is-delta { fill: var(--green); }
+.s-track { fill: color-mix(in srgb, var(--rule) 60%, transparent); }
+.s-fill { fill: var(--muted); }
+.s-fill.is-graft { fill: var(--green); }
+.s-arc { fill: none; stroke: var(--green); stroke-width: 1.8; stroke-linecap: round; stroke-dasharray: 7 8; opacity: .5; }
+.s-arrow { fill: var(--green-deep); }
 .s-crate rect { fill: #fff; stroke: var(--rule); stroke-width: 1.5; }
 .s-crate path { fill: none; stroke: var(--rule); stroke-width: 1.5; }
 .s-feed { fill: none; stroke: var(--green); stroke-width: 2; stroke-dasharray: 5 6; }
 .s-plank { fill: var(--green-deep); stroke: #eef6e4; stroke-width: 1.5; }
 .s-scan { fill: var(--sprout); opacity: 0; }
-.s-orbits circle { fill: none; stroke: var(--green); stroke-width: 1.5; stroke-dasharray: 3 7; opacity: .55; }
-.s-sweep-line { fill: none; stroke: var(--green); stroke-width: 1.5; opacity: .16; }
 .s-cross { fill: var(--green); }
-.s-cross.is-quiet { fill: var(--green); fill-opacity: .35; }
 .s-files .s-note { fill: var(--green-deep); opacity: .75; }
-.s-orbit circle { fill: var(--green); }
-.s-hub { fill: var(--green-deep); }
 .s-history { fill: none; stroke: var(--green-deep); stroke-width: 3; }
 .s-commit { fill: #fff; stroke: var(--green-deep); stroke-width: 2; }
 .s-commit.is-new { fill: var(--green); }
@@ -173,11 +184,13 @@
   fill: color-mix(in srgb, var(--sprout) 24%, transparent);
   stroke: var(--green); stroke-width: 2; stroke-dasharray: 8 7;
 }
-.s-fence-posts path { fill: none; stroke: var(--green); stroke-width: 2; }
-.s-sapling { fill: none; stroke: var(--green-deep); stroke-width: 4; stroke-linecap: round; }
-.s-sapling.is-thin { stroke-width: 2.5; }
+.s-fence-pickets { fill: color-mix(in srgb, var(--green) 78%, transparent); }
+.s-wall-shadow { fill: color-mix(in srgb, var(--green-deep) 8%, transparent); }
+.s-write { fill: none; stroke: var(--green-deep); stroke-width: 2.6; stroke-linecap: round; }
+.s-write-head { fill: var(--green-deep); }
+.s-burst { fill: none; stroke: var(--sev-behaviour); stroke-width: 2; opacity: .5; }
+.s-field { fill: color-mix(in srgb, var(--sprout) 12%, transparent); }
 .s-attempt circle { fill: var(--ink); }
-.s-fence-posts path { stroke-linecap: round; }
 .s-denied { fill: none; stroke: var(--sev-behaviour); stroke-width: 3; stroke-linecap: round; opacity: .85; }
 
 @keyframes s-travel { from { stroke-dashoffset: 280; } to { stroke-dashoffset: 0; } }
@@ -197,17 +210,13 @@
   .showcase-section.is-live .s-crown { transform-box: fill-box; transform-origin: 50% 100%; }
 
   .showcase-section.is-live .scene-delta .s-mark { animation: s-pulse 4s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
-  .showcase-section.is-live .s-bar.is-delta { animation: s-grow 7s ease-in-out infinite; transform-box: fill-box; transform-origin: left center; }
+  .showcase-section.is-live .s-fill.is-graft { animation: s-grow 7s ease-in-out infinite; transform-box: fill-box; transform-origin: left center; }
+  .showcase-section.is-live .scene-root .s-mark { animation: s-pulse 4.5s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
 
   .showcase-section.is-live .s-scan { animation: s-scan 5s ease-in-out infinite; }
   .showcase-section.is-live .s-feed { animation: s-flow 1.6s linear infinite; }
 
-  .showcase-section.is-live .s-orbit.is-a { animation: s-spin 16s linear infinite; }
-  .showcase-section.is-live .s-orbit.is-b { animation: s-spin-back 13s linear infinite; }
-  .showcase-section.is-live .s-orbit { transform-box: view-box; }
-  .showcase-section.is-live .s-orbit.is-a { transform-origin: 210px 210px; }
-  .showcase-section.is-live .s-orbit.is-b { transform-origin: 310px 210px; }
-  .showcase-section.is-live .s-sweep { animation: s-spin 11s linear infinite; transform-box: view-box; transform-origin: 260px 210px; }
+  .showcase-section.is-live .scene-radar .s-feed.is-b { animation-delay: -.8s; }
   .showcase-section.is-live .scene-radar .s-halo { animation: s-pulse 5s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
   .showcase-section.is-live .scene-radar .s-halo.is-late { animation-delay: 2.5s; }
 
