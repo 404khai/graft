@@ -167,10 +167,21 @@ fn create(
     out: &mut Output,
 ) -> anyhow::Result<RefGraft> {
     let Some(kind) = BackendKind::platform_virtual() else {
-        bail!(
-            "`graft ref` needs a virtual filesystem to make its tree read-only: fuse on Linux, nfs on macOS. {} has neither",
-            std::env::consts::OS
-        );
+        return Err(crate::agent::coded(
+            "needs_virtual_fs",
+            format!(
+                "{} needs a virtual filesystem to make its tree read-only: fuse on Linux, nfs on macOS. {} has neither, so a read-only baseline cannot be served here",
+                crate::agent::suggest("`graft ref`", "graft_ref"),
+                std::env::consts::OS
+            ),
+            Some(
+                crate::agent::suggest(
+                    "read the revision from a git worktree of Root instead, or run graft on Linux with fuse",
+                    "graft_compare and graft_ref are unavailable on this machine; run the command with graft_run in a graft and beside it in a git worktree if exactness matters",
+                )
+                .to_owned(),
+            ),
+        ));
     };
     let overlays = grafts::check_clone_ignored(ctx.located.repo.workdir(), clone_ignored)?;
     let mut client = grafts::daemon(&ctx.home, out)?;

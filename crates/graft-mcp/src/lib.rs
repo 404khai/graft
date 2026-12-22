@@ -277,6 +277,12 @@ fn text_result(text: String, error: bool) -> CallToolResponse {
 /// is `output`. A command that ends without that line (a `graft_run`
 /// command, or a queue entry that failed its gate) is `failed`.
 fn error_result(stdout: &str, stderr: &str, request_id: &str) -> CallToolResponse {
+    text_result(error_value(stdout, stderr, request_id).to_string(), true)
+}
+
+/// [`error_result`]'s JSON, for a tool that makes the report more precise
+/// before returning it (`graft_land`).
+fn error_value(stdout: &str, stderr: &str, request_id: &str) -> Value {
     let mut reported: Option<Value> = None;
     let mut rest: Vec<&str> = Vec::new();
     for line in stderr.lines() {
@@ -306,7 +312,7 @@ fn error_result(stdout: &str, stderr: &str, request_id: &str) -> CallToolRespons
     err["output"] = Value::String(output.trim_end().to_owned());
     // Ties the failure to graftd's log, for a bug report (ADR 0031).
     err["request_id"] = Value::String(request_id.to_owned());
-    text_result(err.to_string(), true)
+    err
 }
 
 /// A successful call's text: its stdout, plus what it printed on stderr
@@ -382,6 +388,95 @@ fn run_result(ran: &Ran) -> CallToolResponse {
     text_result(result.to_string(), true)
 }
 
+/// `graft_compare`'s result: the verdict is the answer, and `graft compare`
+/// exits non-zero for `yours` and `different`, so the JSON it printed is a
+/// success. The evidence is that JSON (each side's exit code and normalised
+/// failure signature), never the command's whole output.
+fn compare_result(ran: &Ran) -> CallToolResponse {
+    let compared =
+        serde_json::from_str::<Value>(&ran.stdout).is_ok_and(|v| v.get("verdict").is_some());
+    if compared {
+        return text_result(with_warnings(ran.stdout.clone(), &ran.stderr), false);
+    }
+    error_result(&ran.stdout, &ran.stderr, &ran.request_id)
+}
+
+/// `graft_land`'s result. Its JSON names what became of each step; on
+/// failure the call's code is the failing request's (`root_not_clean`,
+/// `conflict`, ...) rather than the coarse `landing_failed`, as
+/// `graft_integrate` reports it, and the hint names the argument that gets
+/// past the refusal.
+fn land_result(ran: &Ran) -> CallToolResponse {
+    let landed: Option<Value> = serde_json::from_str(&ran.stdout)
+        .ok()
+        .filter(|v: &Value| v.get("steps").is_some());
+    if ran.ok {
+        return text_result(with_warnings(ran.stdout.clone(), &ran.stderr), false);
+    }
+    let mut err = error_value(&ran.stdout, &ran.stderr, &ran.request_id);
+    let Some(landed) = landed else {
+        // Refused before any step ran (no upstream, Root on another
+        // branch): the CLI's code is the answer, and its hint is ours to
+        // restate.
+        if let Some(code) = err["code"].as_str().map(str::to_owned)
+            && let Some(hint) = land_hint(&code)
+        {
+            err["hint"] = Value::String(hint.to_owned());
+        }
+        return text_result(err.to_string(), true);
+    };
+    let mut code = landed["code"]
+        .as_str()
+        .unwrap_or("landing_failed")
+        .to_owned();
+    if code == "landing_failed"
+        && let Some(failed) = landed["results"].as_array().and_then(|results| {
+            results
+                .iter()
+                .find(|r| r["state"].as_str() != Some("landed"))
+                .and_then(|r| r["code"].as_str())
+        })
+    {
+        failed.clone_into(&mut code);
+    }
+    if let Some(hint) = land_hint(&code) {
+        err["hint"] = Value::String(hint.to_owned());
+    }
+    err["code"] = Value::String(code);
+    text_result(err.to_string(), true)
+}
+
+/// What gets past a landing refusal, named as the MCP arguments that do it.
+fn land_hint(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "root_not_clean" => {
+            "commit or stash Root's changes, or pass allow_dirty: true when none of those files is one being landed"
+        }
+        "root_dirty_overlap" => {
+            "commit or stash the files it names: allow_dirty: true cannot fast-forward a path the landing writes"
+        }
+        "not_checked_out" | "checkout_would_fall_behind" => {
+            "land on the branch Root has checked out, or use graft_integrate with onto"
+        }
+        "no_upstream" => {
+            "give the branch an upstream with `git push -u <remote> <branch>`, or pass no_push: true"
+        }
+        "conflict" => {
+            "call graft_radar with forecast: true to see the files to resolve, fix the graft, then call graft_land again"
+        }
+        "gate_failed" => {
+            "the [integrate] test gate failed in the merged tree: fix the graft, then call graft_land again"
+        }
+        "push_rejected" => {
+            "the remote has commits this branch does not: reconcile with `git pull --rebase` in Root, then call graft_land again; the landing is committed locally and safe"
+        }
+        "push_failed" => {
+            "the landing is committed in Root but did not reach the remote: check the remote, then call graft_land again"
+        }
+        _ => return None,
+    })
+}
+
 /// The error for a call refused before anything ran.
 fn refused(why: &str) -> CallToolResponse {
     let code = if why.contains("pass confirm: true") {
@@ -416,11 +511,14 @@ impl ServerHandler for GraftServer {
              Graft gives each agent its own copy-on-write workspace (a graft) of this repository. \
              Create one with graft_new, work in it with graft_run (confined to the graft), check \
              overlaps with other agents with graft_radar or by subscribing to graft://radar/<graft>, \
-             and land it with graft_integrate. Failed calls return JSON \
+             ask whose a failure is with graft_compare, and land it with graft_land (or \
+             graft_integrate when the branch is not the one Root has checked out). Failed calls \
+             return JSON \
              {{code, message, hint, output}}; codes include not_found, invalid_name, \
              invalid_arguments, confirm_required, not_registered, not_a_repository, \
              layer_build_failed, backend_unsupported, work_would_be_lost, graft_in_use, \
-             checkout_would_fall_behind, command_failed, timed_out and failed.",
+             checkout_would_fall_behind, root_not_clean, bad_revision, push_rejected, \
+             command_failed, timed_out and failed.",
             self.cwd.display(),
             env!("CARGO_PKG_VERSION"),
         ))
@@ -444,9 +542,17 @@ impl ServerHandler for GraftServer {
             Ok(i) => i,
             Err(why) => return Ok(refused(&why)),
         };
-        if request.name == "graft_run" {
+        // The three whose stdout is a report of its own: a command's exit
+        // status, a verdict, and a landing's steps.
+        let special = match request.name.as_ref() {
+            "graft_run" => Some(run_result as fn(&Ran) -> CallToolResponse),
+            "graft_compare" => Some(compare_result as fn(&Ran) -> CallToolResponse),
+            "graft_land" => Some(land_result as fn(&Ran) -> CallToolResponse),
+            _ => None,
+        };
+        if let Some(report) = special {
             return Ok(match self.run(&inv).await {
-                Ok(ran) => run_result(&ran),
+                Ok(ran) => report(&ran),
                 Err(why) => failure(&why),
             });
         }
