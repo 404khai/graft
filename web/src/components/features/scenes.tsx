@@ -120,41 +120,41 @@ const SCENES: Record<SceneKind, ReactNode> = {
   delta: (
     <>
       {/* Root: the whole repo, every path unchanged and quiet */}
-      <rect className="s-panel" x={36} y={48} width={196} height={224} />
-      {note(52, 72, "Root · whole repo")}
+      <rect className="s-panel" x={36} y={44} width={208} height={242} />
+      {note(54, 70, "Root · whole repo")}
       {[
-        ["src/session.rs", 104],
+        ["src/session.rs", 102],
         ["src/routes.ts", 134],
-        ["src/db.rs", 164],
-        ["web/app.tsx", 194],
-        ["package.json", 224],
+        ["src/db.rs", 166],
+        ["web/app.tsx", 198],
+        ["package.json", 230],
       ].map(([name, y]) => (
         <g key={String(name)}>
-          <rect className="s-dot is-quiet" x={52} y={Number(y) - 8} width={6} height={6} />
-          {note(68, Number(y), String(name))}
-          <path className="s-rowline" d={`M52 ${Number(y) + 10}H216`} />
+          <rect className="s-dot is-quiet" x={54} y={Number(y) - 8} width={6} height={6} />
+          {note(70, Number(y), String(name))}
+          <path className="s-rowline" d={`M54 ${Number(y) + 10}H226`} />
         </g>
       ))}
 
-      {/* the one connector that carries the paths this graft changed */}
-      <path className="s-wire" d="M232 104H264V186H304" />
-      <text className="s-note is-strong" x={238} y={96}>changed</text>
-      <polygon className="s-wire-head" points="304,186 294,181 294,191" />
+      {/* the connector that carries the paths this graft changed */}
+      <path className="s-wire" d="M244 102H272V177H300" />
+      <text className="s-note is-strong" x={250} y={94}>changed</text>
+      <polygon className="s-wire-head" points="300,177 290,172 290,182" />
 
-      {/* the other carries everything that stays shared */}
-      <path className="s-wire is-shared" d="M232 224H288V272H304" />
-      {note(238, 216, "shared")}
-      <polygon className="s-wire-head is-shared" points="304,272 294,267 294,277" />
+      {/* the connector that carries everything staying shared */}
+      <path className="s-wire is-shared" d="M244 230H284V272H300" />
+      {note(250, 222, "shared")}
+      <polygon className="s-wire-head is-shared" points="300,272 290,267 290,277" />
 
       {/* the graft's delta: dark card, changed paths solid, everything else quiet */}
-      <rect className="s-panel is-dark" x={304} y={140} width={184} height={172} />
-      <text className="s-text on-dark" x={320} y={166}>auth · delta</text>
-      <rect className="s-solid" x={320} y={174} width={152} height={22} />
-      <text className="s-note is-strong" x={330} y={190}>src/session.rs</text>
-      <rect className="s-solid" x={320} y={204} width={152} height={22} />
-      <text className="s-note is-strong" x={330} y={220}>src/routes.ts</text>
-      <text className="s-note on-sprout" x={320} y={248}>+1 more path</text>
-      <text className="s-note on-dark" x={320} y={276}>everything else is shared</text>
+      <rect className="s-panel is-dark" x={300} y={126} width={188} height={186} />
+      <text className="s-text on-dark" x={316} y={152}>auth · delta</text>
+      <rect className="s-solid" x={316} y={160} width={156} height={24} />
+      <text className="s-note is-strong" x={326} y={177}>src/session.rs</text>
+      <rect className="s-solid" x={316} y={192} width={156} height={24} />
+      <text className="s-note is-strong" x={326} y={209}>src/routes.ts</text>
+      <text className="s-note on-sprout" x={316} y={242}>+1 more path</text>
+      <text className="s-note on-dark" x={316} y={274}>everything else is shared</text>
     </>
   ),
 
