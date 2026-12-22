@@ -9,6 +9,7 @@ mod adopt;
 mod agent;
 mod base;
 mod blueprints;
+mod capability;
 mod compare;
 mod copy_warning;
 mod daemon;

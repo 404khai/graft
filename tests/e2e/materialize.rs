@@ -603,7 +603,7 @@ fn materialize_refuses_root_s_checked_out_branch() {
         out(r, &["rev-parse", "main"]),
         out(r, &["rev-parse", "HEAD"])
     );
-    assert_eq!(out(r, &["status", "--porcelain"]), "");
+    assert_eq!(crate::porcelain(r), "");
 }
 
 /// The `(path, status)` pairs `git diff --name-status` names between two

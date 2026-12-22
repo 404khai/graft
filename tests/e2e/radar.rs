@@ -143,8 +143,10 @@ fn same_function_is_symbol_level_and_different_functions_path_level() {
         work[2].starts_with("c ") && work[2].contains("README.md"),
         "{table}"
     );
+    // The note names the file it means and says it is not there at all.
     assert!(
-        table.contains("note: behaviour checks are off: graft.toml has no [radar] test"),
+        table.contains("there is no ")
+            && table.contains("graft.toml at the top of this graft's base"),
         "{table}"
     );
 }
@@ -470,9 +472,11 @@ fn notice_prints_the_snippet_for_the_project_type_until_init_radar_adds_it() {
     edit(&b, "lib.rs", "    1\n", "    11\n");
     let table = f.ok(&["radar"]);
     assert!(
-        table.contains(
-            "note: behaviour checks are off: graft.toml has no [radar] test; for this Cargo project, add to graft.toml, commit, then run `graft trust`:\n    [radar]\n    test = \"cargo test -q\"\n"
-        ),
+        table.contains("behaviour checks are off: there is no ")
+            && table.contains("graft.toml at the top of this graft's base")
+            && table.contains(
+                "; for this Cargo project, add to graft.toml and commit, then run `graft trust`:\n    [radar]\n    test = \"cargo test -q\"\n"
+            ),
         "{table}"
     );
 
@@ -577,12 +581,7 @@ fn forecast_names_the_pairs_that_would_conflict() {
         .unwrap()
         .path();
     assert!(!root_dir.join("forecast").exists(), "forecast left scratch");
-    let dirty = std::process::Command::new("git")
-        .args(["status", "--porcelain"])
-        .current_dir(f.repo.path())
-        .output()
-        .unwrap();
-    assert_eq!(String::from_utf8_lossy(&dirty.stdout), "");
+    assert_eq!(crate::porcelain(f.repo.path()), "");
 }
 
 #[test]
@@ -834,4 +833,36 @@ fn json_keeps_its_keys_and_adds_hunks_additively() {
         ["detail", "grafts", "level", "path", "symbols"],
         "{forecast}"
     );
+}
+
+/// When the file is there but has no `[radar] test`, the note names it,
+/// says which commit it read, and says what is missing from it.
+#[test]
+fn notice_names_the_graft_toml_it_means_and_what_it_lacks() {
+    let f = Fixture::new(&[
+        ("lib.rs", LIB),
+        (
+            "Cargo.toml",
+            "[package]\nname = \"x\"\nversion = \"0.1.0\"\n",
+        ),
+    ]);
+    std::fs::write(
+        f.repo.path().join("graft.toml"),
+        "# nothing configured yet\n",
+    )
+    .unwrap();
+    git(f.repo.path(), &["add", "graft.toml"]);
+    git(f.repo.path(), &["commit", "-qm", "blueprint"]);
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    edit(&a, "lib.rs", "    1\n", "    10\n");
+    edit(&b, "lib.rs", "    1\n", "    11\n");
+    let table = f.ok(&["radar"]);
+    assert!(
+        table.contains("behaviour checks are off: ")
+            && table.contains("/graft.toml (base ")
+            && table.contains(") has no [radar] test"),
+        "the note names the file and the base it read: {table}"
+    );
+    assert!(table.contains("add to graft.toml and commit"), "{table}");
 }

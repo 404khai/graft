@@ -559,12 +559,28 @@ fn choose_backend(args: &NewArgs, env: &Environment) -> anyhow::Result<BackendKi
         let v = v.to_string_lossy();
         return v.parse().with_context(|| format!("${}", BackendKind::ENV));
     }
-    Ok(env
-        .config
+    Ok(configured_backend(env))
+}
+
+/// The backend a new graft gets from `$GRAFT_FS` and `config.toml` alone,
+/// which is what `graft init` reports: `reflink`, unless this machine is
+/// told to materialise grafts another way.
+pub(crate) fn default_backend(env: &Environment) -> BackendKind {
+    if let Some(v) = std::env::var_os(BackendKind::ENV).filter(|v| !v.is_empty())
+        && let Ok(kind) = v.to_string_lossy().parse()
+    {
+        return kind;
+    }
+    configured_backend(env)
+}
+
+/// The backend `config.toml` names, or the platform default.
+fn configured_backend(env: &Environment) -> BackendKind {
+    env.config
         .as_ref()
         .and_then(|c| c.as_ref().ok())
         .and_then(|c| c.fs.backend)
-        .unwrap_or_default())
+        .unwrap_or_default()
 }
 
 /// The ref `graft new` bases a graft on when it is given no `--from`
@@ -1250,6 +1266,10 @@ fn report_layers(applied: &[layers::Applied], out: &mut Output) {
 struct Measure {
     changed: Option<usize>,
     disk: Option<u64>,
+    /// What an independent copy of the graft's tree would occupy: allocated
+    /// bytes, shared blocks included. `disk` is the part of that which no
+    /// other file shares.
+    full_copy: Option<u64>,
     /// The newest modification time in the graft's working tree, when the
     /// walk that measured its disk saw one.
     newest_write: Option<graft_core::Timestamp>,
@@ -1290,6 +1310,9 @@ fn measure(
             Measure {
                 changed: changed.ok(),
                 disk: disk.ok().flatten(),
+                // Nothing is materialised, so there is no tree to measure
+                // against a copy.
+                full_copy: None,
                 // A virtual graft's writes are journaled, not stamped on
                 // files: `last_use` reads the op log for those.
                 newest_write: None,
@@ -1320,6 +1343,7 @@ fn measure(
         Measure {
             changed: changed.ok(),
             disk: usage.map(|u| u.unshared),
+            full_copy: usage.map(|u| u.allocated),
             newest_write: usage
                 .and_then(|u| u.newest_write)
                 .map(graft_core::Timestamp::from_millis),
@@ -1504,7 +1528,7 @@ fn ls_row(
     want_disk: bool,
     now: graft_core::Timestamp,
     warnings: &mut Vec<String>,
-) -> ([String; 7], serde_json::Value) {
+) -> ([String; 8], serde_json::Value) {
     let path = ctx.dir(g);
     let EffectiveBase {
         commit: base,
@@ -1522,6 +1546,10 @@ fn ls_row(
     let shown = |v: Option<String>| v.or_else(|| measured.note.clone()).unwrap_or_default();
     let branch = landing_branch(ctx, g);
     let last = last_use(ctx, g, &measured);
+    // What this graft saves against a full copy of itself: the honest 0% on
+    // a filesystem that cannot reflink is the figure an orchestrator needs
+    // before spawning ten more.
+    let saving = measure_saving(measured.full_copy, disk);
     let row = [
         g.name.to_string(),
         base.short(7).to_owned(),
@@ -1534,6 +1562,16 @@ fn ls_row(
         } else {
             "-".to_owned()
         },
+        saving.as_ref().map_or_else(
+            || {
+                if want_disk {
+                    shown(None)
+                } else {
+                    "-".to_owned()
+                }
+            },
+            |s| format!("{}%", s.percent),
+        ),
         branch
             .as_ref()
             .map_or_else(|| "-".to_owned(), |(name, _)| name.clone()),
@@ -1562,6 +1600,9 @@ fn ls_row(
         "path": path,
         "changed": measured.changed,
         "disk_bytes": disk,
+        "full_copy_bytes": measured.full_copy,
+        "saved_bytes": saving.as_ref().map(|s| s.bytes),
+        "saved_percent": saving.as_ref().map(|s| s.percent),
         "note": measured
             .note
             .clone()
@@ -1572,9 +1613,32 @@ fn ls_row(
     (row, json)
 }
 
+/// What a graft saves against a copy of itself.
+struct Saving {
+    /// Bytes a full copy would need that this graft does not.
+    bytes: u64,
+    /// `bytes` as a whole percentage of the full copy.
+    percent: u64,
+}
+
+/// `bytes` saved against a full copy of `full_copy` that costs `disk`, or
+/// `None` when either is unknown. A graft that costs at least as much as a
+/// copy saves nothing, which is reported as 0 rather than as an error.
+fn measure_saving(full_copy: Option<u64>, disk: Option<u64>) -> Option<Saving> {
+    let (full, disk) = (full_copy?, disk?);
+    if full == 0 {
+        return None;
+    }
+    let bytes = full.saturating_sub(disk);
+    // Whole percent, rounded to nearest, in integer arithmetic so no cast
+    // can lose a bit.
+    let percent = (bytes.saturating_mul(200).saturating_add(full)) / (full.saturating_mul(2));
+    Some(Saving { bytes, percent })
+}
+
 /// `graft ls`'s columns, in the order rows carry them.
-const HEADINGS: [&str; 7] = [
-    "NAME", "BASE", "STATE", "CHANGED", "DISK", "BRANCH", "LAST USE",
+const HEADINGS: [&str; 8] = [
+    "NAME", "BASE", "STATE", "CHANGED", "DISK", "SAVES", "BRANCH", "LAST USE",
 ];
 
 /// Lists grafts, or the Roots when the directory is in none of them.
@@ -1646,7 +1710,7 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
     // A column only when something is under it: no graft has a branch to
     // land on, or a time it was used, in plenty of Roots.
     let has = |i: usize| bodies.iter().any(|r| r[i] != "-");
-    let columns: Vec<usize> = [0, 1, 2, 3, 4, 5, 6]
+    let columns: Vec<usize> = [0, 1, 2, 3, 4, 5, 6, 7]
         .into_iter()
         .filter(|&i| i < 5 || has(i))
         .collect();
@@ -1676,7 +1740,7 @@ pub(crate) fn ls(args: &LsArgs, env: &Environment) -> anyhow::Result<Output> {
             }
             // Numbers and times read right-aligned; names and branches do
             // not.
-            let numeric = columns[i] == 3 || columns[i] == 4 || columns[i] == 6;
+            let numeric = matches!(columns[i], 3 | 4 | 5 | 7);
             let width = widths[i];
             let _ = if numeric {
                 write!(line, "{cell:>width$}")

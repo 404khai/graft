@@ -101,7 +101,7 @@ fn registered_grafts_are_listed_as_git_worktrees() {
     assert!(!list.contains("prunable"), "{list}");
     // Inside, a graft is an ordinary worktree with a clean status.
     assert!(a.join(".git").is_file());
-    assert_eq!(out(&a, &["status", "--porcelain"]), "");
+    assert_eq!(crate::porcelain(&a), "");
     assert_eq!(
         out(&a, &["branch", "--show-current"]).trim(),
         "graft-live/a/live"
@@ -196,7 +196,7 @@ fn registered_graft_commits_land_on_its_branch_in_root() {
         s.root_git(&["symbolic-ref", "HEAD"]).trim(),
         "refs/heads/main"
     );
-    assert_eq!(s.root_git(&["status", "--porcelain"]), "");
+    assert_eq!(crate::porcelain(s.repo.path()), "");
     s.root_git(&["fsck", "--strict", "--no-progress"]);
     // `graft diff` and `status` see the committed change.
     let diff = s.ok(&["diff", "a"]);
@@ -384,11 +384,7 @@ fn registered_graft_layers_are_ignored() {
         std::fs::read_to_string(a.join("deps/copy")).unwrap(),
         "v1\n"
     );
-    assert_eq!(
-        out(&a, &["status", "--porcelain"]),
-        "",
-        "the layer is ignored"
-    );
+    assert_eq!(crate::porcelain(&a), "", "the layer is ignored");
     // Only in the graft: Root's own excludes are unchanged.
     let exclude =
         std::fs::read_to_string(s.repo.path().join(".git/info/exclude")).unwrap_or_default();

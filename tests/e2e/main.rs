@@ -69,6 +69,49 @@ pub(crate) fn git(dir: &Path, args: &[&str]) {
     );
 }
 
+/// Whether the filesystem holding `dir` can reflink, as `graft doctor`
+/// reports it for that directory.
+pub(crate) fn reflinks_here(home: &Path, dir: &Path) -> bool {
+    let out = graft(home)
+        .arg("doctor")
+        .arg(dir)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).to_string();
+    let line = text
+        .lines()
+        .find(|l| l.trim_start().starts_with("reflink"))
+        .unwrap_or_else(|| panic!("no reflink line in:\n{text}"));
+    !line.contains("not supported")
+}
+
+/// `git status --porcelain` in `dir`, without the untracked `graft.toml`
+/// that `graft init` leaves behind: it is Graft's own template, not the
+/// work a test is checking for. A tracked or modified `graft.toml` still
+/// shows.
+pub(crate) fn porcelain(dir: &Path) -> String {
+    let out = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git status --porcelain in {}",
+        dir.display()
+    );
+    let text = String::from_utf8(out.stdout).unwrap();
+    let kept: Vec<&str> = text.lines().filter(|l| *l != "?? graft.toml").collect();
+    if kept.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", kept.join("\n"))
+    }
+}
+
 /// A real git repository with one commit.
 pub(crate) fn git_repo() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();

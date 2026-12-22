@@ -31,6 +31,7 @@ use serde::Deserialize;
 use toml::Spanned;
 
 mod blueprint;
+mod starter;
 mod suggest;
 pub mod template;
 
@@ -38,6 +39,7 @@ pub use blueprint::{
     BlueprintSpec, EnvFileSpec, GRAFT_VARIABLES, PortSpec, ServiceKind, ServiceSpec,
     parse_blueprints, unknown_variable,
 };
+pub use starter::{RadarHint, init_template};
 pub use suggest::{RadarSuggestion, append_radar_test, suggest_radar_test};
 
 /// The Blueprint's file name, relative to the repository's top level.

@@ -987,7 +987,9 @@ fn published_ancestry_advances_display_base_without_hiding_local_work() {
     let a = s.path("a");
     let base = git_out(&a, &["rev-parse", "HEAD"]).trim().to_owned();
     std::fs::write(s.repo.path().join("upstream.txt"), "published\n").unwrap();
-    git(s.repo.path(), &["add", "-A"]);
+    // Only the file this test means: `graft init` left a graft.toml in
+    // Root, and committing that too is not what "upstream moved" tests.
+    git(s.repo.path(), &["add", "upstream.txt"]);
     git(s.repo.path(), &["commit", "-qm", "upstream"]);
     let published = git_out(s.repo.path(), &["rev-parse", "HEAD"])
         .trim()
@@ -1952,4 +1954,50 @@ fn ls_without_disk_says_last_use_came_from_the_record() {
     assert!(g["disk_bytes"].is_null(), "{g}");
     assert_eq!(g["last_used_source"], "record", "{g}");
     assert!(g["last_used_at"].as_str().is_some(), "{g}");
+}
+
+/// What `graft ls` says a graft saves against a full copy of itself, which
+/// on a filesystem without reflinks is honestly nothing.
+#[test]
+fn ls_says_what_a_graft_saves_against_a_full_copy() {
+    let s = Setup::new();
+    std::fs::write(s.repo.path().join("big.bin"), vec![7u8; 1 << 20]).unwrap();
+    git(s.repo.path(), &["add", "big.bin"]);
+    git(s.repo.path(), &["commit", "-q", "-m", "big"]);
+    s.run(&["new", "a"]).success();
+    s.run(&["new", "b"]).success();
+
+    let ls = s.stdout(&["ls"]);
+    let header = ls.lines().next().unwrap();
+    assert!(header.contains("SAVES"), "no SAVES column: {ls}");
+    let v: serde_json::Value = serde_json::from_str(&s.stdout(&["ls", "--json"])).unwrap();
+    for g in v["grafts"].as_array().unwrap() {
+        let disk = g["disk_bytes"].as_u64().unwrap();
+        let full = g["full_copy_bytes"].as_u64().unwrap();
+        let saved = g["saved_bytes"].as_u64().unwrap();
+        let percent = g["saved_percent"].as_u64().unwrap();
+        assert!(full >= 1 << 20, "{g}");
+        assert_eq!(saved + disk, full, "saved and disk add up to a copy: {g}");
+        assert!(percent <= 100, "{g}");
+        // A copy costs as much as a copy: the honest 0% must be shown.
+        if !crate::reflinks_here(s.home.path(), s.repo.path()) {
+            assert_eq!(saved, 0, "a copy saves nothing: {g}");
+            assert_eq!(percent, 0, "{g}");
+            let idx = header
+                .split_whitespace()
+                .position(|c| c == "SAVES")
+                .unwrap();
+            let row = ls
+                .lines()
+                .find(|l| l.starts_with(&format!("{} ", g["name"].as_str().unwrap())))
+                .unwrap();
+            let cell = row
+                .split("  ")
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .nth(idx)
+                .unwrap();
+            assert_eq!(cell, "0%", "SAVES cell of {row}");
+        }
+    }
 }

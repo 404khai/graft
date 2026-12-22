@@ -139,7 +139,7 @@ fn land_commits_names_the_graft_and_pushes() {
     assert!(subject.contains("chore: integrate graft grip"), "{subject}");
     assert!(subject.contains("Graft: grip "), "{subject}");
     assert_eq!(f.head(), f.remote_head());
-    assert_eq!(out(f.repo.path(), &["status", "--porcelain"]), "");
+    assert_eq!(crate::porcelain(f.repo.path()), "");
     assert_eq!(out(f.remote.path(), &["show", "main:grip.txt"]), "grip\n");
 }
 
@@ -151,7 +151,7 @@ fn land_with_nothing_to_land_commits_nothing() {
     let (stdout, _) = f.fail(&["land", "empty"]);
     assert!(stdout.contains("has nothing to land"), "{stdout}");
     assert_eq!((f.head(), f.remote_head()), before);
-    assert_eq!(out(f.repo.path(), &["status", "--porcelain"]), "");
+    assert_eq!(crate::porcelain(f.repo.path()), "");
 }
 
 #[test]
@@ -167,7 +167,7 @@ fn land_on_a_conflict_commits_and_pushes_nothing() {
     assert!(stdout.contains("conflict"), "{stdout}");
     assert!(stdout.contains("was not updated"), "{stdout}");
     assert_eq!((f.head(), f.remote_head()), before);
-    assert_eq!(out(f.repo.path(), &["status", "--porcelain"]), "");
+    assert_eq!(crate::porcelain(f.repo.path()), "");
     assert_eq!(out(f.repo.path(), &["show", "main:README.md"]), "one\n");
 }
 
@@ -190,7 +190,7 @@ fn land_leaves_a_clean_state_when_the_push_is_rejected() {
     assert_ne!(f.head(), theirs);
     assert_eq!(out(f.repo.path(), &["show", "HEAD:late.txt"]), "late\n");
     assert_eq!(f.remote_head(), theirs);
-    assert_eq!(out(f.repo.path(), &["status", "--porcelain"]), "");
+    assert_eq!(crate::porcelain(f.repo.path()), "");
     // Re-running after reconciling lands again instead of failing.
     git(f.repo.path(), &["pull", "-q", "--rebase"]);
     let report = f.ok(&["land", "late"]);
@@ -209,7 +209,7 @@ fn land_without_an_upstream_lands_nothing() {
     assert!(stderr.contains("no upstream"), "{stderr}");
     assert!(stderr.contains("--no-push"), "{stderr}");
     assert_eq!(f.head(), before);
-    assert_eq!(out(f.repo.path(), &["status", "--porcelain"]), "");
+    assert_eq!(crate::porcelain(f.repo.path()), "");
     // And it lands without pushing when asked to.
     let report = f.ok(&["land", "grip", "--no-push"]);
     assert!(report.contains("landed grip on main"), "{report}");
@@ -243,10 +243,7 @@ fn land_keeps_another_threads_staged_work_out_of_its_commit() {
         !out(f.repo.path(), &["show", "--name-only", "--format=", "HEAD"]).contains("theirs.txt"),
         "the landing's commit took the other thread's staged file"
     );
-    assert_eq!(
-        out(f.repo.path(), &["status", "--porcelain"]),
-        "A  theirs.txt\n"
-    );
+    assert_eq!(crate::porcelain(f.repo.path()), "A  theirs.txt\n");
 }
 
 #[test]
@@ -383,4 +380,58 @@ fn land_reports_what_it_put_on_the_branch() {
         report.contains("landing: 1 path (1 added, 0 modified, 0 deleted)\n"),
         "{report}"
     );
+}
+
+#[test]
+fn land_says_which_branch_it_chose_and_what_chose_it() {
+    let f = Fixture::new();
+    // Root has main checked out and graft.toml names no branch.
+    let dir = f.new_graft("plain");
+    std::fs::write(dir.join("plain.txt"), "plain\n").unwrap();
+    let report = f.ok(&["land", "plain"]);
+    assert!(
+        report.starts_with("land plain → main (target from the branch Root has checked out)\n"),
+        "{report}"
+    );
+
+    // `--onto` naming that same branch is reported as having chosen it.
+    let dir = f.new_graft("named");
+    std::fs::write(dir.join("named.txt"), "named\n").unwrap();
+    let report = f.ok(&["land", "named", "--onto", "main"]);
+    assert!(
+        report.starts_with("land named → main (target from --onto)\n"),
+        "{report}"
+    );
+
+    // And JSON carries the branch with where it came from.
+    let dir = f.new_graft("json");
+    std::fs::write(dir.join("json.txt"), "json\n").unwrap();
+    let (_, v) = reported(&f.ok(&["land", "json", "--json"]));
+    assert_eq!(v["branch"], "main", "{v}");
+    assert_eq!(v["target_source"], "root_head", "{v}");
+    let (_, v) = reported(&f.ok(&["land", "json", "--json", "--onto", "main"]));
+    assert_eq!(v["target_source"], "onto", "{v}");
+}
+
+#[test]
+fn land_reports_a_target_that_graft_toml_chose() {
+    let f = Fixture::new();
+    let dir = f.new_graft("gated");
+    std::fs::write(dir.join("gated.txt"), "gated\n").unwrap();
+    // graft.toml names main, which Root has checked out: the table decided.
+    std::fs::write(
+        f.repo.path().join("graft.toml"),
+        "[integrate]\nbranch = \"main\"\n",
+    )
+    .unwrap();
+    git(f.repo.path(), &["add", "graft.toml"]);
+    git(f.repo.path(), &["commit", "-qm", "name the branch"]);
+    let out = f.ok(&["land", "gated", "--no-push"]);
+    assert!(out.starts_with("land gated → main"), "{out}");
+    let line = out.lines().next().unwrap();
+    assert!(line.contains("(target from [integrate] branch"), "{line}");
+    let report = f.ok(&["land", "gated", "--json"]);
+    let (_, v) = reported(&report);
+    assert_eq!(v["target_source"], "integrate_branch", "{v}");
+    assert_eq!(v["code"], "already_landed", "{v}");
 }

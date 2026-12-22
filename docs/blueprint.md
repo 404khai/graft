@@ -7,6 +7,18 @@ graft is created from, never from a working tree.
 > Status: complete for this release: `[[layer]]`, `[sandbox]`, `[shell]`
 > and `[blueprint.<name>]`.
 
+`graft init` writes a starter `graft.toml` with every table below commented
+out and explained where it sits, so the file exists and the schema is in front
+of you before you need any of it. It is inert: a commented table configures
+nothing until it is uncommented and committed, `graft trust` finds nothing to
+approve in it, and an existing `graft.toml` is never touched. `graft init
+--no-template` skips writing it.
+
+Settings that are not part of a Blueprint — which backend new grafts use
+(`[fs] backend`), and the ref `graft new` starts from when given no `--from`
+(`[new] from`) — are per machine and live in `config.toml` under `graft home`,
+whose path is the `config` line of `graft doctor`.
+
 Starter files, kept parseable by a test: [`examples/rust-pnpm/graft.toml`](../examples/rust-pnpm/graft.toml)
 for a Rust + pnpm monorepo (a shared `target/` layer, an offline pnpm
 install from the shared store, and the caches `graft run` may write).

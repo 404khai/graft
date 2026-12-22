@@ -671,7 +671,7 @@ fn integrate_replay_uses_worktree_filters_for_both_sides() {
         .unwrap();
         git(f.repo.path(), &["add", "file.txt"]);
         assert_eq!(
-            out(f.repo.path(), &["status", "--porcelain"]),
+            crate::porcelain(f.repo.path()),
             "",
             "Root was dirty before integration, crlf={crlf}"
         );
@@ -717,7 +717,7 @@ fn integrate_replay_uses_worktree_filters_for_both_sides() {
             "Root's bytes changed, crlf={crlf}"
         );
         assert_eq!(
-            out(f.repo.path(), &["status", "--porcelain"]),
+            crate::porcelain(f.repo.path()),
             "",
             "Root became dirty, crlf={crlf}"
         );
@@ -1124,7 +1124,7 @@ impl Fixture {
             String::from_utf8_lossy(&fsck.stderr)
         );
         assert_eq!(
-            out(self.repo.path(), &["status", "--porcelain"]),
+            crate::porcelain(self.repo.path()),
             "",
             "Root's working tree changed"
         );
@@ -1863,7 +1863,7 @@ fn rebase_moves_a_live_graft_onto_the_new_head() {
         PathBuf::from("one.txt")
     );
     // b's own change is all that differs from its new base.
-    assert_eq!(out(&b, &["status", "--porcelain"]), " M two.txt\n");
+    assert_eq!(crate::porcelain(&b), " M two.txt\n");
     let status = f.ok(&["status", "b"]);
     assert!(
         status.contains("two.txt") && !status.contains("one.txt"),
@@ -2404,10 +2404,7 @@ fn allow_dirty_lands_when_root_changes_are_outside_the_landed_files() {
         "uncommitted work from another thread\n",
         "Root's own edit was discarded or overwritten"
     );
-    assert_eq!(
-        out(f.repo.path(), &["status", "--porcelain"]),
-        " M sibling.txt\n"
-    );
+    assert_eq!(crate::porcelain(f.repo.path()), " M sibling.txt\n");
     assert_eq!(out(f.repo.path(), &["show", "main:x.txt"]), "graft x\n");
 }
 

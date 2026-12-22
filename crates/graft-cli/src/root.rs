@@ -4,7 +4,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
-use graft_blueprint::{BLUEPRINT_FILE, append_radar_test, parse_radar, suggest_radar_test};
+use graft_blueprint::{
+    BLUEPRINT_FILE, RadarHint, RadarSuggestion, append_radar_test, init_template, parse_radar,
+    suggest_radar_test,
+};
 use graft_core::GraftState;
 use graft_root::Repo;
 use graft_store::{Registration, RootRecord, Store, registry};
@@ -24,9 +27,18 @@ pub(crate) struct InitArgs {
     /// command with `graft trust` before it runs.
     #[arg(long, value_name = "CMD", num_args = 0..=1, require_equals = true, default_missing_value = "")]
     radar: Option<String>,
-    /// Print JSON: `{root, path, registered, radar}` (`registered` is false
-    /// when the repository already was a Root; `radar` is the `[radar]
-    /// test` found, suggested or written).
+    /// Do not write the commented graft.toml template. Init writes it by
+    /// default so the tables Graft reads are in front of you, with what
+    /// each one does, instead of in a refusal no file backs; it is inert
+    /// until a line is uncommented, and an existing graft.toml is never
+    /// touched.
+    #[arg(long)]
+    no_template: bool,
+    /// Print JSON: `{root, path, registered, filesystem, blueprint, radar}`
+    /// (`registered` is false when the repository already was a Root;
+    /// `filesystem` says what a graft will cost on disk; `blueprint` is
+    /// `{path, written, reason}`; `radar` is the `[radar] test` found,
+    /// suggested or written).
     #[arg(long)]
     json: bool,
 }
@@ -94,8 +106,21 @@ pub(crate) fn init(args: &InitArgs, env: &Environment) -> anyhow::Result<Output>
             record.id
         ),
     };
-    let radar = radar_setup(repo.workdir(), args.radar.as_deref())?;
-    let text = text + &radar.text;
+    let detected = detect_radar(repo.workdir());
+    let template = blueprint_setup(
+        repo.workdir(),
+        args.no_template,
+        args.radar.is_some(),
+        detected.as_ref(),
+    )?;
+    let radar = radar_setup(
+        repo.workdir(),
+        args.radar.as_deref(),
+        detected.as_ref(),
+        template.written(),
+    )?;
+    let filesystem = crate::capability::of(env, &repo, home, &record.id);
+    let text = text + &filesystem.line() + "\n" + &template.text + &radar.text;
     let mut out = Output::stdout(text);
     // A Root registered from a checkout that has since gone is left behind
     // by the registration that just happened, and nothing integrates across
@@ -111,9 +136,71 @@ pub(crate) fn init(args: &InitArgs, env: &Environment) -> anyhow::Result<Output>
             "root": record.id.to_string(),
             "path": record.path,
             "registered": created,
+            "filesystem": filesystem.json(),
+            "blueprint": template.json,
             "radar": radar.json,
         })
     }))
+}
+
+/// What `graft init` says and did about the `graft.toml` template.
+struct BlueprintSetup {
+    text: String,
+    json: serde_json::Value,
+}
+
+impl BlueprintSetup {
+    fn written(&self) -> bool {
+        self.json["written"] == serde_json::Value::Bool(true)
+    }
+}
+
+/// Writes the commented `graft.toml` template unless the repository has one
+/// already, `--no-template` asks not to, or a live `[radar] test` is about to
+/// be appended (`--radar`), which takes the place of the commented table.
+fn blueprint_setup(
+    top: &Path,
+    no_template: bool,
+    radar_written: bool,
+    detected: Option<&RadarSuggestion>,
+) -> anyhow::Result<BlueprintSetup> {
+    let file = top.join(BLUEPRINT_FILE);
+    let exists = |text: String| BlueprintSetup {
+        text,
+        json: serde_json::json!({"path": file, "written": false, "reason": "exists"}),
+    };
+    if file.exists() {
+        return Ok(exists(String::new()));
+    }
+    if no_template {
+        return Ok(BlueprintSetup {
+            text: String::new(),
+            json: serde_json::json!({"path": file, "written": false, "reason": "not requested"}),
+        });
+    }
+    let hint = match (radar_written, detected) {
+        (true, _) => RadarHint::Omitted,
+        (false, Some(s)) => RadarHint::Suggested(&s.test),
+        (false, None) => RadarHint::Placeholder,
+    };
+    let text = init_template(hint);
+    // The template must parse with every table commented out, or it would
+    // change what Radar, Integrate and layers do just by existing.
+    parse_radar(&text, BLUEPRINT_FILE)?;
+    std::fs::write(&file, &text).with_context(|| format!("writing {}", file.display()))?;
+    Ok(BlueprintSetup {
+        text: format!(
+            "Wrote {}: every table Graft reads, commented out, with what each one does; uncomment what this repository needs.\n",
+            file.display()
+        ),
+        json: serde_json::json!({"path": file, "written": true, "reason": "written"}),
+    })
+}
+
+/// The `[radar] test` suggestion for the project type at `top`.
+fn detect_radar(top: &Path) -> Option<RadarSuggestion> {
+    let read = |f: &str| std::fs::read_to_string(top.join(f)).ok();
+    suggest_radar_test(read)
 }
 
 /// What `graft init` says and did about `[radar] test`.
@@ -131,7 +218,14 @@ fn indented(snippet: &str) -> String {
 
 /// Reports the `[radar] test` in graft.toml at `top`, suggests one for the
 /// detected project type, and writes it only when `--radar` asks to.
-fn radar_setup(top: &Path, write: Option<&str>) -> anyhow::Result<RadarSetup> {
+/// `template_written` means the commented template was just written, so the
+/// suggestion points at the `[radar]` table already in the file.
+fn radar_setup(
+    top: &Path,
+    write: Option<&str>,
+    detected: Option<&RadarSuggestion>,
+    template_written: bool,
+) -> anyhow::Result<RadarSetup> {
     let file = top.join(BLUEPRINT_FILE);
     let existing = match std::fs::read_to_string(&file) {
         Ok(t) => t,
@@ -159,30 +253,33 @@ fn radar_setup(top: &Path, write: Option<&str>) -> anyhow::Result<RadarSetup> {
             json: serde_json::json!({"test": test, "written": false}),
         });
     }
-    let read = |f: &str| std::fs::read_to_string(top.join(f)).ok();
-    let detected = suggest_radar_test(read);
-    let project = detected.as_ref().map(|s| s.project);
+    let project = detected.map(|s| s.project);
     let Some(cmd) = write else {
-        let text = match &detected {
+        let text = match detected {
+            Some(s) if template_written => format!(
+                "Radar behaviour checks are off: graft.toml has the [radar] table commented out, with `test = \"{}\"` detected for this {} project; uncomment it, commit, then run `graft trust`.\n",
+                s.test, s.project
+            ),
             Some(s) => format!(
                 "Radar behaviour checks are off. For this {} project, `graft init --radar` adds to graft.toml:\n{}",
                 s.project,
                 indented(&s.snippet())
             ),
+            None if template_written => "Radar behaviour checks are off: uncomment the [radar] table in graft.toml with a fast test command, commit, then run `graft trust`.\n".to_owned(),
             None => "Radar behaviour checks are off; `graft init --radar=\"<fast test command>\"` adds a [radar] test to graft.toml\n".to_owned(),
         };
         return Ok(RadarSetup {
             text,
             json: serde_json::json!({
                 "test": null,
-                "suggested": detected.as_ref().map(|s| &s.test),
+                "suggested": detected.map(|s| &s.test),
                 "project": project,
                 "written": false,
             }),
         });
     };
     let test = if cmd.trim().is_empty() {
-        let Some(s) = &detected else {
+        let Some(s) = detected else {
             anyhow::bail!(
                 "no project type detected (Cargo, Go, package.json test script, pytest); pass the command: graft init --radar=\"<fast test command>\""
             );
