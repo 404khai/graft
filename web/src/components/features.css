@@ -97,6 +97,19 @@
   padding: 44px 44px 56px; border-left: 1px solid var(--rule);
   background: linear-gradient(155deg, #f1f8e8, #e5f0d9); min-width: 0;
 }
+/* The stepped cards' dither, kept: the same turbulence grain, pushed through a
+   discrete transfer, stipples the tinted panel instead of a flat gradient. */
+.show-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
+.show-art::before {
+  content: ""; position: absolute; inset: 0; z-index: 0; pointer-events: none;
+  /* One flat tint, never a gradient: the discrete transfer turns any gradient
+     in this wash into a hard band across the panel, and a band cuts the scene
+     in two. Flat, it is only grain. */
+  background: color-mix(in srgb, var(--green) 30%, transparent);
+  opacity: .55;
+  filter: url(#show-dither);
+}
+.show-art > * { position: relative; z-index: 1; }
 .scene { width: 100%; height: auto; max-height: 430px; }
 .scene text { user-select: none; }
 
@@ -108,6 +121,11 @@
 }
 .show-float span { color: var(--night-muted); }
 .show-float b { font-weight: 400; color: var(--sprout); }
+
+.show-foot {
+  display: inline-block; margin-top: 22px; font-size: 14px; color: var(--green);
+  text-decoration: underline; text-underline-offset: 4px;
+}
 
 /* ---------- the scenes ---------- */
 .s-ground { fill: none; stroke: var(--rule); stroke-width: 1.5; }

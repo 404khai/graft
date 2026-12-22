@@ -34,7 +34,7 @@ const POINTS: Point[] = [
     chip: "Root",
     tab: "Root",
     title: "One Root. Every graft a branch.",
-    body: "Root is the repository's object store plus a cache of built layers, shared read-only. An agent gets its own folder that looks and works like a checkout, and creating one writes metadata rather than files.",
+    body: "Root is the repository's object store plus a cache of built layers, shared read-only. An agent gets its own folder that looks and works like a checkout, and creating one writes metadata rather than files, so it appears in milliseconds however big the repo is.",
     href: "/docs/concepts",
     more: "Root, grafts and deltas",
     scene: "root",
@@ -45,7 +45,7 @@ const POINTS: Point[] = [
     chip: "Delta",
     tab: "Delta",
     title: "Only what this agent changed.",
-    body: "Every write, rename and delete is journaled into the graft's private delta. A graft is Root with its delta laid over it, so the folder only stores that agent's work and ten agents don't cost ten repos of disk.",
+    body: "Every write, rename and delete is journaled in an op log inside the graft's private delta. A graft is Root with its delta laid over it, so the folder only stores that agent's work and ten agents don't cost ten repos of disk.",
     href: "/docs/concepts",
     more: "How the delta is stored",
     scene: "delta",
@@ -115,11 +115,12 @@ const POINTS: Point[] = [
 const STEP: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 };
 
 /**
- * The features showcase: one tab per capability, a pointer-tail tab row above a
- * card that swaps wholesale. It sits under the restored features section and
- * reads as a closer look at the same six capabilities, not a second headline. Every panel ships in the HTML (inactive ones are
- * `hidden`), so the copy and all six illustrations survive with JavaScript off;
- * motion arms once the section is on screen and never under reduced motion.
+ * In plain terms: one tab per piece of Graft, a pointer-tail tab row above a
+ * card that swaps wholesale. It is the page's plain-language section, where the
+ * stepped dither cards used to be. Every panel ships in the HTML (inactive ones
+ * are `hidden`), so the copy and all six illustrations survive with JavaScript
+ * off; motion arms once the section is on screen and never under reduced motion,
+ * and the dither on the panel is a still texture either way.
  */
 export function Showcase() {
   const host = useRef<HTMLElement>(null);
@@ -149,13 +150,35 @@ export function Showcase() {
   const live = seen && armed;
 
   return (
-    <section ref={host} className={`showcase-section${live ? " is-live" : ""}`} id="showcase">
+    <section ref={host} className={`showcase-section${live ? " is-live" : ""}`} id="plain-terms">
+      {/* The dither from the stepped cards, kept: turbulence grain pushed
+          through a discrete transfer, so the panel below stipples instead of
+          glowing. One filter, shared by every panel of the showcase. */}
+      <svg className="show-defs" aria-hidden="true" focusable="false">
+        <defs>
+          <filter id="show-dither" x="-6%" y="-6%" width="112%" height="112%" colorInterpolationFilters="sRGB">
+            <feTurbulence type="fractalNoise" baseFrequency="0.62" numOctaves="1" seed="9" result="noise" />
+            <feColorMatrix
+              in="noise"
+              type="matrix"
+              values="0.34 0.33 0.33 0  0  0.34 0.33 0.33 0  0  0.34 0.33 0.33 0  0  0 0 0 0 1"
+              result="grain"
+            />
+            <feComposite in="grain" in2="SourceGraphic" operator="arithmetic" k2="0.85" k3="0.8" k4="0" result="grainy" />
+            <feComposite in="grainy" in2="SourceGraphic" operator="in" result="shaped" />
+            <feComponentTransfer in="shaped">
+              <feFuncA type="discrete" tableValues="0 0.13 0.26 0.39 0.52 0.65 0.78 1" />
+            </feComponentTransfer>
+          </filter>
+        </defs>
+      </svg>
+
       <div className="section-head">
         <div>
-          <span className="eyebrow">[01b] One capability at a time</span>
-          <h2>Six things a worktree never brings.</h2>
+          <span className="eyebrow">In plain terms</span>
+          <h2>Graft gives every AI coding agent its own copy of your project, without copying it.</h2>
         </div>
-        <p>Tab through each one: what it does, and the line graft prints when it does it.</p>
+        <p>Six tabs: what each piece is, and the output graft prints when it does it.</p>
       </div>
 
       <div className="showcase">
@@ -249,6 +272,10 @@ export function Showcase() {
             </div>
           ))}
         </div>
+
+        <a className="show-foot" href="/blog/why-worktrees-break-down">
+          Why worktrees break down, with the numbers
+        </a>
       </div>
     </section>
   );

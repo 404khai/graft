@@ -16,8 +16,8 @@ export function App() {
         <Hero />
         <ProductShot />
         <ScrollStatement />
-        <Features />
         <Showcase />
+        <Features />
         <BenchBand />
         <Cta />
       </main>
