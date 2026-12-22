@@ -18,7 +18,8 @@ Pages: the home page (`src/App.tsx`), `docs.html` (`src/docs/`), `changelog.html
 - `src/components/Flora.tsx`: the `public/` illustrations, placed so they peek in from an edge.
 - `src/styles.css`: design tokens (`:root`) and all styles; breakpoints at 1100, 900 and 640px.
 - `src/components/`: one component per page section.
-- `src/components/Features.tsx` and `src/components/features/`: the tabbed features showcase, one SVG scene per tab. `features.css` holds the layout and the scene motion, which only runs while the section is on screen and never under reduced motion.
+- `src/components/Features.tsx`: the home page's features section (`[01] What a worktree leaves to you`): the radar overlap list, the integrate steps and the Blueprints / Bud & Ring / `graft run` cells. Its `.bento` styles live in `src/styles.css`.
+- `src/components/features/Showcase.tsx`: the tabbed showcase that follows it (`[01b]`, `id="showcase"`), one SVG scene per tab. `features.css` holds its layout and the scene motion, which only runs while the section is on screen and never under reduced motion.
 - Benchmark figures live in `src/benchmarks/tables.ts` and nowhere else: the home page's single band (`components/BenchBand.tsx`) reads its three numbers out of `CREATE` through `BAND`, and `/benchmarks` (`src/benchmarks/BenchmarksPage.tsx`) renders all of the tables. Every table names the files under `bench/results` it was measured in, and `scripts/check-benchmarks.mjs` (run by the `ci scripts` job) fails when one of them is renamed or deleted, or when a band figure is not a cell `CREATE` holds. The terminal in `ProductShot.tsx` is illustrative.
 
 ## Routes

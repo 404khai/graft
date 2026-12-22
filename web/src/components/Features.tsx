@@ -1,154 +1,30 @@
-import { useEffect, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { Icon } from "./Icon";
+import { useEffect, useRef, useState } from "react";
 import { useVisible } from "./art/useVisible";
-import { Scene, type SceneKind } from "./features/scenes";
-import "./features.css";
-
-type Point = {
-  id: string;
-  chip: string;
-  /** The tab label: the vocabulary word the point is about. */
-  tab: string;
-  title: string;
-  body: string;
-  facts?: { label: string; text: string }[];
-  href: string;
-  more: string;
-  scene: SceneKind;
-  /** The UI card floating on the illustration: output in the shape graft prints it. */
-  float: { label: string; text: string };
-};
-
-const GLYPHS: Record<string, ReactNode> = {
-  root: <><path d="M12 21v-8" /><path d="M12 13C9 13 7 10 6 7" /><path d="M12 13c3 0 5-3 6-6" /><path d="M12 21c-2-1-3-2-4-4" /></>,
-  delta: <><path d="M4 19c5-7 11-11 16-13" /><path d="M9 15c0-4 2-6 5-7 0 4-2 6-5 7z" /><path d="M15 10c0-3 2-5 5-6 0 3-2 5-5 6z" /></>,
-  layers: <><rect x="4" y="4" width="16" height="4" rx="1.5" /><rect x="4" y="10" width="16" height="4" rx="1.5" /><rect x="4" y="16" width="16" height="4" rx="1.5" /></>,
-  radar: <><circle cx="9" cy="12" r="7" /><circle cx="15" cy="12" r="7" /><circle cx="12" cy="12" r="1.5" /></>,
-  landing: <><path d="M4 7h9c4 0 7 3 7 7v3" /><path d="M4 19h20" /><circle cx="20" cy="19" r="2" /><circle cx="7" cy="7" r="2" /></>,
-  confinement: <><path d="M4 9l4-4 4 4 4-4 4 4" /><path d="M4 9v11h16V9" /><path d="M9 20v-6M15 20v-6" /></>,
-};
-
-const POINTS: Point[] = [
-  {
-    id: "root",
-    chip: "Root",
-    tab: "Root",
-    title: "One Root. Every graft a branch.",
-    body: "Root is the repository's object store plus a cache of built layers, shared read-only. An agent gets its own folder that looks and works like a checkout, and creating one writes metadata rather than files.",
-    href: "/docs/concepts",
-    more: "Root, grafts and deltas",
-    scene: "root",
-    float: { label: "graft ls", text: "auth · 3 changed · 1.2 MiB" },
-  },
-  {
-    id: "delta",
-    chip: "Delta",
-    tab: "Delta",
-    title: "Only what this agent changed.",
-    body: "Every write, rename and delete is journaled into the graft's private delta. A graft is Root with its delta laid over it, so the folder only stores that agent's work and ten agents don't cost ten repos of disk.",
-    href: "/docs/concepts",
-    more: "How the delta is stored",
-    scene: "delta",
-    float: { label: "delta", text: "3 paths changed · everything else shared" },
-  },
-  {
-    id: "layers",
-    chip: "Layers",
-    tab: "Layers",
-    title: "Installed once, shared by every graft.",
-    body: "Dependency trees and build output are keyed by the hash of their inputs and built once. Every graft after the first starts with node_modules already in place, so nobody waits for the install again.",
-    href: "/docs/blueprints",
-    more: "Layers in graft.toml",
-    scene: "layers",
-    float: { label: "graft new api", text: "layer node_modules: reused (a91c3f0d72b8)" },
-  },
-  {
-    id: "radar",
-    chip: "Radar",
-    tab: "Radar",
-    title: "See collisions while agents work, not at merge time.",
-    body: "Writes are journaled centrally, so Radar names the overlap while it is still cheap to fix.",
-    facts: [
-      { label: "path", text: "src/routes.ts · different functions" },
-      { label: "symbol", text: "src/session.rs · fn refresh_token" },
-      { label: "behaviour", text: "passes alone, fails together: a speculative merge" },
-    ],
-    href: "/docs/radar",
-    more: "What Radar compares",
-    scene: "radar",
-    float: { label: "graft radar", text: "auth × billing · symbol overlap" },
-  },
-  {
-    id: "landing",
-    chip: "Integrate",
-    tab: "Landing",
-    title: "A merge queue that tests before it lands.",
-    body: "Integrate rebases the delta onto Root, merges it structurally with Mergiraf and runs the test gate. What lands is an ordinary git commit, so CI, review and GitHub keep working unchanged.",
-    facts: [
-      { label: "01", text: "rebase onto Root" },
-      { label: "02", text: "structural merge · Mergiraf" },
-      { label: "03", text: "test gate" },
-      { label: "04", text: "plain git commit" },
-    ],
-    href: "/docs/integrate",
-    more: "The Integrate queue",
-    scene: "landing",
-    float: { label: "graft land auth", text: "landed auth on main (9c41ab3d5f20)" },
-  },
-  {
-    id: "confinement",
-    chip: "Confinement",
-    tab: "Confinement",
-    title: "Confined to its own graft.",
-    body: "graft run puts the process under Landlock on Linux or Seatbelt on macOS, so it can only write inside its graft. Isolation is a guarantee, not a prompt.",
-    facts: [
-      { label: "Blueprint", text: "A private runtime per graft: ports, Postgres databases, Docker volumes and .env, declared once in graft.toml." },
-      { label: "Bud & Ring", text: "Fork, checkpoint, rewind. Try two approaches at once and back out of the bad one." },
-    ],
-    href: "/docs/reference",
-    more: "graft run and the sandbox",
-    scene: "confinement",
-    float: { label: "graft run auth -- cargo test", text: "write outside the graft: denied" },
-  },
+import { Icon } from "./Icon";
+const overlaps = [
+  { sev: "behaviour", pair: ["auth", "billing"], detail: "speculative merge: tests fail together" },
+  { sev: "symbol", pair: ["auth", "api"], detail: "src/session.rs · fn refresh_token" },
+  { sev: "path", pair: ["api", "search"], detail: "src/routes.ts · different functions" },
 ];
 
-const STEP: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 };
+const steps = ["rebase onto Root", "structural merge · Mergiraf", "test gate", "plain git commit"];
 
-/**
- * The features showcase: one tab per capability, a pointer-tail tab row above a
- * card that swaps wholesale. Every panel ships in the HTML (inactive ones are
- * `hidden`), so the copy and all six illustrations survive with JavaScript off;
- * motion arms once the section is on screen and never under reduced motion.
- */
+const small = [
+  { label: "Blueprints", title: "A private runtime per graft.", body: "Ports, Postgres databases, Docker volumes and .env, declared once in graft.toml." },
+  { label: "Bud & Ring", title: "Fork, checkpoint, rewind.", body: "Try two approaches at once. Back out of a bad path without losing the good one." },
+  { label: "graft run", title: "Confined to its own graft.", body: "Landlock on Linux, Seatbelt on macOS. Isolation is a guarantee, not a prompt.", className: "cell-run" },
+];
+
 export function Features() {
-  const host = useRef<HTMLElement>(null);
-  const seen = useVisible(host, true);
+  // Cells rise in as the grid scrolls into view. Armed after mount, so without
+  // JavaScript (or with reduced motion) they are simply shown.
+  const grid = useRef<HTMLDivElement>(null);
+  const seen = useVisible(grid, true);
   const [armed, setArmed] = useState(false);
-  const [active, setActive] = useState(0);
-  const tabs = useRef<(HTMLButtonElement | null)[]>([]);
-
   useEffect(() => setArmed(!matchMedia("(prefers-reduced-motion: reduce)").matches), []);
 
-  function select(i: number) {
-    const next = Math.max(0, Math.min(POINTS.length - 1, i));
-    setActive(next);
-    tabs.current[next]?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  }
-
-  function onKeyDown(e: KeyboardEvent) {
-    const step = STEP[e.key];
-    const next = e.key === "Home" ? 0 : e.key === "End" ? POINTS.length - 1 : step ? active + step : null;
-    if (next === null) return;
-    e.preventDefault();
-    if (next < 0 || next >= POINTS.length) return;
-    tabs.current[next]?.focus();
-    select(next);
-  }
-
-  const live = seen && armed;
-
   return (
-    <section ref={host} className={`features${live ? " is-live" : ""}`} id="features">
+    <section className="features" id="features">
       <div className="section-head">
         <div>
           <span className="eyebrow">[01] What a worktree leaves to you</span>
@@ -157,97 +33,46 @@ export function Features() {
         <p>Cheap workspaces are the start. Graft adds runtime, overlap detection, a merge queue and enforcement.</p>
       </div>
 
-      <div className="showcase">
-        <div className="show-tabs">
-          <button
-            type="button"
-            className="show-arrow"
-            aria-label="Previous feature"
-            aria-controls="feature-tabs"
-            disabled={active === 0}
-            onClick={() => select(active - 1)}
-          >
-            <Icon name="arrow-left" size={18} />
-          </button>
-
-          <div className="show-rail" role="tablist" aria-label="What Graft adds" id="feature-tabs" onKeyDown={onKeyDown}>
-            {POINTS.map((p, i) => (
-              <button
-                key={p.id}
-                type="button"
-                role="tab"
-                id={`feature-tab-${p.id}`}
-                aria-selected={i === active}
-                aria-controls={`feature-panel-${p.id}`}
-                tabIndex={i === active ? 0 : -1}
-                ref={(el) => { tabs.current[i] = el; }}
-                onClick={() => select(i)}
-              >
-                <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
-                  {GLYPHS[p.id]}
-                </svg>
-                {p.tab}
-              </button>
-            ))}
+      <div ref={grid} className={`bento${armed ? " is-armed" : ""}${seen ? " is-on" : ""}`}>
+        <article className="cell cell-radar">
+          <div className="cell-head">
+            <span className="label">Radar</span>
+            <h3>See collisions while agents work, not at merge time.</h3>
           </div>
+          <ul className="overlaps">
+            {overlaps.map((o) => (
+              <li key={o.pair.join()}>
+                <span className={`sev sev-${o.sev}`}>● {o.sev}</span>
+                <b className="pair">{o.pair[0]} <Icon name="both-ways" size={14} /> {o.pair[1]}</b>
+                <span>{o.detail}</span>
+              </li>
+            ))}
+          </ul>
+        </article>
 
-          <button
-            type="button"
-            className="show-arrow"
-            aria-label="Next feature"
-            aria-controls="feature-tabs"
-            disabled={active === POINTS.length - 1}
-            onClick={() => select(active + 1)}
-          >
-            <Icon name="arrow-right" size={18} />
-          </button>
-        </div>
+        <article className="cell cell-integrate">
+          <div className="cell-head">
+            <span className="label">Integrate</span>
+            <h3>A merge queue that tests before it lands.</h3>
+          </div>
+          <ol className="steps">
+            {steps.map((s, i) => (
+              <li key={s} className={i === steps.length - 1 ? "hl" : undefined}>
+                <span>{String(i + 1).padStart(2, "0")}</span>{s}{i === steps.length - 1 && <Icon name="arrow-right" size={14} />}
+              </li>
+            ))}
+          </ol>
+        </article>
 
-        <div className="show-stage">
-          {POINTS.map((p, i) => (
-            <div
-              key={p.id}
-              role="tabpanel"
-              id={`feature-panel-${p.id}`}
-              aria-labelledby={`feature-tab-${p.id}`}
-              tabIndex={0}
-              hidden={i !== active}
-              className="show-panel"
-            >
-              <div className="show-copy">
-                <span className="show-chip">
-                  <svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round">
-                    {GLYPHS[p.id]}
-                  </svg>
-                  {p.chip}
-                </span>
-                <h3>{p.title}</h3>
-                <p className="show-body">{p.body}</p>
-                {p.facts && (
-                  <ul className="show-facts">
-                    {p.facts.map((f) => (
-                      <li key={f.label}>
-                        <b>{f.label}</b>
-                        <span>{f.text}</span>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                <a className="show-more" href={p.href}>
-                  {p.more} <Icon name="arrow-right" size={14} />
-                </a>
-              </div>
-
-              <div className="show-art">
-                <Scene kind={p.scene} />
-                <div className="show-float">
-                  <span>{p.float.label}</span>
-                  <b>{p.float.text}</b>
-                </div>
-              </div>
+        {small.map((c) => (
+          <article key={c.label} className={`cell ${c.className ?? ""}`}>
+            <span className="label">{c.label}</span>
+            <div>
+              <h4>{c.title}</h4>
+              <p>{c.body}</p>
             </div>
-          ))}
-        </div>
+          </article>
+        ))}
       </div>
     </section>
   );
