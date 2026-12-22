@@ -185,6 +185,55 @@ mod mounting {
             .unwrap()
     }
 
+    /// Two `graft ref`s of one revision that cross between the name check
+    /// and the insert both get that revision's graft (KHA-20). The loser
+    /// is parked there by `GRAFT_TEST_REF_RACE_HOLD`, which is what makes
+    /// the interleaving certain instead of occasional.
+    #[test]
+    fn two_refs_of_one_revision_that_cross_share_one_graft() {
+        let (home, repo) = setup();
+        let _daemon = Daemon(home.path());
+        let hold = tempfile::tempdir().unwrap();
+        let loser = std::process::Command::new(env!("CARGO_BIN_EXE_graft"))
+            .current_dir(repo.path())
+            .env("GRAFT_HOME", home.path())
+            .env("GRAFTD", graftd())
+            .env_remove("GRAFT_FS")
+            .env("GRAFT_TEST_REF_RACE_HOLD", hold.path())
+            .args(["ref", "good", "--json"])
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let checked = hold.path().join("checked");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !checked.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the held graft ref never reached its insert"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // The winner creates the ref graft while the loser is parked.
+        let winner = ref_path(home.path(), repo.path(), "good");
+        std::fs::write(hold.path().join("go"), b"").unwrap();
+        let out = loser.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "the lost race failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(json["created"], false, "{json}");
+        assert_eq!(json["name"].as_str().unwrap(), ref_name(&winner), "{json}");
+        assert_eq!(
+            json["path"].as_str().unwrap(),
+            winner,
+            "the two refs made different trees for one revision"
+        );
+        assert!(Path::new(&winner).join("app.txt").is_file());
+    }
+
     #[test]
     fn ref_prints_one_path_and_finds_it_again() {
         let (home, repo) = setup();

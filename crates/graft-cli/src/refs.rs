@@ -103,7 +103,33 @@ pub(crate) fn ensure(
     if let Some(record) = ctx.located.store.graft(&name)? {
         return existing(&ctx, record, rev, clone_ignored);
     }
+    hold_before_create()?;
     create(&mut ctx, &name, rev, &base, clone_ignored, out)
+}
+
+/// Test hook, set by `tests/e2e/refs.rs`: a directory to park in between
+/// finding no graft for this name and inserting one, so a test can let
+/// another `graft ref` create it in between. The process writes `checked`
+/// there and waits for `go`, at most 30 s. Unset in every other run.
+const RACE_HOLD_ENV: &str = "GRAFT_TEST_REF_RACE_HOLD";
+
+/// Waits in `$GRAFT_TEST_REF_RACE_HOLD` when the test hook is set.
+fn hold_before_create() -> anyhow::Result<()> {
+    let Some(dir) = std::env::var_os(RACE_HOLD_ENV) else {
+        return Ok(());
+    };
+    let dir = PathBuf::from(dir);
+    std::fs::write(dir.join("checked"), b"")
+        .with_context(|| format!("writing {}", dir.join("checked").display()))?;
+    let go = dir.join("go");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !go.exists() {
+        if std::time::Instant::now() > deadline {
+            bail!("{} was not written within 30 s", go.display());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(())
 }
 
 /// The ref graft that is already recorded, mounted if it is not.
@@ -174,10 +200,22 @@ fn create(
     };
     let overlays = grafts::check_clone_ignored(ctx.located.repo.workdir(), clone_ignored)?;
     let mut client = grafts::daemon(&ctx.home, out)?;
-    let record = ctx
+    let record = match ctx
         .located
         .store
-        .create_ref_graft(name, base, kind, rev, &overlays)?;
+        .create_ref_graft(name, base, kind, rev, &overlays)
+    {
+        Ok(record) => record,
+        // Another `graft ref` of this revision inserted the same name
+        // between this call's lookup and its insert. A ref graft is keyed
+        // by its commit, so the one that won is what this call asked for;
+        // anything else took the name, and that is the caller's to know
+        // (KHA-20).
+        Err(graft_store::StoreError::NameTaken { .. }) => {
+            return lost_race(ctx, name, rev, base, clone_ignored);
+        }
+        Err(e) => return Err(e.into()),
+    };
     let applied = match apply_layers(ctx, &record, Some(rev)) {
         Ok(applied) => applied,
         Err(e) => {
@@ -200,6 +238,37 @@ fn create(
         created: true,
         layers: applied,
     })
+}
+
+/// `name` was taken while this call was creating it: serve that graft when
+/// it is the same revision's, and say which one took the name otherwise.
+fn lost_race(
+    ctx: &Ctx,
+    name: &GraftName,
+    rev: &str,
+    base: &CommitId,
+    clone_ignored: &[String],
+) -> anyhow::Result<RefGraft> {
+    let Some(taken) = ctx.located.store.graft(name)? else {
+        return Err(crate::agent::coded(
+            "name_taken",
+            format!("graft {name} was created and pruned again while this graft was being created"),
+            Some("run the same command again".to_owned()),
+        ));
+    };
+    if taken.is_ref() && taken.base_commit == *base {
+        return existing(ctx, taken, rev, clone_ignored);
+    }
+    Err(crate::agent::coded(
+        "name_taken",
+        format!(
+            "graft {name} was created for another revision ({}) while this one was being created",
+            taken.base_commit.short(12)
+        ),
+        Some(format!(
+            "prune it (`graft prune {name}`) to let `graft ref` use that name"
+        )),
+    ))
 }
 
 /// Pins `record`'s base and applies the layers of `graft.toml` at it, from
