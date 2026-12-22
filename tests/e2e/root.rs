@@ -228,11 +228,17 @@ fn init_suggests_a_radar_test_and_writes_it_only_with_radar() {
     let out = stdout_of(graft(home.path()).arg("init").current_dir(repo.path()));
     assert!(
         out.contains(
-            "Radar behaviour checks are off. For this Go project, `graft init --radar` adds to graft.toml:\n    [radar]\n    test = \"go test ./...\"\n"
+            "uncomment the [radar] table in graft.toml, with `test = \"go test ./...\"` detected for this Go project"
+        ) || out.contains(
+            "graft.toml has the [radar] table commented out, with `test = \"go test ./...\"` detected for this Go project"
         ),
         "{out}"
     );
-    assert!(!toml.exists(), "init alone must not write graft.toml");
+    let template = std::fs::read_to_string(&toml).unwrap();
+    assert!(
+        template.contains("# test = \"go test ./...\""),
+        "the detected command is in the template, commented: {template}"
+    );
     let json: serde_json::Value = serde_json::from_str(&stdout_of(
         graft(home.path())
             .args(["init", "--json"])
@@ -251,9 +257,14 @@ fn init_suggests_a_radar_test_and_writes_it_only_with_radar() {
     );
     assert!(out.contains("Added to graft.toml:"), "{out}");
     assert!(out.contains("`graft trust`"), "{out}");
-    assert_eq!(
-        std::fs::read_to_string(&toml).unwrap(),
-        "[radar]\ntest = \"go test ./...\"\n"
+    let with_radar = std::fs::read_to_string(&toml).unwrap();
+    assert!(
+        with_radar.contains("\n[radar]\ntest = \"go test ./...\"\n"),
+        "the live table is appended: {with_radar}"
+    );
+    assert!(
+        with_radar.starts_with("# graft.toml"),
+        "the template stays: {with_radar}"
     );
 
     let out = stdout_of(
@@ -265,10 +276,7 @@ fn init_suggests_a_radar_test_and_writes_it_only_with_radar() {
         out.contains("already has a [radar] test (`go test ./...`); left unchanged"),
         "{out}"
     );
-    assert_eq!(
-        std::fs::read_to_string(&toml).unwrap(),
-        "[radar]\ntest = \"go test ./...\"\n"
-    );
+    assert_eq!(std::fs::read_to_string(&toml).unwrap(), with_radar);
     let out = stdout_of(graft(home.path()).arg("init").current_dir(repo.path()));
     assert!(!out.contains("Radar"), "{out}");
 }
@@ -281,7 +289,7 @@ fn init_radar_appends_to_graft_toml_and_needs_a_command_when_nothing_is_detected
 
     let out = stdout_of(graft(home.path()).arg("init").current_dir(repo.path()));
     assert!(
-        out.contains("`graft init --radar=\"<fast test command>\"`"),
+        out.contains("uncomment the [radar] table in graft.toml with a fast test command"),
         "{out}"
     );
     graft(home.path())
@@ -290,7 +298,11 @@ fn init_radar_appends_to_graft_toml_and_needs_a_command_when_nothing_is_detected
         .assert()
         .failure()
         .stderr(predicate::str::contains("no project type detected"));
-    assert!(!toml.exists());
+    let template = std::fs::read_to_string(&toml).unwrap();
+    assert!(
+        !template.lines().any(|l| l.trim() == "[radar]"),
+        "--radar with no command left no live table: {template}"
+    );
 
     std::fs::write(&toml, "[sandbox]\nwrite = [\"~/.cache\"]\n").unwrap();
     let json: serde_json::Value = serde_json::from_str(&stdout_of(
@@ -830,4 +842,119 @@ fn forget_refuses_a_root_that_holds_grafts() {
         .success();
     assert!(!home.path().join("roots").join(&root).exists());
     assert!(repo.path().join("README.md").is_file());
+}
+
+#[test]
+fn init_writes_a_template_that_declares_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let file = repo.path().join("graft.toml");
+
+    let first = stdout_of(graft(home.path()).arg("init").current_dir(repo.path()));
+    assert!(first.contains("Wrote"), "{first}");
+    let written = std::fs::read_to_string(&file).unwrap();
+    for heading in [
+        "[[layer]]",
+        "[radar]",
+        "[integrate]",
+        "[sandbox]",
+        "[shell]",
+        "[blueprint.default]",
+    ] {
+        assert!(
+            written
+                .lines()
+                .any(|l| l.trim_start().starts_with(&format!("# {heading}"))
+                    || written.lines().any(|l| l.trim() == format!("# {heading}"))),
+            "{heading} missing from the template:\n{written}"
+        );
+    }
+    // Every line is a comment, so nothing in it is a setting: Graft reads
+    // no layer, no gate and no radar test from it.
+    for line in written.lines().filter(|l| !l.trim().is_empty()) {
+        assert!(line.starts_with('#'), "uncommented line {line:?}");
+    }
+    // Untracked, it is not in the base commit at all; committed, it is in
+    // the base commit and still declares nothing to run.
+    let before = stdout_of(graft(home.path()).arg("trust").current_dir(repo.path()));
+    assert!(before.contains("No graft.toml at HEAD"), "{before}");
+    git(repo.path(), &["add", "graft.toml"]);
+    git(repo.path(), &["commit", "-q", "-m", "template"]);
+    std::fs::write(&file, &written).unwrap();
+    let trust = stdout_of(graft(home.path()).arg("trust").current_dir(repo.path()));
+    assert!(trust.contains("declares nothing to approve"), "{trust}");
+
+    // A second init leaves the file exactly as it is.
+    let second = stdout_of(graft(home.path()).arg("init").current_dir(repo.path()));
+    assert!(!second.contains("Wrote"), "{second}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), written);
+}
+
+#[test]
+fn init_never_touches_an_existing_graft_toml() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let theirs = "[integrate]\ntest = \"true\"\n";
+    std::fs::write(repo.path().join("graft.toml"), theirs).unwrap();
+
+    let out = stdout_of(graft(home.path()).arg("init").current_dir(repo.path()));
+    assert!(!out.contains("Wrote"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(repo.path().join("graft.toml")).unwrap(),
+        theirs
+    );
+}
+
+#[test]
+fn init_can_be_asked_for_no_template() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    graft(home.path())
+        .args(["init", "--no-template"])
+        .current_dir(repo.path())
+        .assert()
+        .success();
+    assert!(!repo.path().join("graft.toml").exists());
+}
+
+#[test]
+fn init_says_what_a_graft_will_cost_on_this_filesystem() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let reflinks = crate::reflinks_here(home.path(), repo.path());
+
+    let out = stdout_of(graft(home.path()).arg("init").current_dir(repo.path()));
+    let line = out
+        .lines()
+        .find(|l| l.starts_with("Filesystem ") || l.starts_with("Grafts here"))
+        .unwrap_or_else(|| panic!("no filesystem line in:\n{out}"));
+    if reflinks {
+        assert!(
+            line.contains("supports reflinks") && line.contains("costs only what it changes"),
+            "{line}"
+        );
+    } else {
+        assert!(line.contains("cannot reflink"), "{line}");
+        assert!(
+            line.contains("costs its full size on disk"),
+            "the cost must be named, not implied: {line}"
+        );
+    }
+
+    // The same facts, named, in JSON.
+    let home2 = tempfile::tempdir().unwrap();
+    let json: serde_json::Value = serde_json::from_str(&stdout_of(
+        graft(home2.path())
+            .args(["init", "--json"])
+            .current_dir(repo.path()),
+    ))
+    .unwrap();
+    assert_eq!(json["filesystem"]["reflink"], reflinks);
+    assert!(json["filesystem"]["checkout_files"].as_u64().unwrap() >= 1);
+    assert_eq!(
+        json["filesystem"]["cost"],
+        if reflinks { "reflink" } else { "full copy" }
+    );
+    assert_eq!(json["blueprint"]["written"], false, "already written");
+    assert_eq!(json["blueprint"]["reason"], "exists");
 }

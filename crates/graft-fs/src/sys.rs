@@ -255,9 +255,12 @@ pub(crate) fn copy_range(from: &std::fs::File, to: &std::fs::File, len: u64) -> 
 /// Bytes of `path`'s data that no other file shares, or `None` if this
 /// filesystem cannot tell (the caller falls back to allocated size).
 ///
-/// Uses `FIEMAP`: every extent not flagged `FIEMAP_EXTENT_SHARED` counts.
+/// Uses `FIEMAP`: every extent not flagged `FIEMAP_EXTENT_SHARED` counts. A
+/// file with no shared extent is wholly private and reports `allocated`:
+/// extent lengths leave out the slack of the last block, which would
+/// otherwise read as space a file does not use.
 #[cfg(target_os = "linux")]
-pub(crate) fn unshared_data_bytes(path: &Path) -> io::Result<Option<u64>> {
+pub(crate) fn unshared_data_bytes(path: &Path, allocated: u64) -> io::Result<Option<u64>> {
     use std::os::fd::AsRawFd;
 
     const FIEMAP_FLAG_SYNC: u32 = 0x1;
@@ -313,6 +316,7 @@ pub(crate) fn unshared_data_bytes(path: &Path) -> io::Result<Option<u64>> {
         extents: [zero; EXTENTS],
     };
     let mut unshared = 0u64;
+    let mut shared = false;
     let mut start = 0u64;
     loop {
         request.header.start = start;
@@ -335,14 +339,24 @@ pub(crate) fn unshared_data_bytes(path: &Path) -> io::Result<Option<u64>> {
         }
         let mapped = (request.header.mapped_extents as usize).min(EXTENTS);
         if mapped == 0 {
-            return Ok(Some(unshared));
+            return Ok(Some(if shared {
+                unshared.min(allocated)
+            } else {
+                allocated
+            }));
         }
         for extent in &request.extents[..mapped] {
             if extent.flags & FIEMAP_EXTENT_SHARED == 0 {
                 unshared = unshared.saturating_add(extent.length);
+            } else {
+                shared = true;
             }
             if extent.flags & FIEMAP_EXTENT_LAST != 0 {
-                return Ok(Some(unshared));
+                return Ok(Some(if shared {
+                    unshared.min(allocated)
+                } else {
+                    allocated
+                }));
             }
         }
         let last = request.extents[mapped - 1];
@@ -353,9 +367,11 @@ pub(crate) fn unshared_data_bytes(path: &Path) -> io::Result<Option<u64>> {
 /// Bytes of `path`'s data that no other file shares, or `None` if this
 /// filesystem cannot tell (the caller falls back to allocated size).
 ///
-/// Uses APFS's `ATTR_CMNEXT_PRIVATESIZE` through `getattrlist(2)`.
+/// Uses APFS's `ATTR_CMNEXT_PRIVATESIZE` through `getattrlist(2)`, which is
+/// already in allocated bytes and equals `allocated` for a file nothing else
+/// shares.
 #[cfg(target_os = "macos")]
-pub(crate) fn unshared_data_bytes(path: &Path) -> io::Result<Option<u64>> {
+pub(crate) fn unshared_data_bytes(path: &Path, allocated: u64) -> io::Result<Option<u64>> {
     #[repr(C, packed(4))]
     struct Reply {
         length: u32,
@@ -404,7 +420,7 @@ pub(crate) fn unshared_data_bytes(path: &Path) -> io::Result<Option<u64>> {
 
 /// Unshared sizes are not implemented on other platforms.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub(crate) fn unshared_data_bytes(_path: &Path) -> io::Result<Option<u64>> {
+pub(crate) fn unshared_data_bytes(_path: &Path, _allocated: u64) -> io::Result<Option<u64>> {
     Ok(None)
 }
 

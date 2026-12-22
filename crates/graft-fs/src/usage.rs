@@ -80,7 +80,7 @@ fn own_bytes(path: &Path) -> io::Result<Own> {
     let meta = std::fs::symlink_metadata(path)?;
     let allocated = allocated(&meta);
     let unshared = if meta.is_file() {
-        sys::unshared_data_bytes(path)?.unwrap_or(allocated)
+        sys::unshared_data_bytes(path, allocated)?.unwrap_or(allocated)
     } else {
         allocated
     };

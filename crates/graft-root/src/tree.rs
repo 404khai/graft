@@ -373,3 +373,77 @@ fn filter_worker(
         let _ = reply.send(result);
     }
 }
+
+/// What a checkout of a commit occupies: the files git would write for it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckoutSize {
+    /// Regular files, executable files and symlinks.
+    pub files: u64,
+    /// Their sizes, summed. Symlinks count the length of their target.
+    /// Submodules count as nothing: a checkout leaves them empty.
+    pub bytes: u64,
+}
+
+impl Repo {
+    /// The size of a checkout of `commit`, counted from the object store's
+    /// trees rather than by walking a working tree, so it costs nothing
+    /// near the size of the repository.
+    ///
+    /// # Errors
+    ///
+    /// If the commit, a tree or an object header cannot be read.
+    pub fn checkout_size(&self, commit: &CommitId) -> Result<CheckoutSize> {
+        let reader = ObjectStore::open(self);
+        let mut size = CheckoutSize::default();
+        let mut stack = vec![reader.commit_tree(commit)?.tree];
+        while let Some(tree) = stack.pop() {
+            for entry in reader.tree(tree)? {
+                match entry.kind {
+                    EntryKind::Tree => stack.push(entry.id),
+                    EntryKind::Submodule => {}
+                    EntryKind::Blob | EntryKind::BlobExecutable | EntryKind::Symlink => {
+                        size.files += 1;
+                        size.bytes += reader.blob_size(entry.id)?;
+                    }
+                }
+            }
+        }
+        Ok(size)
+    }
+}
+
+#[cfg(test)]
+mod checkout_size_tests {
+    use super::*;
+
+    #[test]
+    fn counts_files_and_bytes_of_every_tree_level() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(dir.path())
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Graft Test")
+                .env("GIT_AUTHOR_EMAIL", "test@graft.invalid")
+                .env("GIT_COMMITTER_NAME", "Graft Test")
+                .env("GIT_COMMITTER_EMAIL", "test@graft.invalid")
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?}");
+        };
+        run(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.path().join("a.txt"), "12345").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        std::fs::write(dir.path().join("sub/b.txt"), "1234567890").unwrap();
+        run(&["add", "-A"]);
+        run(&["commit", "-q", "-m", "first"]);
+
+        let repo = Repo::discover(dir.path()).unwrap();
+        let head = repo.head_commit().unwrap();
+        let size = repo.checkout_size(&head).unwrap();
+        assert_eq!(size.files, 2);
+        assert_eq!(size.bytes, 15);
+    }
+}

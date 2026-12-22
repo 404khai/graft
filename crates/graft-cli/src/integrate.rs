@@ -263,15 +263,71 @@ pub(crate) fn approvals_at(
 
 /// The branch to land on: `--onto`, `[integrate] branch`, Root's branch.
 pub(crate) fn target_branch(ctx: &Ctx, onto: Option<&str>) -> anyhow::Result<String> {
+    Ok(target(ctx, onto)?.branch)
+}
+
+/// The branch a landing goes to, and what chose it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Target {
+    /// The branch.
+    pub(crate) branch: String,
+    /// Where it came from.
+    pub(crate) source: TargetSource,
+}
+
+/// What chose the target branch, so a landing can say why it picked one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TargetSource {
+    /// `--onto` on the command line.
+    Onto,
+    /// `[integrate] branch` in graft.toml at Root's HEAD.
+    Blueprint,
+    /// The branch Root has checked out.
+    RootHead,
+}
+
+impl TargetSource {
+    /// The value in `--json`: one of `onto`, `integrate_branch`,
+    /// `root_head`.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Onto => "onto",
+            Self::Blueprint => "integrate_branch",
+            Self::RootHead => "root_head",
+        }
+    }
+
+    /// How a text report names it.
+    pub(crate) fn describe(self) -> &'static str {
+        match self {
+            Self::Onto => "--onto",
+            Self::Blueprint => "[integrate] branch in graft.toml",
+            Self::RootHead => "the branch Root has checked out",
+        }
+    }
+}
+
+/// The target branch and what chose it: `--onto`, then `[integrate] branch`
+/// in graft.toml, then Root's checked-out branch.
+pub(crate) fn target(ctx: &Ctx, onto: Option<&str>) -> anyhow::Result<Target> {
     if let Some(b) = onto {
-        return Ok(b.trim_start_matches("refs/heads/").to_owned());
+        return Ok(Target {
+            branch: b.trim_start_matches("refs/heads/").to_owned(),
+            source: TargetSource::Onto,
+        });
     }
     let head = ctx.located.repo.head_commit()?;
     if let Some(b) = spec_at(&ctx.located.repo, &head)?.branch {
-        return Ok(b);
+        return Ok(Target {
+            branch: b,
+            source: TargetSource::Blueprint,
+        });
     }
     match ctx.located.repo.head_ref()? {
-        Some(r) => Ok(r.trim_start_matches("refs/heads/").to_owned()),
+        Some(r) => Ok(Target {
+            branch: r.trim_start_matches("refs/heads/").to_owned(),
+            source: TargetSource::RootHead,
+        }),
         None => bail!("Root's HEAD is detached; choose a branch with --onto"),
     }
 }

@@ -29,7 +29,9 @@ pub(crate) struct LandArgs {
     #[arg(required = true)]
     names: Vec<String>,
     /// The branch to land on; it must be the branch Root has checked out.
-    /// Defaults to `[integrate] branch` in graft.toml, then that branch.
+    /// Defaults to `[integrate] branch` in graft.toml, else the branch Root
+    /// has checked out. `graft land` always says which branch it chose and
+    /// what chose it.
     #[arg(long, value_name = "BRANCH")]
     onto: Option<String>,
     /// The commit message, when the landing needs a commit in Root.
@@ -53,9 +55,10 @@ pub(crate) struct LandArgs {
     /// Do every step but the landing, the commit and the push.
     #[arg(long)]
     dry_run: bool,
-    /// Print JSON: `{branch, upstream, code, commit, committed, landing,
-    /// pushed, results, steps}`, where `landing` is `{paths, added,
-    /// modified, deleted, changes: [{path, status}]}`.
+    /// Print JSON: `{branch, target_source, upstream, code, commit,
+    /// committed, landing, pushed, results, steps}`, where `target_source`
+    /// is `onto`, `integrate_branch` or `root_head`, and `landing` is
+    /// `{paths, added, modified, deleted, changes: [{path, status}]}`.
     #[arg(long)]
     json: bool,
 }
@@ -105,7 +108,10 @@ pub(crate) fn land(
 ) -> anyhow::Result<(Output, std::process::ExitCode)> {
     let ctx = open(env)?;
     let root = ctx.located.record.path.clone();
-    let branch = integrate::target_branch(&ctx, args.onto.as_deref())?;
+    let integrate::Target {
+        branch,
+        source: target_source,
+    } = integrate::target(&ctx, args.onto.as_deref())?;
     checked_out(&ctx, &branch)?;
     let upstream = if args.no_push {
         None
@@ -171,6 +177,7 @@ pub(crate) fn land(
     if args.json {
         out.json = Some(serde_json::json!({
             "branch": branch,
+            "target_source": target_source.as_str(),
             "upstream": upstream.as_ref().map(Upstream::full),
             "code": code,
             "commit": if stop { serde_json::Value::Null } else { after.as_str().into() },
@@ -181,7 +188,14 @@ pub(crate) fn land(
             "steps": steps,
         }));
     } else {
-        let mut text = format!("land {} → {branch}\n", args.names.join(" "));
+        // Which branch, and what chose it: a default that picks `dev` is
+        // otherwise invisible, and the operator cannot tell a wrong pick
+        // from a right one (ADR 0088).
+        let mut text = format!(
+            "land {} → {branch} (target from {})\n",
+            args.names.join(" "),
+            target_source.describe()
+        );
         for (n, step) in steps.iter().enumerate() {
             let _ = writeln!(text, "  {}. {step}", n + 1);
         }

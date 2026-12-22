@@ -125,10 +125,29 @@ fn radar_spec(repo: &Repo, store: &Store, base: &CommitId) -> anyhow::Result<(Ra
 }
 
 /// Why behaviour checks are off when `graft.toml` at `base` has no
-/// `[radar] test`, with the snippet that turns them on for the project
-/// type detected at `base`.
-fn no_test_note(repo: &Repo, base: &CommitId) -> String {
-    let off = "behaviour checks are off: graft.toml has no [radar] test";
+/// `[radar] test`: which file that is and whether it exists there at all,
+/// with the snippet that turns them on for the project type detected at
+/// `base`.
+fn no_test_note(repo: &Repo, base: &CommitId, top: &Path) -> String {
+    let file = top.join(BLUEPRINT_FILE);
+    let exists = repo
+        .read_file_at(base, Path::new(BLUEPRINT_FILE))
+        .ok()
+        .flatten()
+        .is_some();
+    let off = if exists {
+        format!(
+            "behaviour checks are off: {} (base {}) has no [radar] test",
+            file.display(),
+            base.short(7)
+        )
+    } else {
+        format!(
+            "behaviour checks are off: there is no {} at the top of this graft's base ({}), so no [radar] test either",
+            file.display(),
+            base.short(7)
+        )
+    };
     let read = |f: &str| {
         repo.read_file_at(base, Path::new(f))
             .ok()
@@ -137,7 +156,7 @@ fn no_test_note(repo: &Repo, base: &CommitId) -> String {
     };
     match suggest_radar_test(read) {
         Some(s) => format!(
-            "{off}; for this {} project, add to graft.toml, commit, then run `graft trust`:\n{}",
+            "{off}; for this {} project, add to {BLUEPRINT_FILE} and commit, then run `graft trust`:\n{}",
             s.project,
             s.snippet()
                 .lines()
@@ -146,7 +165,7 @@ fn no_test_note(repo: &Repo, base: &CommitId) -> String {
                 .join("\n")
         ),
         None => format!(
-            "{off}; add `[radar]` with `test = \"<fast test command>\"` to graft.toml, commit, then run `graft trust`"
+            "{off}; add `[radar]` with `test = \"<fast test command>\"` to {BLUEPRINT_FILE} and commit, then run `graft trust`"
         ),
     }
 }
@@ -596,7 +615,11 @@ fn report(ctx: &mut Ctx, run: bool, out: &mut Output) -> anyhow::Result<Report> 
         let base = live[ia].record.base_commit.clone();
         let (spec, approved) = radar_spec(&ctx.located.repo, &ctx.located.store, &base)?;
         let Some(test) = spec.test.clone() else {
-            notes.push(no_test_note(&ctx.located.repo, &base));
+            notes.push(no_test_note(
+                &ctx.located.repo,
+                &base,
+                &ctx.located.record.path,
+            ));
             continue;
         };
         if !approved {
