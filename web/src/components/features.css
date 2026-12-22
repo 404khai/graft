@@ -1,7 +1,7 @@
 /* The features showcase: a pointer-tail tab row over one card whose content
    swaps whole. Left column is the point, right column is its illustration. */
 
-.features { --paper: #f7f7f3; }
+.showcase-section { --paper: #f7f7f3; }
 
 .showcase { padding: 0 var(--gutter) 88px; }
 
@@ -12,7 +12,7 @@
 }
 .show-arrow {
   display: grid; place-items: center; width: 38px; height: 38px; flex-shrink: 0;
-  border: 1px solid var(--rule); border-radius: 50%; color: var(--ink-2); background: var(--ground);
+  border: 1px solid var(--rule); color: var(--ink-2); background: var(--ground);
   transition: background-color .15s ease, color .15s ease, opacity .15s ease;
 }
 .show-arrow:hover:not(:disabled) { background: var(--ink); color: var(--ground); }
@@ -25,7 +25,7 @@
 .show-rail::-webkit-scrollbar { display: none; }
 .show-rail button {
   position: relative; display: flex; align-items: center; gap: 8px;
-  padding: 13px 16px 15px; border-radius: 10px 10px 0 0; white-space: nowrap;
+  padding: 13px 16px 15px; white-space: nowrap;
   font-size: 14px; color: var(--ink-2);
   transition: color .15s ease, background-color .15s ease;
 }
@@ -50,14 +50,19 @@
 }
 
 .show-stage {
-  position: relative; background: var(--paper);
-  border: 1px solid var(--rule); border-radius: 18px; overflow: hidden;
+  position: relative; display: grid; background: var(--paper);
+  border: 1px solid var(--rule); overflow: hidden;
 }
+/* Every panel occupies the same grid cell, so the card is as tall as its
+   tallest panel and switching tabs never moves the page. The inactive ones
+   keep their `hidden` attribute, stay out of the tab order and the a11y tree
+   via visibility. */
 .show-panel {
+  grid-area: 1 / 1;
   display: grid; grid-template-columns: minmax(0, 0.94fr) minmax(0, 1.06fr);
   min-height: 540px;
 }
-.show-panel[hidden] { display: none; }
+.show-panel[hidden] { display: grid; visibility: hidden; }
 
 .show-copy {
   display: flex; flex-direction: column; justify-content: center; align-items: flex-start;
@@ -65,7 +70,7 @@
 }
 .show-chip {
   display: inline-flex; align-items: center; gap: 8px;
-  padding: 7px 13px 7px 10px; border-radius: 999px;
+  padding: 7px 13px 7px 10px;
   background: #fff; border: 1px solid var(--rule);
   font-size: 12px; letter-spacing: .1em; text-transform: uppercase; color: var(--green);
 }
@@ -78,7 +83,7 @@
 .show-facts { display: flex; flex-direction: column; gap: 8px; width: 100%; max-width: 440px; font-size: 13.5px; }
 .show-facts li {
   display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 14px; align-items: baseline;
-  padding: 9px 14px; background: var(--panel); border-radius: 6px; line-height: 1.5;
+  padding: 9px 14px; background: var(--panel); line-height: 1.5;
 }
 .show-facts b {
   font-weight: 500; font-size: 11.5px; letter-spacing: .07em; text-transform: uppercase; color: var(--green);
@@ -97,70 +102,94 @@
   padding: 44px 44px 56px; border-left: 1px solid var(--rule);
   background: linear-gradient(155deg, #f1f8e8, #e5f0d9); min-width: 0;
 }
+/* The stepped cards' dither, kept: the same turbulence grain, pushed through a
+   discrete transfer, stipples the tinted panel instead of a flat gradient. */
+.show-defs { position: absolute; width: 0; height: 0; overflow: hidden; }
+.show-art::before {
+  content: ""; position: absolute; inset: 0; z-index: 0; pointer-events: none;
+  /* One flat tint, never a gradient: the discrete transfer turns any gradient
+     in this wash into a hard band across the panel, and a band cuts the scene
+     in two. Flat, it is only grain. */
+  background: color-mix(in srgb, var(--green) 30%, transparent);
+  opacity: .55;
+  filter: url(#show-dither);
+}
+.show-art > * { position: relative; z-index: 1; }
 .scene { width: 100%; height: auto; max-height: 430px; }
 .scene text { user-select: none; }
 
 .show-float {
   position: absolute; left: 28px; bottom: 26px; display: flex; flex-direction: column; gap: 3px;
-  max-width: 62%; padding: 10px 14px; border-radius: 9px;
+  max-width: 62%; padding: 10px 14px;
   background: var(--night); color: var(--night-text); font-size: 11px; line-height: 1.45;
   box-shadow: 0 14px 32px rgba(14, 18, 15, .2);
 }
 .show-float span { color: var(--night-muted); }
 .show-float b { font-weight: 400; color: var(--sprout); }
 
+.show-foot {
+  display: inline-block; margin-top: 22px; font-size: 14px; color: var(--green);
+  text-decoration: underline; text-underline-offset: 4px;
+}
+
 /* ---------- the scenes ---------- */
 .s-ground { fill: none; stroke: var(--rule); stroke-width: 1.5; }
 .s-hair-lines path { stroke: var(--rule); stroke-width: 1.5; }
-.s-roots path { fill: none; stroke: var(--green); stroke-width: 3.4; stroke-linecap: round; opacity: .6; }
-.s-roots .is-hair { stroke-width: 1.4; opacity: .3; }
-.s-trunk { fill: none; stroke: var(--green-deep); stroke-width: 13; stroke-linecap: round; }
-.s-trunk.is-top { stroke-width: 7; }
-.s-bark { fill: none; stroke: #2f8e4d; stroke-width: 4; stroke-linecap: round; opacity: .8; }
+.s-rail path { fill: none; stroke: var(--green-deep); stroke-width: 1.6; stroke-linejoin: miter; }
+.s-cell { fill: #fff; stroke: var(--rule); stroke-width: 1; }
+.s-cell.is-cached { fill: var(--green); stroke: var(--green); }
+.s-field { fill: color-mix(in srgb, var(--sprout) 14%, transparent); }
+.s-bound { fill: none; stroke: var(--green-deep); stroke-width: 1.6; }
+.s-tick path { fill: none; stroke: var(--green-deep); stroke-width: 2; }
+.s-bounce { fill: none; stroke: var(--sev-behaviour); stroke-width: 2; stroke-dasharray: 5 5; }
+.s-bounce-head { fill: var(--sev-behaviour); }
+.s-sap-path { fill: none; stroke: var(--sprout); stroke-width: 4; stroke-linecap: round; stroke-dasharray: 16 260; }
 .s-branches path, .s-branch { fill: none; stroke: var(--green-deep); stroke-width: 6; stroke-linecap: round; }
 .s-branches .is-thin { stroke-width: 4.5; }
 .s-branches .is-twig { stroke-width: 2.5; }
-.s-sap-path { fill: none; stroke: var(--sprout); stroke-width: 4; stroke-linecap: round; stroke-dasharray: 16 260; }
-.s-chip { fill: #fff; stroke: var(--rule); stroke-width: 1.5; }
+.s-pill { fill: #fff; stroke: var(--rule); stroke-width: 1.5; }
+.s-pill.is-green { fill: color-mix(in srgb, var(--sprout) 30%, #fff); stroke: var(--green); }
+.s-panel { fill: #fff; stroke: var(--rule); stroke-width: 1.5; }
+.s-panel.is-dark { fill: var(--night); stroke: var(--night-rule); }
+.s-text.on-dark { fill: #f4f6f2; }
+.s-note.on-dark { fill: #a9b2aa; }
+.s-note.on-sprout { fill: var(--sprout); }
+.s-note.is-strong { fill: var(--green-deep); }
+.s-wire { fill: none; stroke: var(--green-deep); stroke-width: 1.4; }
+.s-wire.is-shared { stroke: var(--rule); stroke-dasharray: 4 4; }
+.s-wire-head { fill: var(--green-deep); }
+.s-wire-head.is-shared { fill: var(--rule); }
+.s-solid { fill: color-mix(in srgb, var(--sprout) 42%, #fff); stroke: var(--green); stroke-width: 1.2; }
+.s-rowline { fill: none; stroke: var(--rule); stroke-width: 1.2; opacity: .75; }
+.s-dot { fill: var(--green); }
+.s-dot.is-quiet { fill: var(--rule); }
 .s-text { font: 500 12px var(--font-mono); fill: var(--ink); }
 .s-note { font: 400 11px var(--font-mono); fill: var(--muted); }
 .s-leader { fill: none; stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 3 4; }
 .s-leader.is-solid { stroke: var(--rule); stroke-dasharray: none; }
-.s-leaf { fill: #84b688; opacity: .7; }
-.s-leaf.is-hl { fill: var(--green); opacity: 1; }
 .s-halo { fill: none; stroke: var(--green); stroke-width: 1.5; opacity: .4; }
 .s-mark { fill: none; stroke: var(--green); stroke-width: 1.2; stroke-dasharray: 4 5; opacity: .65; }
-.s-vein { stroke: #e6f7d6; stroke-width: 1.4; fill: none; }
-.s-bar { fill: var(--rule); }
-.s-bar.is-delta { fill: var(--green); }
+.s-track { fill: color-mix(in srgb, var(--rule) 60%, transparent); }
+.s-fill { fill: var(--muted); }
+.s-fill.is-graft { fill: var(--green); }
+.s-arc { fill: none; stroke: var(--green); stroke-width: 1.8; stroke-linecap: round; stroke-dasharray: 7 8; opacity: .5; }
+.s-arrow { fill: var(--green-deep); }
 .s-crate rect { fill: #fff; stroke: var(--rule); stroke-width: 1.5; }
 .s-crate path { fill: none; stroke: var(--rule); stroke-width: 1.5; }
 .s-feed { fill: none; stroke: var(--green); stroke-width: 2; stroke-dasharray: 5 6; }
 .s-plank { fill: var(--green-deep); stroke: #eef6e4; stroke-width: 1.5; }
 .s-scan { fill: var(--sprout); opacity: 0; }
-.s-orbits circle { fill: none; stroke: var(--green); stroke-width: 1.5; stroke-dasharray: 3 7; opacity: .55; }
-.s-sweep-line { fill: none; stroke: var(--green); stroke-width: 1.5; opacity: .16; }
 .s-cross { fill: var(--green); }
-.s-cross.is-quiet { fill: var(--green); fill-opacity: .35; }
 .s-files .s-note { fill: var(--green-deep); opacity: .75; }
-.s-orbit circle { fill: var(--green); }
-.s-hub { fill: var(--green-deep); }
 .s-history { fill: none; stroke: var(--green-deep); stroke-width: 3; }
 .s-commit { fill: #fff; stroke: var(--green-deep); stroke-width: 2; }
 .s-commit.is-new { fill: var(--green); }
 .s-land-path { fill: none; stroke: var(--green-deep); stroke-width: 3; stroke-linecap: round; }
 .s-land-comet { fill: none; stroke: var(--sprout); stroke-width: 3; stroke-linecap: round; stroke-dasharray: 18 320; }
 .s-step-dot { fill: var(--green); }
-.s-fence {
-  fill: color-mix(in srgb, var(--sprout) 24%, transparent);
-  stroke: var(--green); stroke-width: 2; stroke-dasharray: 8 7;
-}
-.s-fence-posts path { fill: none; stroke: var(--green); stroke-width: 2; }
-.s-sapling { fill: none; stroke: var(--green-deep); stroke-width: 4; stroke-linecap: round; }
-.s-sapling.is-thin { stroke-width: 2.5; }
+.s-write { fill: none; stroke: var(--green-deep); stroke-width: 2.6; stroke-linecap: round; }
+.s-write-head { fill: var(--green-deep); }
 .s-attempt circle { fill: var(--ink); }
-.s-fence-posts path { stroke-linecap: round; }
-.s-denied { fill: none; stroke: var(--sev-behaviour); stroke-width: 3; stroke-linecap: round; opacity: .85; }
 
 @keyframes s-travel { from { stroke-dashoffset: 280; } to { stroke-dashoffset: 0; } }
 @keyframes s-flow { to { stroke-dashoffset: -44; } }
@@ -174,30 +203,22 @@
 @keyframes s-alarm { 0%, 30% { opacity: .15; } 40%, 60% { opacity: .95; } 70%, 100% { opacity: .15; } }
 
 @media (prefers-reduced-motion: no-preference) {
-  .features.is-live .s-sap-path { animation: s-travel 5.5s ease-in-out infinite; }
-  .features.is-live .s-crown { animation: s-sway 8s ease-in-out infinite; }
-  .features.is-live .s-crown { transform-box: fill-box; transform-origin: 50% 100%; }
+  .showcase-section.is-live .s-sap-path { animation: s-travel 5.5s ease-in-out infinite; }
+  .showcase-section.is-live 
+  .showcase-section.is-live .scene-delta .s-mark { animation: s-pulse 4s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+  .showcase-section.is-live .s-fill.is-graft { animation: s-grow 7s ease-in-out infinite; transform-box: fill-box; transform-origin: left center; }
 
-  .features.is-live .scene-delta .s-mark { animation: s-pulse 4s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
-  .features.is-live .s-bar.is-delta { animation: s-grow 7s ease-in-out infinite; transform-box: fill-box; transform-origin: left center; }
+  .showcase-section.is-live .s-scan { animation: s-scan 5s ease-in-out infinite; }
+  .showcase-section.is-live .s-feed { animation: s-flow 1.6s linear infinite; }
 
-  .features.is-live .s-scan { animation: s-scan 5s ease-in-out infinite; }
-  .features.is-live .s-feed { animation: s-flow 1.6s linear infinite; }
+  .showcase-section.is-live .scene-radar .s-feed.is-b { animation-delay: -.8s; }
+  .showcase-section.is-live .scene-radar .s-halo { animation: s-pulse 5s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+  .showcase-section.is-live .scene-radar .s-halo.is-late { animation-delay: 2.5s; }
 
-  .features.is-live .s-orbit.is-a { animation: s-spin 16s linear infinite; }
-  .features.is-live .s-orbit.is-b { animation: s-spin-back 13s linear infinite; }
-  .features.is-live .s-orbit { transform-box: view-box; }
-  .features.is-live .s-orbit.is-a { transform-origin: 210px 210px; }
-  .features.is-live .s-orbit.is-b { transform-origin: 310px 210px; }
-  .features.is-live .s-sweep { animation: s-spin 11s linear infinite; transform-box: view-box; transform-origin: 260px 210px; }
-  .features.is-live .scene-radar .s-halo { animation: s-pulse 5s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
-  .features.is-live .scene-radar .s-halo.is-late { animation-delay: 2.5s; }
+  .showcase-section.is-live .s-land-comet { animation: s-travel 6s ease-in-out infinite; }
+  .showcase-section.is-live .scene-landing .s-halo { animation: s-pulse 3s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
 
-  .features.is-live .s-land-comet { animation: s-travel 6s ease-in-out infinite; }
-  .features.is-live .scene-landing .s-halo { animation: s-pulse 3s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
-
-  .features.is-live .s-attempt { animation: s-probe 6s ease-in-out infinite; }
-  .features.is-live .s-denied { animation: s-alarm 6s ease-in-out infinite; }
+  .showcase-section.is-live .s-attempt { animation: s-probe 6s ease-in-out infinite; }
 }
 
 @media (max-width: 1000px) {

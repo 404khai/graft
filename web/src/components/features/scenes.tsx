@@ -9,6 +9,12 @@ import type { ReactNode } from "react";
  * instead of clipping at any panel aspect ratio, and the lower-left corner is
  * kept clear for the floating card the panel lays over it.
  *
+ * Every small object is drawn from the same vocabulary, so the six read as one
+ * hand, and that vocabulary is boxes, not nature: `pill` for anything labelled
+ * (square corners, one 1px stroke, one type size), planks and crates for
+ * anything stored, `track`/`fill` for any bar (one height, one colour ramp), and
+ * square-cornered rails for anything that branches.
+ *
  * Motion lives in features.css and only runs while the section is on screen,
  * never under `prefers-reduced-motion: reduce`. Every scene is drawn complete in
  * its static state, which is also what the prerendered HTML holds.
@@ -17,36 +23,29 @@ import type { ReactNode } from "react";
 export type SceneKind = "root" | "delta" | "layers" | "radar" | "landing" | "confinement";
 
 const LABELS: Record<SceneKind, string> = {
-  root: "One Root: a trunk standing on a visible root system, branching into a chip for each graft.",
-  delta: "A twig from Root with many leaves, three highlighted, above two cost bars: a worktree's and a graft's delta.",
+  root: "One Root: a block of shared objects over a stack of cached layers, with a rail to each graft and a bar for the delta each one holds.",
+  delta: "Two schematics joined by two square connectors: Root's card of unchanged grey paths, and the auth graft's delta on a dark card, where the paths it changed are solid green. One connector carries the changed paths, the other carries everything else that stays shared.",
   layers: "A trunk built from stacked package planks fed by a layer cache crate, branching into three grafts.",
-  radar: "Two orbits crossing at two points, one of them naming an overlap between two agents.",
+  radar: "Two grafts' edits sweeping along arcs toward the one file they both touch, crossing at a marked point above it.",
   landing: "A graft's branch curving down into the history line and joining it at a new commit.",
-  confinement: "A fence around a graft run chip and a sapling, with a write from outside stopped at the fence.",
+  confinement: "A write from outside a graft turned back at its border: the arrow stops at the edge, the refusal sits outside it, and the graft's own blocks stand inside.",
 };
 
-/** A graft's name on a chip, at the end of a branch. */
-function graft(x: number, y: number, name: string, w = 84) {
+/** A labelled pill: one radius, one stroke weight, one type size, in every scene. */
+function pill(x: number, y: number, w: number, text: string, tone: "light" | "green" = "light") {
   return (
-    <g key={name}>
-      <rect className="s-chip" x={x - w / 2} y={y - 14} width={w} height={28} rx={8} />
+    <g key={`pill-${text}`}>
+      <rect className={tone === "green" ? "s-pill is-green" : "s-pill"} x={x - w / 2} y={y - 14} width={w} height={28} />
       <text className="s-text" x={x} y={y + 4} textAnchor="middle">
-        {name}
+        {text}
       </text>
     </g>
   );
 }
 
-function leaf(x: number, y: number, angle: number, highlight = 0) {
-  return (
-    <g key={`leaf-${x}-${y}`} transform={`rotate(${angle} ${x} ${y})`}>
-      {highlight > 0 && (
-        <circle className="s-mark" cx={x} cy={y} r={21} style={{ animationDelay: `${(highlight - 1) * 1.3}s` }} />
-      )}
-      <ellipse className={highlight ? "s-leaf is-hl" : "s-leaf"} cx={x} cy={y} rx={highlight ? 15 : 10} ry={highlight ? 8 : 5.5} />
-      {highlight > 0 && <path className="s-vein" d={`M${x - 10} ${y}H${x + 10}`} />}
-    </g>
-  );
+/** A graft's name on a pill, sitting at the end of its branch. */
+function graft(x: number, y: number, name: string) {
+  return pill(x, y, 84, name);
 }
 
 /** A small caption in the scene, sized to the 520-unit canvas. */
@@ -58,94 +57,104 @@ function note(x: number, y: number, text: string, anchor: "start" | "middle" | "
   );
 }
 
+/**
+ * A bar in the cost pairs: a track of `w`, filled `share` of the way. Both bars
+ * of a pair share this height and these caps, so the lengths are the only thing
+ * that differs.
+ */
+function track(x: number, y: number, w: number, share: number, tone: "worktree" | "graft") {
+  return (
+    <g key={`track-${y}`}>
+      <rect className="s-track" x={x} y={y} width={w} height={9} />
+      <rect className={`s-fill${tone === "graft" ? " is-graft" : ""}`} x={x} y={y} width={Math.max(9, w * share)} height={9} />
+    </g>
+  );
+}
+
+
 const SCENES: Record<SceneKind, ReactNode> = {
-  // Root and its grafts: one trunk standing on a real root system.
+  // Root: one shared store and its layer cache, with a rail to every graft.
   root: (
     <>
-      <path className="s-ground" d="M40 296H480" />
-      <g className="s-hair-lines">
-        <path d="M64 296V304M120 296V302M420 296V302M470 296V304" />
+      {/* the store: one block holding the shared objects above the built layers */}
+      <rect className="s-panel" x={64} y={56} width={180} height={248} />
+      <text className="s-text" x={84} y={84}>Root</text>
+      {Array.from({ length: 16 }, (_, i) => (
+        <rect
+          key={i}
+          className={[1, 5, 6, 10, 14].includes(i) ? "s-cell is-cached" : "s-cell"}
+          x={84 + (i % 4) * 34}
+          y={102 + Math.floor(i / 4) * 28}
+          width={26}
+          height={22}
+        />
+      ))}
+      <path className="s-rowline" d="M84 216H224" />
+      {note(84, 238, "layer cache")}
+      <g className="s-stack">
+        {[250, 276].map((y) => (
+          <rect key={y} className="s-plank" x={84} y={y} width={140} height={22} />
+        ))}
       </g>
-      <g className="s-roots">
-        <path d="M296 298C292 328 268 342 238 366" />
-        <path d="M296 298C302 330 322 344 346 362" />
-        <path d="M296 298C295 336 287 354 280 380" />
-        <path d="M296 310C303 332 317 340 332 346" className="is-hair" />
-        <path d="M295 310C287 328 275 334 259 338" className="is-hair" />
+
+      {/* one rail per graft, bracketed off the store with right angles */}
+      <g className="s-rail">
+        <path d="M244 158H290" />
+        <path d="M290 100V216" />
+        <path d="M290 100H336M290 158H336M290 216H336" />
       </g>
-      <path className="s-trunk" d="M296 296C294 246 290 206 292 172" />
-      <path className="s-trunk is-top" d="M292 174C292 144 296 116 300 96" />
-      <path className="s-bark" d="M290 250C289 216 288 196 289 180" />
-      <g className="s-branches">
-        <path d="M292 192C266 178 238 168 212 160" />
-        <path d="M293 164C326 152 358 144 392 136" />
-        <path d="M294 124C292 104 296 84 302 72" className="is-thin" />
-        <path d="M334 152C344 140 352 130 360 120" className="is-twig" />
-        <path d="M240 172C232 164 226 156 222 148" className="is-twig" />
-      </g>
-      <path className="s-sap-path" d="M295 290C292 230 291 196 292 176" />
-      <g className="s-crown">
-        <ellipse className="s-leaf" cx={200} cy={176} rx={11} ry={6} transform="rotate(-34 200 176)" />
-        <ellipse className="s-leaf" cx={222} cy={148} rx={9} ry={5} transform="rotate(20 222 148)" />
-        <ellipse className="s-leaf" cx={386} cy={150} rx={11} ry={6} transform="rotate(28 386 150)" />
-        <ellipse className="s-leaf" cx={404} cy={122} rx={9} ry={5} transform="rotate(-16 404 122)" />
-        <ellipse className="s-leaf" cx={314} cy={58} rx={11} ry={6} transform="rotate(-48 314 58)" />
-        <ellipse className="s-leaf" cx={226} cy={142} rx={9} ry={5} transform="rotate(-58 226 142)" />
-        <ellipse className="s-leaf" cx={364} cy={112} rx={9} ry={5} transform="rotate(-58 364 112)" />
-        <ellipse className="s-leaf" cx={194} cy={152} rx={8} ry={4.5} transform="rotate(-20 194 152)" />
-      </g>
-      {graft(212, 160, "auth")}
-      {graft(392, 136, "billing")}
-      {graft(302, 60, "search")}
-      <g>
-        <rect className="s-chip" x={104} y={232} width={68} height={28} rx={8} />
-        <text className="s-text" x={138} y={251} textAnchor="middle">
-          Root
-        </text>
-        <path className="s-leader" d="M176 246H286" />
-      </g>
+
+      {note(380, 78, "grafts", "middle")}
+      {note(470, 78, "delta", "middle")}
+      {graft(380, 104, "auth")}
+      {graft(380, 162, "billing")}
+      {graft(380, 220, "search")}
+      <path className="s-rowline" d="M424 104H442M424 162H442M424 220H442" />
+      {track(448, 100, 56, 0.22, "graft")}
+      {track(448, 158, 56, 0.46, "graft")}
+      {track(448, 216, 56, 0.3, "graft")}
     </>
   ),
 
-  // The delta: the few leaves that changed, against what a worktree costs.
+  // The delta: Root's card, and the auth graft's few changed paths on a dark card.
   delta: (
     <>
-      <g>
-        <rect className="s-chip" x={40} y={192} width={68} height={28} rx={8} />
-        <text className="s-text" x={74} y={211} textAnchor="middle">
-          Root
-        </text>
-      </g>
-      <path className="s-branch" d="M108 206C182 178 264 172 340 188C392 198 428 196 462 184" />
+      {/* Root: the whole repo, every path unchanged and quiet */}
+      <rect className="s-panel" x={36} y={44} width={208} height={242} />
+      {note(54, 70, "Root · whole repo")}
       {[
-        [132, 190, -38],
-        [160, 180, 34],
-        [190, 172, -42],
-        [222, 168, 28],
-        [254, 168, -44],
-        [286, 172, 30],
-        [318, 180, -40],
-        [350, 188, 26],
-        [382, 194, -38],
-        [414, 194, 24],
-        [444, 188, -36],
-      ].map(([x, y, a]) => leaf(x, y, a))}
-      {leaf(196, 146, -30, 1)}
-      {leaf(276, 142, 26, 2)}
-      {leaf(352, 154, -34, 3)}
-      <g>
-        <rect className="s-chip" x={350} y={44} width={152} height={30} rx={8} />
-        <text className="s-text" x={426} y={64} textAnchor="middle">
-          3 paths changed
-        </text>
-      </g>
-      <path className="s-leader" d="M362 76C352 100 356 122 356 146" />
-      <g>
-        {note(470, 286, "a worktree", "end")}
-        <rect className="s-bar" x={294} y={296} width={176} height={12} rx={6} />
-        {note(470, 338, "a graft's delta", "end")}
-        <rect className="s-bar is-delta" x={426} y={348} width={44} height={12} rx={6} />
-      </g>
+        ["src/session.rs", 102],
+        ["src/routes.ts", 134],
+        ["src/db.rs", 166],
+        ["web/app.tsx", 198],
+        ["package.json", 230],
+      ].map(([name, y]) => (
+        <g key={String(name)}>
+          <rect className="s-dot is-quiet" x={54} y={Number(y) - 8} width={6} height={6} />
+          {note(70, Number(y), String(name))}
+          <path className="s-rowline" d={`M54 ${Number(y) + 10}H226`} />
+        </g>
+      ))}
+
+      {/* the connector that carries the paths this graft changed */}
+      <path className="s-wire" d="M244 102H272V177H300" />
+      <text className="s-note is-strong" x={250} y={94}>changed</text>
+      <polygon className="s-wire-head" points="300,177 290,172 290,182" />
+
+      {/* the connector that carries everything staying shared */}
+      <path className="s-wire is-shared" d="M244 230H284V272H300" />
+      {note(250, 222, "shared")}
+      <polygon className="s-wire-head is-shared" points="300,272 290,267 290,277" />
+
+      {/* the graft's delta: dark card, changed paths solid, everything else quiet */}
+      <rect className="s-panel is-dark" x={300} y={126} width={188} height={186} />
+      <text className="s-text on-dark" x={316} y={152}>auth · delta</text>
+      <rect className="s-solid" x={316} y={160} width={156} height={24} />
+      <text className="s-note is-strong" x={326} y={177}>src/session.rs</text>
+      <rect className="s-solid" x={316} y={192} width={156} height={24} />
+      <text className="s-note is-strong" x={326} y={209}>src/routes.ts</text>
+      <text className="s-note on-sprout" x={316} y={242}>+1 more path</text>
+      <text className="s-note on-dark" x={316} y={274}>everything else is shared</text>
     </>
   ),
 
@@ -178,34 +187,40 @@ const SCENES: Record<SceneKind, ReactNode> = {
     </>
   ),
 
-  // Radar: two orbits crossing, and the function both agents are editing.
+  // Radar: two grafts' edits sweeping the one file they both touch, crossing above it.
   radar: (
     <>
-      <g className="s-orbits">
-        <circle cx={214} cy={206} r={104} />
-        <circle cx={306} cy={206} r={104} />
+      <path className="s-ground" d="M64 316H456" />
+      <g className="s-hair-lines">
+        <path d="M104 316V322M260 316V322M416 316V322" />
       </g>
-      <g className="s-sweep">
-        <path className="s-sweep-line" d="M260 100V312" />
-      </g>
-      <g className="s-orbit is-a">
-        <circle cx={318} cy={206} r={6.5} />
-      </g>
-      <g className="s-orbit is-b">
-        <circle cx={410} cy={206} r={6.5} />
-      </g>
-      <rect className="s-cross" x={254} y={107} width={12} height={12} rx={2} transform="rotate(45 260 113)" />
-      <circle className="s-halo" cx={260} cy={113} r={14} />
-      <rect className="s-cross is-quiet" x={254} y={293} width={12} height={12} rx={2} transform="rotate(45 260 299)" />
-      <circle className="s-hub" cx={260} cy={206} r={8} />
-      {note(260, 234, "Root", "middle")}
-      {note(100, 210, "auth", "end")}
-      {note(420, 210, "billing")}
-      <g>
-        <rect className="s-chip" x={330} y={38} width={170} height={52} rx={8} />
-        {note(344, 60, "auth × billing")}
-        {note(344, 78, "fn refresh_token")}
-      </g>
+
+      {/* the two sweeps: mirrored about the file, so they cross on its axis */}
+      <path className="s-arc" d="M112 250C118 150 190 96 284 178" />
+      <path className="s-arc" d="M408 250C402 150 330 96 236 178" />
+      <path className="s-feed is-a" d="M112 250C118 150 190 96 284 178" />
+      <path className="s-feed is-b" d="M408 250C402 150 330 96 236 178" />
+      <polygon className="s-arrow" points="293.1,184.1 279.3,181.5 285.4,172.3" />
+      <polygon className="s-arrow" points="226.9,184.1 234.6,172.3 240.7,181.5" />
+
+      {/* the crossing, marked where the two edits meet, and the verdict it raises */}
+      <circle className="s-halo" cx={260} cy={160} r={16} />
+      <rect className="s-cross" x={254} y={154} width={12} height={12} transform="rotate(45 260 160)" />
+      <rect className="s-panel" x={172} y={66} width={176} height={48} />
+      {note(260, 86, "same symbol", "middle")}
+      {note(260, 103, "auth × billing", "middle")}
+      <path className="s-leader" d="M260 116V146" />
+
+      {/* the file both agents are editing, held in Root */}
+      <rect className="s-panel" x={196} y={182} width={128} height={64} />
+      {note(260, 206, "src/session.rs", "middle")}
+      {note(260, 226, "fn refresh_token", "middle")}
+      {note(260, 264, "in Root", "middle")}
+
+      {pill(108, 274, 84, "auth")}
+      {pill(412, 274, 84, "billing")}
+      {note(108, 300, "3 edits", "middle")}
+      {note(412, 300, "1 edit", "middle")}
     </>
   ),
 
@@ -234,37 +249,42 @@ const SCENES: Record<SceneKind, ReactNode> = {
     </>
   ),
 
-  // Confinement: `graft run` fences the process inside its own graft.
+  // Confinement: a write turned back at the graft's border, its own blocks inside.
   confinement: (
     <>
-      <rect className="s-fence" x={150} y={64} width={310} height={252} rx={24} />
-      <g className="s-fence-posts">
-        <path d="M186 64V54M232 64V54M278 64V54M324 64V54M370 64V54M416 64V54" />
+      {/* the bounded region: a hard border with corner ticks */}
+      <rect className="s-field" x={176} y={72} width={296} height={228} />
+      <rect className="s-bound" x={176} y={72} width={296} height={228} />
+      <g className="s-tick">
+        <path d="M176 54V68M176 72H162M176 72V68" />
+        <path d="M472 54V68M472 72H486M472 72V68" />
+        <path d="M176 318V304M176 300H162M176 300V304" />
+        <path d="M472 318V304M472 300H486M472 300V304" />
       </g>
-      <g>
-        <rect className="s-chip" x={186} y={96} width={100} height={28} rx={8} />
-        <text className="s-text" x={236} y={115} textAnchor="middle">
-          graft run
-        </text>
+
+      {/* inside: what the graft holds */}
+      {pill(262, 108, 104, "graft run")}
+      <g className="s-stack">
+        {[148, 180, 212].map((y) => (
+          <rect key={y} className="s-plank" x={210} y={y} width={108} height={24} />
+        ))}
       </g>
       <g className="s-files">
-        {note(196, 160, "src/session.rs")}
-        {note(196, 182, ".env")}
-        {note(196, 204, ":5432")}
+        {note(210, 262, "src/")}
+        {note(300, 262, "ports")}
+        {note(388, 262, ".env")}
       </g>
-      <path className="s-sapling" d="M376 282C373 252 374 226 378 204" />
-      <path className="s-sapling is-thin" d="M377 236C364 228 356 220 352 212" />
-      <path className="s-sapling is-thin" d="M377 222C388 214 394 208 398 200" />
-      <g className="s-crown">
-        <ellipse className="s-leaf is-hl" cx={366} cy={196} rx={14} ry={7.5} transform="rotate(-30 366 196)" />
-        <ellipse className="s-leaf is-hl" cx={402} cy={190} rx={14} ry={7.5} transform="rotate(28 402 190)" />
-        <ellipse className="s-leaf is-hl" cx={384} cy={192} rx={12} ry={6.5} transform="rotate(-6 384 192)" />
-      </g>
+
+      {/* outside: a write that arrives, stops at the border and is turned back */}
+      {pill(96, 140, 132, "write ~/notes.md")}
       <g className="s-attempt">
-        <circle cx={112} cy={196} r={7} />
-        <path className="s-denied" d="M130 184L148 204M148 184L130 204" />
+        <path className="s-write" d="M60 196H166" />
+        <polygon className="s-write-head" points="176,196 163,190 163,202" />
+        <path className="s-bounce" d="M170 188V166H118" />
+        <polygon className="s-bounce-head" points="106,166 120,160 120,172" />
       </g>
-      {note(112, 226, "write", "middle")}
+      {pill(92, 248, 132, "denied · Landlock")}
+      <path className="s-leader" d="M110 234C124 226 144 210 156 202" />
     </>
   ),
 };
