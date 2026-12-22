@@ -144,6 +144,9 @@
 .s-bounce { fill: none; stroke: var(--sev-behaviour); stroke-width: 2; stroke-dasharray: 5 5; }
 .s-bounce-head { fill: var(--sev-behaviour); }
 .s-sap-path { fill: none; stroke: var(--sprout); stroke-width: 4; stroke-linecap: round; stroke-dasharray: 16 260; }
+.s-branches path, .s-branch { fill: none; stroke: var(--green-deep); stroke-width: 6; stroke-linecap: round; }
+.s-branches .is-thin { stroke-width: 4.5; }
+.s-branches .is-twig { stroke-width: 2.5; }
 .s-pill { fill: #fff; stroke: var(--rule); stroke-width: 1.5; }
 .s-pill.is-green { fill: color-mix(in srgb, var(--sprout) 30%, #fff); stroke: var(--green); }
 .s-panel { fill: #fff; stroke: var(--rule); stroke-width: 1.5; }

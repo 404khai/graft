@@ -163,9 +163,9 @@ const SCENES: Record<SceneKind, ReactNode> = {
     <>
       <path className="s-ground" d="M214 300H480" />
       <g className="s-crate">
-        <rect x={40} y={148} width={112} height={88} />
-        <rect x={60} y={168} width={72} height={16} />
-        <rect x={60} y={190} width={72} height={16} />
+        <rect x={40} y={148} width={112} height={88} rx={9} />
+        <rect x={60} y={168} width={72} height={16} rx={3} />
+        <rect x={60} y={190} width={72} height={16} rx={3} />
       </g>
       {note(96, 262, "layer cache", "middle")}
       <path className="s-feed" d="M158 192H238" />
