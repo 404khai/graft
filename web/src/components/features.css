@@ -12,7 +12,7 @@
 }
 .show-arrow {
   display: grid; place-items: center; width: 38px; height: 38px; flex-shrink: 0;
-  border: 1px solid var(--rule); border-radius: 50%; color: var(--ink-2); background: var(--ground);
+  border: 1px solid var(--rule); color: var(--ink-2); background: var(--ground);
   transition: background-color .15s ease, color .15s ease, opacity .15s ease;
 }
 .show-arrow:hover:not(:disabled) { background: var(--ink); color: var(--ground); }
@@ -25,7 +25,7 @@
 .show-rail::-webkit-scrollbar { display: none; }
 .show-rail button {
   position: relative; display: flex; align-items: center; gap: 8px;
-  padding: 13px 16px 15px; border-radius: 10px 10px 0 0; white-space: nowrap;
+  padding: 13px 16px 15px; white-space: nowrap;
   font-size: 14px; color: var(--ink-2);
   transition: color .15s ease, background-color .15s ease;
 }
@@ -50,14 +50,19 @@
 }
 
 .show-stage {
-  position: relative; background: var(--paper);
-  border: 1px solid var(--rule); border-radius: 18px; overflow: hidden;
+  position: relative; display: grid; background: var(--paper);
+  border: 1px solid var(--rule); overflow: hidden;
 }
+/* Every panel occupies the same grid cell, so the card is as tall as its
+   tallest panel and switching tabs never moves the page. The inactive ones
+   keep their `hidden` attribute, stay out of the tab order and the a11y tree
+   via visibility. */
 .show-panel {
+  grid-area: 1 / 1;
   display: grid; grid-template-columns: minmax(0, 0.94fr) minmax(0, 1.06fr);
   min-height: 540px;
 }
-.show-panel[hidden] { display: none; }
+.show-panel[hidden] { display: grid; visibility: hidden; }
 
 .show-copy {
   display: flex; flex-direction: column; justify-content: center; align-items: flex-start;
@@ -65,7 +70,7 @@
 }
 .show-chip {
   display: inline-flex; align-items: center; gap: 8px;
-  padding: 7px 13px 7px 10px; border-radius: 999px;
+  padding: 7px 13px 7px 10px;
   background: #fff; border: 1px solid var(--rule);
   font-size: 12px; letter-spacing: .1em; text-transform: uppercase; color: var(--green);
 }
@@ -78,7 +83,7 @@
 .show-facts { display: flex; flex-direction: column; gap: 8px; width: 100%; max-width: 440px; font-size: 13.5px; }
 .show-facts li {
   display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 14px; align-items: baseline;
-  padding: 9px 14px; background: var(--panel); border-radius: 6px; line-height: 1.5;
+  padding: 9px 14px; background: var(--panel); line-height: 1.5;
 }
 .show-facts b {
   font-weight: 500; font-size: 11.5px; letter-spacing: .07em; text-transform: uppercase; color: var(--green);
@@ -115,7 +120,7 @@
 
 .show-float {
   position: absolute; left: 28px; bottom: 26px; display: flex; flex-direction: column; gap: 3px;
-  max-width: 62%; padding: 10px 14px; border-radius: 9px;
+  max-width: 62%; padding: 10px 14px;
   background: var(--night); color: var(--night-text); font-size: 11px; line-height: 1.45;
   box-shadow: 0 14px 32px rgba(14, 18, 15, .2);
 }
@@ -130,15 +135,14 @@
 /* ---------- the scenes ---------- */
 .s-ground { fill: none; stroke: var(--rule); stroke-width: 1.5; }
 .s-hair-lines path { stroke: var(--rule); stroke-width: 1.5; }
-.s-roots path { fill: none; stroke: var(--green); stroke-width: 3.4; stroke-linecap: round; opacity: .6; }
-.s-roots .is-hair { stroke-width: 1.4; opacity: .3; }
-.s-wood { fill: var(--green-deep); }
-.s-wood-hi { fill: none; stroke: #2f8e4d; stroke-width: 3; stroke-linecap: round; opacity: .85; }
-.s-contact { fill: color-mix(in srgb, var(--green-deep) 10%, transparent); }
-.s-root-back path { fill: none; stroke: var(--green); stroke-width: 2; stroke-linecap: round; opacity: .3; }
-.s-branches path, .s-branch { fill: none; stroke: var(--green-deep); stroke-width: 6; stroke-linecap: round; }
-.s-branches .is-thin { stroke-width: 4.5; }
-.s-branches .is-twig { stroke-width: 2.5; }
+.s-rail path { fill: none; stroke: var(--green-deep); stroke-width: 1.6; stroke-linejoin: miter; }
+.s-cell { fill: #fff; stroke: var(--rule); stroke-width: 1; }
+.s-cell.is-cached { fill: var(--green); stroke: var(--green); }
+.s-field { fill: color-mix(in srgb, var(--sprout) 14%, transparent); }
+.s-bound { fill: none; stroke: var(--green-deep); stroke-width: 1.6; }
+.s-tick path { fill: none; stroke: var(--green-deep); stroke-width: 2; }
+.s-bounce { fill: none; stroke: var(--sev-behaviour); stroke-width: 2; stroke-dasharray: 5 5; }
+.s-bounce-head { fill: var(--sev-behaviour); }
 .s-sap-path { fill: none; stroke: var(--sprout); stroke-width: 4; stroke-linecap: round; stroke-dasharray: 16 260; }
 .s-pill { fill: #fff; stroke: var(--rule); stroke-width: 1.5; }
 .s-pill.is-green { fill: color-mix(in srgb, var(--sprout) 30%, #fff); stroke: var(--green); }
@@ -151,15 +155,6 @@
 .s-note { font: 400 11px var(--font-mono); fill: var(--muted); }
 .s-leader { fill: none; stroke: var(--muted); stroke-width: 1.2; stroke-dasharray: 3 4; }
 .s-leader.is-solid { stroke: var(--rule); stroke-dasharray: none; }
-.s-leaf-blade { fill: #9dc49c; }
-.s-leaf-fold { fill: #77a97a; opacity: .5; }
-.s-leaf-rib { fill: none; stroke: color-mix(in srgb, var(--green-deep) 30%, transparent); stroke-width: 1; }
-.s-leaf-stem { fill: none; stroke: #86b489; stroke-width: 1.6; stroke-linecap: round; }
-.is-hl .s-leaf-blade { fill: var(--green); }
-.is-hl .s-leaf-fold { fill: var(--green-deep); opacity: .34; }
-.is-hl .s-leaf-rib { stroke: #e6f7d6; opacity: .8; }
-.is-hl .s-leaf-stem { stroke: var(--green-deep); }
-.s-leaf-dot { fill: var(--green); }
 .s-halo { fill: none; stroke: var(--green); stroke-width: 1.5; opacity: .4; }
 .s-mark { fill: none; stroke: var(--green); stroke-width: 1.2; stroke-dasharray: 4 5; opacity: .65; }
 .s-track { fill: color-mix(in srgb, var(--rule) 60%, transparent); }
@@ -180,18 +175,9 @@
 .s-land-path { fill: none; stroke: var(--green-deep); stroke-width: 3; stroke-linecap: round; }
 .s-land-comet { fill: none; stroke: var(--sprout); stroke-width: 3; stroke-linecap: round; stroke-dasharray: 18 320; }
 .s-step-dot { fill: var(--green); }
-.s-fence {
-  fill: color-mix(in srgb, var(--sprout) 24%, transparent);
-  stroke: var(--green); stroke-width: 2; stroke-dasharray: 8 7;
-}
-.s-fence-pickets { fill: color-mix(in srgb, var(--green) 78%, transparent); }
-.s-wall-shadow { fill: color-mix(in srgb, var(--green-deep) 8%, transparent); }
 .s-write { fill: none; stroke: var(--green-deep); stroke-width: 2.6; stroke-linecap: round; }
 .s-write-head { fill: var(--green-deep); }
-.s-burst { fill: none; stroke: var(--sev-behaviour); stroke-width: 2; opacity: .5; }
-.s-field { fill: color-mix(in srgb, var(--sprout) 12%, transparent); }
 .s-attempt circle { fill: var(--ink); }
-.s-denied { fill: none; stroke: var(--sev-behaviour); stroke-width: 3; stroke-linecap: round; opacity: .85; }
 
 @keyframes s-travel { from { stroke-dashoffset: 280; } to { stroke-dashoffset: 0; } }
 @keyframes s-flow { to { stroke-dashoffset: -44; } }
@@ -206,12 +192,9 @@
 
 @media (prefers-reduced-motion: no-preference) {
   .showcase-section.is-live .s-sap-path { animation: s-travel 5.5s ease-in-out infinite; }
-  .showcase-section.is-live .s-crown { animation: s-sway 8s ease-in-out infinite; }
-  .showcase-section.is-live .s-crown { transform-box: fill-box; transform-origin: 50% 100%; }
-
+  .showcase-section.is-live 
   .showcase-section.is-live .scene-delta .s-mark { animation: s-pulse 4s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
   .showcase-section.is-live .s-fill.is-graft { animation: s-grow 7s ease-in-out infinite; transform-box: fill-box; transform-origin: left center; }
-  .showcase-section.is-live .scene-root .s-mark { animation: s-pulse 4.5s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
 
   .showcase-section.is-live .s-scan { animation: s-scan 5s ease-in-out infinite; }
   .showcase-section.is-live .s-feed { animation: s-flow 1.6s linear infinite; }
@@ -224,7 +207,6 @@
   .showcase-section.is-live .scene-landing .s-halo { animation: s-pulse 3s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
 
   .showcase-section.is-live .s-attempt { animation: s-probe 6s ease-in-out infinite; }
-  .showcase-section.is-live .s-denied { animation: s-alarm 6s ease-in-out infinite; }
 }
 
 @media (max-width: 1000px) {

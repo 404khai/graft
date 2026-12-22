@@ -113,6 +113,10 @@ const POINTS: Point[] = [
 ];
 
 const STEP: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 };
+/** How long a tab stays put before the next one shows itself. */
+const ADVANCE_MS = 7000;
+/** How long a pointer has to rest in the section before that counts as interest. */
+const HOVER_MS = 1200;
 
 /**
  * In plain terms: one tab per piece of Graft, a pointer-tail tab row above a
@@ -121,23 +125,60 @@ const STEP: Record<string, number> = { ArrowRight: 1, ArrowLeft: -1 };
  * are `hidden`), so the copy and all six illustrations survive with JavaScript
  * off; motion arms once the section is on screen and never under reduced motion,
  * and the dither on the panel is a still texture either way.
+ *
+ * The tabs advance on their own every `ADVANCE_MS` until the person touches
+ * them, once: a click, a key on the tablist, a focus inside the section, or a
+ * resting pointer all stop the timer for good. Nothing is scheduled at all
+ * under reduced motion, advances never move focus, and the swap is the panels'
+ * own motion, not a fade.
  */
 export function Showcase() {
   const host = useRef<HTMLElement>(null);
   const seen = useVisible(host, true);
   const [armed, setArmed] = useState(false);
   const [active, setActive] = useState(0);
+  const [auto, setAuto] = useState(true);
   const tabs = useRef<(HTMLButtonElement | null)[]>([]);
 
   useEffect(() => setArmed(!matchMedia("(prefers-reduced-motion: reduce)").matches), []);
 
+  // Advance on a timer until the person shows interest, then never again.
+  useEffect(() => {
+    if (!auto || !seen) return;
+    if (matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    const timer = setInterval(() => {
+      if (document.hidden) return;
+      // Only the panel changes: focus stays where the person put it.
+      setActive((i) => (i + 1) % POINTS.length);
+    }, ADVANCE_MS);
+    return () => clearInterval(timer);
+  }, [auto, seen]);
+
+  // A resting pointer counts as interest; a passing one does not.
+  useEffect(() => {
+    const el = host.current;
+    if (!el || !auto) return;
+    let rest: ReturnType<typeof setTimeout> | undefined;
+    const start = () => { rest = setTimeout(() => setAuto(false), HOVER_MS); };
+    const cancel = () => clearTimeout(rest);
+    el.addEventListener("pointerenter", start);
+    el.addEventListener("pointerleave", cancel);
+    return () => {
+      clearTimeout(rest);
+      el.removeEventListener("pointerenter", start);
+      el.removeEventListener("pointerleave", cancel);
+    };
+  }, [auto]);
+
   function select(i: number) {
+    setAuto(false);
     const next = Math.max(0, Math.min(POINTS.length - 1, i));
     setActive(next);
     tabs.current[next]?.scrollIntoView({ block: "nearest", inline: "nearest" });
   }
 
   function onKeyDown(e: KeyboardEvent) {
+    setAuto(false);
     const step = STEP[e.key];
     const next = e.key === "Home" ? 0 : e.key === "End" ? POINTS.length - 1 : step ? active + step : null;
     if (next === null) return;
@@ -150,7 +191,12 @@ export function Showcase() {
   const live = seen && armed;
 
   return (
-    <section ref={host} className={`showcase-section${live ? " is-live" : ""}`} id="plain-terms">
+    <section
+      ref={host}
+      className={`showcase-section${live ? " is-live" : ""}`}
+      id="plain-terms"
+      onFocusCapture={() => setAuto(false)}
+    >
       {/* The dither from the stepped cards, kept: turbulence grain pushed
           through a discrete transfer, so the panel below stipples instead of
           glowing. One filter, shared by every panel of the showcase. */}

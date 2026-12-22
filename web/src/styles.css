@@ -169,7 +169,7 @@ button.btn { border: 0; cursor: pointer; }
 .overlaps { display: flex; flex-direction: column; gap: 8px; font-size: 14px; }
 .overlaps li {
   display: grid; grid-template-columns: 110px 180px 1fr; gap: 16px; align-items: center;
-  padding: 14px 18px; background: var(--panel); border-radius: var(--radius);
+  padding: 14px 18px; background: var(--panel);
 }
 .overlaps li > span:last-child { color: var(--muted); }
 .overlaps b { font-weight: 400; }
