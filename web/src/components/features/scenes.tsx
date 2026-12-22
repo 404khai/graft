@@ -24,7 +24,7 @@ export type SceneKind = "root" | "delta" | "layers" | "radar" | "landing" | "con
 
 const LABELS: Record<SceneKind, string> = {
   root: "One Root: a block of shared objects over a stack of cached layers, with a rail to each graft and a bar for the delta each one holds.",
-  delta: "A graft's delta laid over Root: the same file path in Root's card and, on top, the three paths the graft changed, reached by a travelling highlight, above the two cost bars.",
+  delta: "Two schematics joined by two square connectors: Root's card of unchanged grey paths, and the auth graft's delta on a dark card, where the paths it changed are solid green. One connector carries the changed paths, the other carries everything else that stays shared.",
   layers: "A trunk built from stacked package planks fed by a layer cache crate, branching into three grafts.",
   radar: "Two grafts' edits sweeping along arcs toward the one file they both touch, crossing at a marked point above it.",
   landing: "A graft's branch curving down into the history line and joining it at a new commit.",
@@ -116,46 +116,45 @@ const SCENES: Record<SceneKind, ReactNode> = {
     </>
   ),
 
-  // The delta: the same file paths in Root's card and, on top, the three the graft changed.
+  // The delta: Root's card, and the auth graft's few changed paths on a dark card.
   delta: (
     <>
-      {/* the cost pair, on the same edges as the graft card it belongs to */}
-      {note(292, 52, "disk per agent")}
-      {note(292, 70, "a worktree", "start")}
-      {track(292, 78, 180, 1, "worktree")}
-      {note(292, 108, "this graft's delta")}
-      {track(292, 116, 180, 0.12, "graft")}
-
-      {/* Root: the whole repo, unchanged files grey */}
-      <rect className="s-panel" x={40} y={56} width={212} height={244} />
-      {note(58, 82, "Root · whole repo")}
+      {/* Root: the whole repo, every path unchanged and quiet */}
+      <rect className="s-panel" x={36} y={48} width={196} height={224} />
+      {note(52, 72, "Root · whole repo")}
       {[
-        ["src/session.rs", 116],
-        ["src/routes.ts", 148],
-        ["src/db.rs", 180],
-        ["web/app.tsx", 212],
-        ["package.json", 244],
+        ["src/session.rs", 104],
+        ["src/routes.ts", 134],
+        ["src/db.rs", 164],
+        ["web/app.tsx", 194],
+        ["package.json", 224],
       ].map(([name, y]) => (
         <g key={String(name)}>
-          <circle className="s-dot is-quiet" cx={62} cy={Number(y) - 3} r={2.4} />
-          {note(74, Number(y), String(name))}
-          <path className="s-rowline" d={`M58 ${Number(y) + 9}H234`} />
+          <rect className="s-dot is-quiet" x={52} y={Number(y) - 8} width={6} height={6} />
+          {note(68, Number(y), String(name))}
+          <path className="s-rowline" d={`M52 ${Number(y) + 10}H216`} />
         </g>
       ))}
 
-      {/* the graft's delta, solid, laid over the same paths */}
-      <rect className="s-panel" x={292} y={150} width={180} height={150} />
-      {note(310, 176, "graft auth · delta")}
-      <rect className="s-solid" x={310} y={186} width={144} height={24} />
-      {note(320, 203, "src/session.rs")}
-      <rect className="s-solid" x={310} y={216} width={144} height={24} />
-      {note(320, 233, "src/routes.ts")}
-      {note(310, 264, "+1 more path")}
-      {note(310, 286, "everything else is Root's")}
+      {/* the one connector that carries the paths this graft changed */}
+      <path className="s-wire" d="M232 104H264V186H304" />
+      <text className="s-note is-strong" x={238} y={96}>changed</text>
+      <polygon className="s-wire-head" points="304,186 294,181 294,191" />
 
-      {/* Root feeding the paths the graft changed */}
-      <path className="s-sap-path" d="M252 120C276 126 280 166 292 192" />
-      <circle className="s-mark" cx={294} cy={194} r={15} />
+      {/* the other carries everything that stays shared */}
+      <path className="s-wire is-shared" d="M232 224H288V272H304" />
+      {note(238, 216, "shared")}
+      <polygon className="s-wire-head is-shared" points="304,272 294,267 294,277" />
+
+      {/* the graft's delta: dark card, changed paths solid, everything else quiet */}
+      <rect className="s-panel is-dark" x={304} y={140} width={184} height={172} />
+      <text className="s-text on-dark" x={320} y={166}>auth · delta</text>
+      <rect className="s-solid" x={320} y={174} width={152} height={22} />
+      <text className="s-note is-strong" x={330} y={190}>src/session.rs</text>
+      <rect className="s-solid" x={320} y={204} width={152} height={22} />
+      <text className="s-note is-strong" x={330} y={220}>src/routes.ts</text>
+      <text className="s-note on-sprout" x={320} y={248}>+1 more path</text>
+      <text className="s-note on-dark" x={320} y={276}>everything else is shared</text>
     </>
   ),
 

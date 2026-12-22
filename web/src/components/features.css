@@ -147,6 +147,15 @@
 .s-pill { fill: #fff; stroke: var(--rule); stroke-width: 1.5; }
 .s-pill.is-green { fill: color-mix(in srgb, var(--sprout) 30%, #fff); stroke: var(--green); }
 .s-panel { fill: #fff; stroke: var(--rule); stroke-width: 1.5; }
+.s-panel.is-dark { fill: var(--night); stroke: var(--night-rule); }
+.s-text.on-dark { fill: #f4f6f2; }
+.s-note.on-dark { fill: #a9b2aa; }
+.s-note.on-sprout { fill: var(--sprout); }
+.s-note.is-strong { fill: var(--green-deep); }
+.s-wire { fill: none; stroke: var(--green-deep); stroke-width: 1.4; }
+.s-wire.is-shared { stroke: var(--rule); stroke-dasharray: 4 4; }
+.s-wire-head { fill: var(--green-deep); }
+.s-wire-head.is-shared { fill: var(--rule); }
 .s-solid { fill: color-mix(in srgb, var(--sprout) 42%, #fff); stroke: var(--green); stroke-width: 1.2; }
 .s-rowline { fill: none; stroke: var(--rule); stroke-width: 1.2; opacity: .75; }
 .s-dot { fill: var(--green); }

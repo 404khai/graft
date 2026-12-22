@@ -593,33 +593,9 @@ button.btn { border: 0; cursor: pointer; }
 .term .ok, .term .warn { display: inline-flex; align-items: center; gap: 6px; }
 .term .pair { display: inline-flex; align-items: center; gap: 6px; font-weight: 400; color: #c9d1c9; }
 
-/* ---------- scroll statement: the page pins while the hook inks in ---------- */
-.statement-sec { border-top: 1px solid var(--rule); }
-.hook-pin { position: relative; height: 170vh; }
-.hook-sticky {
-  position: sticky; top: 0; height: 100vh; max-height: 760px;
-  display: flex; flex-direction: column; justify-content: center; gap: 24px;
-  padding: 0 var(--gutter);
-}
-.hook { max-width: 1100px; font: 800 clamp(48px, 8vw, 124px)/0.95 var(--font-display); letter-spacing: -0.045em; }
-.hook span { transition: color .12s linear; }
 
-
-@media (max-width: 640px) {
-  .hook-pin { height: 150vh; }
-}
-@media (prefers-reduced-motion: reduce) {
-  .hook-pin { height: auto; }
-  .hook-sticky { position: static; height: auto; padding-block: 64px 40px; }
-}
 
 .shot-wrap { padding-bottom: 64px; }
-.statement-sec .hook-sticky { padding-top: 24px; }
-
-/* the technical line, beside the hook */
-.hook-aside { max-width: 420px; align-self: flex-end; margin-top: 8px; padding-left: 18px; border-left: 2px solid var(--green); font-size: 16px; line-height: 1.6; color: var(--ink-2); }
-.hook-aside b { color: var(--ink); }
-@media (max-width: 900px) { .hook-aside { align-self: flex-start; } }
 
 /* bento: cells rise in one after another */
 .bento.is-armed > .cell { opacity: 0; transform: translateY(28px); }

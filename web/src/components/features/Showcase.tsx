@@ -221,7 +221,7 @@ export function Showcase() {
 
       <div className="section-head">
         <div>
-          <span className="eyebrow">In plain terms</span>
+          <span className="eyebrow">Why Graft</span>
           <h2>Graft gives every AI coding agent its own copy of your project, without copying it.</h2>
         </div>
         <p>Six tabs: what each piece is, and the output graft prints when it does it.</p>
