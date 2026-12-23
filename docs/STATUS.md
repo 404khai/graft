@@ -375,6 +375,8 @@ Status: done (PR #23, ADR 0015). Not done: the optional Linux network namespace 
 
 Status: done (PR #24, ADR 0016). Radar runs in the CLI over every live graft's changes (both backends), not from graftd op-log events: the default reflink backend has no op log. graftd emits no Radar events yet; the MCP phase can use `graft radar --json` or add a stream.
 
+Radar searches one Root. When another Root of the same repository exists on the machine (ADR 0074), `graft radar`, `--check` and `--forecast` say so and name it: `second_roots` in `--json`, a `warning:` line in the text, and green verdicts scoped to this Root ("No overlaps between live grafts of this Root."). Cross-Root scanning is not done; a graft under another Root can collide with these and radar cannot see it.
+
 - [x] Two grafts editing the same function are reported at symbol level within 5 s of the second write (*target*).
   - `watch_reports_a_symbol_overlap_within_five_seconds` (`graft radar --watch`, 1 s interval, reflink grafts): 0.54–0.58 s after the second write, three runs locally on macOS (debug build, load 13–40). `radar_sees_virtual_and_reflink_grafts` covers virtual grafts (NFS locally, FUSE in CI).
 - [x] Edits to different functions in the same file are reported at path level only.

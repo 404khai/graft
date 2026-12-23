@@ -21,6 +21,7 @@ use graft_radar::{FileChange, GraftChanges, Level, Overlap, overlaps};
 use graft_root::Repo;
 use graft_root::graft::GraftRepo;
 use graft_root::graft::{LineRange, unified_diff_of};
+use graft_store::registry::{self, SecondRoot};
 use graft_store::{CheckOutcome, GraftRecord, Store};
 
 use crate::grafts::{Ctx, open};
@@ -99,6 +100,14 @@ struct Report {
     overlaps: Vec<Row>,
     work: Vec<Work>,
     notes: Vec<String>,
+    /// The Roots of this repository other than the one searched, as `graft
+    /// ls` names them: grafts there can overlap these and radar cannot see
+    /// them. Its own key, never folded into `overlaps` or a count of them.
+    second_roots: serde_json::Value,
+    /// What the report says about those Roots, as its first line; the JSON
+    /// carries `second_roots` instead.
+    #[serde(skip)]
+    unsearched: Option<String>,
     /// The changes behind the rows, for `--diff`; not part of the JSON.
     #[serde(skip)]
     changes: Vec<GraftChanges>,
@@ -580,6 +589,59 @@ fn behaviour_rows(
     Ok(false)
 }
 
+/// The Roots of this repository that radar did not search, because it
+/// searches one Root: any registered for the same repository (ADR 0074).
+/// None when this Root holds no graft, since nothing here can collide.
+pub(crate) fn unsearched_roots(ctx: &Ctx) -> anyhow::Result<Vec<SecondRoot>> {
+    let holds = ctx
+        .located
+        .store
+        .grafts()?
+        .iter()
+        .any(|g| g.state != GraftState::Pruned);
+    if !holds {
+        return Ok(Vec::new());
+    }
+    Ok(registry::second_roots(
+        &ctx.home,
+        &ctx.located.repo,
+        ctx.located.record.id,
+    )?)
+}
+
+/// What radar says about the Roots it did not search: which they are, and
+/// that a graft there can collide with these unseen. `what` is the command
+/// whose answer this narrows, in its `--help` spelling (`radar`,
+/// `radar --forecast`).
+pub(crate) fn unsearched_warning(second: &[SecondRoot], what: &str) -> String {
+    let mut text = format!(
+        "{} on this machine and `graft {what}` did not search {}: ",
+        crate::grafts::plural(
+            second.len(),
+            "other Root of this repository is registered",
+            "other Roots of this repository are registered"
+        ),
+        if second.len() == 1 { "it" } else { "them" }
+    );
+    let listed: Vec<String> = second
+        .iter()
+        .map(|s| {
+            format!(
+                "{} ({}, {})",
+                s.record.id,
+                s.record.path.display(),
+                s.why.as_str()
+            )
+        })
+        .collect();
+    let _ = write!(
+        text,
+        "{}; a graft there can collide with these and {what} cannot see it",
+        listed.join("; ")
+    );
+    text
+}
+
 /// Builds the report; runs behaviour checks that are not cached if `run`.
 fn report(ctx: &mut Ctx, run: bool, out: &mut Output) -> anyhow::Result<Report> {
     let (mut live, changes) = scan(ctx, out)?;
@@ -666,10 +728,13 @@ fn report(ctx: &mut Ctx, run: bool, out: &mut Output) -> anyhow::Result<Report> 
         })
         .collect();
     work.sort();
+    let second = unsearched_roots(ctx)?;
     Ok(Report {
         overlaps: rows,
         work,
         notes,
+        second_roots: crate::root::second_roots_json(&second),
+        unsearched: (!second.is_empty()).then(|| unsearched_warning(&second, "radar")),
         changes,
     })
 }
@@ -817,8 +882,11 @@ fn print_report(r: &Report, json: bool, all_paths: bool, diff: bool) -> anyhow::
         return Ok(serde_json::to_string(r)? + "\n");
     }
     let mut s = String::new();
+    if let Some(warning) = &r.unsearched {
+        let _ = writeln!(s, "warning: {warning}");
+    }
     if r.overlaps.is_empty() {
-        s.push_str("No overlaps between live grafts.\n");
+        s.push_str("No overlaps between live grafts of this Root.\n");
     } else {
         let _ = writeln!(s, "{:<10} {:<30} {:<30} DETAIL", "LEVEL", "GRAFTS", "PATH");
         for row in &r.overlaps {
@@ -948,11 +1016,19 @@ fn watch(args: &RadarArgs, env: &Environment, ctx: &mut Ctx) -> anyhow::Result<O
     let mut checker: Option<std::thread::JoinHandle<()>> = None;
     let mut shown: BTreeSet<Row> = BTreeSet::new();
     let mut notes_shown: BTreeSet<String> = BTreeSet::new();
+    let mut warned = false;
     loop {
         let mut scratch = Output::default();
         let r = report(ctx, false, &mut scratch)?;
         let now: BTreeSet<Row> = r.overlaps.iter().cloned().collect();
         let mut lines = String::new();
+        if !args.json
+            && !warned
+            && let Some(warning) = &r.unsearched
+        {
+            let _ = writeln!(lines, "warning: {warning}");
+            warned = true;
+        }
         for row in now.difference(&shown) {
             if args.json {
                 let _ = writeln!(
