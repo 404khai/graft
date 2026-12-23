@@ -25,8 +25,10 @@ use crate::{layers, space, timing};
 
 /// Arguments for `graft new`.
 #[derive(Debug, clap::Args)]
+#[command(after_help = NEW_AFTER_HELP)]
 pub(crate) struct NewArgs {
-    /// Name of the graft: lowercase letters, digits and hyphens.
+    /// Name of the graft: lowercase letters, digits and hyphens (a dot is
+    /// read as a hyphen).
     name: String,
     /// Revision to start from (branch, tag or commit). Defaults to `[new]
     /// from` in config.toml, then Root's HEAD; a graft cut from Root's HEAD
@@ -62,10 +64,17 @@ pub(crate) struct NewArgs {
     command: Vec<std::ffi::OsString>,
     /// Print JSON: `{name, path, base, base_ref, default_branch: {name,
     /// behind, ahead}, backend, layers: [{path, status, key}], cloned:
-    /// [{path, reflinked, copied}]}`.
+    /// [{path, reflinked, copied}], copy: {reason, files, bytes}}`, where
+    /// `copy` is present when the tree is copied instead of reflinked.
     #[arg(long)]
     json: bool,
 }
+
+/// The line a graft's owner needs at the end of `graft new --help`: how the
+/// work leaves the graft.
+const NEW_AFTER_HELP: &str = "The graft is done when its work is on a branch: `graft materialize \
+<NAME> --branch <BRANCH> --push` commits the graft's files onto that branch of Root and pushes \
+it for review. Use `--dry-run` first to see the paths it would write.";
 
 impl NewArgs {
     /// The graft's name as given.
@@ -780,6 +789,27 @@ fn register_reflink(
     register_new(env, repo, name, path, base, Layout::Reflink, &[])
 }
 
+/// The backend a reflink graft is made with, and what it will cost: a copy
+/// is announced before the first file is made, sized from the object store
+/// rather than from the walk that would copy it. `None` when it reflinks.
+fn announce_copy(
+    backend: ReflinkBackend,
+    gate: &Gate,
+    repo: &graft_root::Repo,
+    base: &graft_core::CommitId,
+) -> (ReflinkBackend, Option<graft_fs::CopyOutlook>) {
+    let outlook = timing::time("size the tree to copy", || backend.copy_outlook(repo, base));
+    match &outlook {
+        Some(copy) => {
+            gate.notice_copy(&copy.reason, copy.files, copy.bytes);
+            // Said already: a notice from the cloner for the same tree would
+            // only repeat it under `copy_warning = "always"`.
+            (backend, outlook)
+        }
+        None => (backend.notify_copies(gate.notifier(None)), None),
+    }
+}
+
 /// Creates a reflink graft: a real working tree (ADR 0003).
 fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::Result<Output> {
     let Ctx {
@@ -789,9 +819,9 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
         layers: cache,
     } = open(env)?;
     let gate = Gate::new(env, &home.root_dir(&located.record.id));
-    let backend = backend.notify_copies(gate.notifier(None));
     let choice = base::Base::resolve(&located.repo, args.from.as_deref(), new_from(env))?;
     let base = choice.commit.clone();
+    let (backend, outlook) = announce_copy(backend, &gate, &located.repo, &base);
     let blueprint = blueprint_for(args, &located, &base)?;
     let seeds = check_clone_ignored(&located.record.path, &args.clone_ignored)?;
     let commands = layers::Commands::new(&located.repo, &base, &home.root_dir(&located.record.id))?;
@@ -871,6 +901,13 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
         let mut v = created_json(name, &report.path, &choice, BackendKind::Reflink, &applied);
         add_tree_json(&mut v, &report.clone, &cloned);
         add_checkout_json(&mut v, &report.checkout);
+        if let Some(copy) = &outlook {
+            v["copy"] = serde_json::json!({
+                "reason": copy.reason,
+                "files": copy.files,
+                "bytes": copy.bytes,
+            });
+        }
         v
     }))
 }

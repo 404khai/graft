@@ -3,17 +3,45 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use graft_core::ClaimScope;
+
 /// A live graft's claim.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Claim {
     /// The graft holding it.
     pub graft: String,
-    /// The file.
+    /// The file, or the directory of a [`ClaimScope::Prefix`] claim.
     pub path: PathBuf,
     /// The symbol, or `None` for the whole file.
     pub symbol: Option<String>,
+    /// Whether it covers one file or every file under a directory.
+    pub scope: ClaimScope,
     /// The plan and position that created it, if a plan did.
     pub plan: Option<(String, u32)>,
+}
+
+impl Claim {
+    /// Whether this claim covers `path`: the same file, or — for a claim on
+    /// a directory — any file under it, whether or not it exists yet. A
+    /// sibling such as `docs/operations/limits.md` is not under a claim on
+    /// `docs/operations/configuration.md`, and never was.
+    #[must_use]
+    pub fn covers(&self, path: &Path) -> bool {
+        match self.scope {
+            ClaimScope::File => self.path == path,
+            ClaimScope::Prefix => path.starts_with(&self.path),
+        }
+    }
+
+    /// The claim as one line: `path`, `path::symbol`, or `dir/`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        match (&self.symbol, self.scope) {
+            (Some(symbol), _) => format!("{}::{symbol}", self.path.display()),
+            (None, ClaimScope::Prefix) => format!("{}/", self.path.display()),
+            (None, ClaimScope::File) => self.path.display().to_string(),
+        }
+    }
 }
 
 /// The answer to a write.
@@ -76,17 +104,13 @@ pub fn admit(
 ) -> Verdict {
     let mut conflicts: Vec<&Claim> = claims
         .iter()
-        .filter(|c| c.graft != graft && c.path == path)
+        .filter(|c| c.graft != graft && c.covers(path))
         .filter(|c| match (&c.symbol, changed) {
             (None, _) | (_, None) => true,
             (Some(s), Some(changed)) => changed.iter().any(|x| covers(s, x)),
         })
         .collect();
     conflicts.sort();
-    let describe = |c: &Claim| match &c.symbol {
-        Some(s) => format!("{}::{s}", c.path.display()),
-        None => c.path.display().to_string(),
-    };
     let ahead = |c: &Claim| match (plan, &c.plan) {
         (Some((p, mine)), Some((q, theirs))) => p == q && theirs < mine,
         _ => false,
@@ -94,14 +118,14 @@ pub fn admit(
     if let Some(c) = conflicts.iter().find(|c| !ahead(c)) {
         return Verdict::Rejected {
             holder: c.graft.clone(),
-            claim: describe(c),
+            claim: c.describe(),
         };
     }
     conflicts
         .first()
         .map_or(Verdict::Allowed, |c| Verdict::Queued {
             holder: c.graft.clone(),
-            claim: describe(c),
+            claim: c.describe(),
         })
 }
 
@@ -114,7 +138,18 @@ mod tests {
             graft: graft.into(),
             path: path.into(),
             symbol: symbol.map(Into::into),
+            scope: ClaimScope::File,
             plan: plan.map(|o| ("p".to_owned(), o)),
+        }
+    }
+
+    fn dir(graft: &str, path: &str) -> Claim {
+        Claim {
+            graft: graft.into(),
+            path: path.into(),
+            symbol: None,
+            scope: ClaimScope::Prefix,
+            plan: None,
         }
     }
 
@@ -168,5 +203,57 @@ mod tests {
             matches!(admit("x", None, p, None, &claims), Verdict::Rejected { .. }),
             "unknown symbols"
         );
+    }
+
+    #[test]
+    fn a_directory_claim_covers_files_that_do_not_exist_yet() {
+        let claims = [dir("a", "internal/security")];
+        let new_file = Path::new("internal/security/limits.md");
+        assert_eq!(
+            admit("b", None, new_file, Some(&set(&[])), &claims).describe(),
+            "rejected: internal/security/ is claimed by graft a"
+        );
+        assert_eq!(
+            admit("a", None, new_file, None, &claims),
+            Verdict::Allowed,
+            "own directory claim"
+        );
+        for outside in [
+            "internal/security2/limits.md",
+            "internal/securit",
+            "docs/operations/limits.md",
+        ] {
+            assert_eq!(
+                admit("b", None, Path::new(outside), None, &claims),
+                Verdict::Allowed,
+                "{outside}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_file_claim_covers_that_file_only() {
+        let claims = [claim("a", "docs/operations/configuration.md", None, None)];
+        assert_eq!(
+            admit(
+                "b",
+                None,
+                Path::new("docs/operations/limits.md"),
+                None,
+                &claims
+            ),
+            Verdict::Allowed,
+            "a sibling file is a different file"
+        );
+        assert!(matches!(
+            admit(
+                "b",
+                None,
+                Path::new("docs/operations/configuration.md"),
+                None,
+                &claims
+            ),
+            Verdict::Rejected { .. }
+        ));
     }
 }

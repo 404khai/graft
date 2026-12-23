@@ -22,6 +22,7 @@ const V10_SQL: &str = include_str!("../src/schema/v10.sql");
 const V11_SQL: &str = include_str!("../src/schema/v11.sql");
 const V12_SQL: &str = include_str!("../src/schema/v12.sql");
 const V13_SQL: &str = include_str!("../src/schema/v13.sql");
+const V14_SQL: &str = include_str!("../src/schema/v14.sql");
 
 fn record() -> RootRecord {
     RootRecord {
@@ -60,7 +61,7 @@ fn columns(path: &std::path::Path, table: &str) -> Vec<String> {
 fn released_migrations_are_never_edited() {
     // If this fails you changed a shipped migration. Revert it and add a new
     // migration instead (AGENTS.md §5, docs/on-disk-format.md).
-    assert_eq!(SCHEMA_VERSION, 13);
+    assert_eq!(SCHEMA_VERSION, 14);
     let hash = |sql: &str| blake3::hash(sql.as_bytes()).to_hex().to_string();
     assert_eq!(hash(V1_SQL), EXPECTED_V1_HASH, "schema/v1.sql changed");
     assert_eq!(hash(V2_SQL), EXPECTED_V2_HASH, "schema/v2.sql changed");
@@ -75,8 +76,10 @@ fn released_migrations_are_never_edited() {
     assert_eq!(hash(V11_SQL), EXPECTED_V11_HASH, "schema/v11.sql changed");
     assert_eq!(hash(V12_SQL), EXPECTED_V12_HASH, "schema/v12.sql changed");
     assert_eq!(hash(V13_SQL), EXPECTED_V13_HASH, "schema/v13.sql changed");
+    assert_eq!(hash(V14_SQL), EXPECTED_V14_HASH, "schema/v14.sql changed");
 }
 
+const EXPECTED_V14_HASH: &str = "0ce575129779adc85de5d2e1b91cf5043817d06689f1cbde3fce219e84389078";
 const EXPECTED_V13_HASH: &str = "eb43106d749587baa2f6e22c81e749f5d580d15d44dca88ad010ad3517916dcf";
 const EXPECTED_V12_HASH: &str = "e5255b2b37bea961c3a379f9a79e9861114df5c3840dc2ee293a623f8d9ca568";
 const EXPECTED_V11_HASH: &str = "113cebcd16eb2a85c82cd41f9eba5110ff833cfdf6eef6da823c4648e0b440e7";
@@ -673,18 +676,39 @@ fn claims_of_live_grafts_and_refused_writes() {
         .add_claims(
             a.id,
             &[
-                ("m.py".into(), Some("total".into())),
-                ("whole.py".into(), None),
+                graft_store::NewClaim::symbol("m.py", "total"),
+                graft_store::NewClaim::file("whole.py"),
+                graft_store::NewClaim::prefix("internal/security"),
             ],
             Some(("plan1", 0)),
         )
         .unwrap();
     let all = store.live_claims(None).unwrap();
-    assert_eq!(all.len(), 2);
-    assert_eq!(all[0].symbol.as_deref(), Some("total"));
-    assert_eq!(all[0].plan, Some(("plan1".into(), 0)));
-    assert_eq!(all[1].symbol, None);
+    assert_eq!(all.len(), 3);
+    let by = |path: &str| all.iter().find(|c| c.path == path).expect(path).clone();
+    assert_eq!(by("m.py").symbol.as_deref(), Some("total"));
+    assert_eq!(by("m.py").scope, graft_core::ClaimScope::File);
+    assert_eq!(by("m.py").plan, Some(("plan1".into(), 0)));
+    assert_eq!(by("whole.py").symbol, None);
+    assert_eq!(by("whole.py").scope, graft_core::ClaimScope::File);
+    assert_eq!(
+        by("internal/security").scope,
+        graft_core::ClaimScope::Prefix
+    );
     assert_eq!(store.live_claims(Some("m.py")).unwrap().len(), 1);
+    // A write to a file under the directory meets its claim too.
+    let under = store
+        .live_claims(Some("internal/security/limits.md"))
+        .unwrap();
+    assert_eq!(under.len(), 1, "{under:?}");
+    assert_eq!(under[0].path, "internal/security");
+    assert_eq!(
+        store
+            .live_claims(Some("internal/security2/x.md"))
+            .unwrap()
+            .len(),
+        0
+    );
     // Only live grafts' claims count.
     store
         .set_state(a.id, graft_core::GraftState::Integrated)

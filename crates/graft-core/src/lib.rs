@@ -19,6 +19,7 @@
 #![forbid(unsafe_code)]
 
 mod backend;
+mod claims;
 mod commit;
 mod config;
 pub mod crash;
@@ -32,6 +33,7 @@ mod ring;
 mod time;
 
 pub use backend::{BackendKind, UnknownBackend};
+pub use claims::{ClaimScope, UnknownClaimScope};
 pub use commit::CommitId;
 pub use config::{
     CONFIG_FILE_NAME, Config, CopyWarning, FsConfig, GitConfig, LogConfig, TelemetryConfig,

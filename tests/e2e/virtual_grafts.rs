@@ -913,6 +913,51 @@ mod fuse {
         );
     }
 
+    /// A claim on a directory covers files created under it later: a
+    /// sibling graft's new file there is refused and named (ADR 0090).
+    #[test]
+    fn a_new_file_under_a_claimed_directory_is_refused() {
+        require_fuse();
+        let home = tempfile::tempdir().unwrap();
+        let _daemon = Daemon(home.path());
+        let repo = crate::git_repo();
+        let (h, r) = (home.path(), repo.path());
+        std::fs::create_dir_all(r.join("internal/security")).unwrap();
+        std::fs::write(r.join("internal/security/note.md"), "note\n").unwrap();
+        std::fs::write(r.join("docs.md"), "docs\n").unwrap();
+        crate::git(r, &["add", "-A"]);
+        crate::git(r, &["commit", "-qm", "dir"]);
+        init(h, r);
+        run(h, r, &["new", "holder", "--backend", "reflink"]);
+        let claimed = run(h, r, &["claim", "holder", "internal/security"]);
+        assert!(claimed.contains("every file under it"), "{claimed}");
+        let v = new_fuse(h, r, "v");
+        // A file the claim's directory did not have when it was made: the
+        // create itself is refused, so nothing is journaled.
+        let refused = std::fs::write(v.join("internal/security/limits.md"), "limits\n")
+            .expect_err("a write under another graft's directory claim");
+        assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+        let claims = run(h, r, &["claims"]);
+        assert!(
+            claims.contains(
+                "internal/security/limits.md: rejected: internal/security/ is claimed by graft holder"
+            ),
+            "{claims}"
+        );
+        let diff = run(h, r, &["diff", "v"]);
+        assert!(
+            !diff.contains("limits"),
+            "a refused write was journaled: {diff}"
+        );
+        // A file beside a claimed file is a different file: no conflict.
+        std::fs::write(v.join("other.md"), "other\n").unwrap();
+        run(h, r, &["status", "v"]);
+        assert!(
+            !run(h, r, &["claims"]).contains("other.md: rejected"),
+            "a sibling file must not collide"
+        );
+    }
+
     fn walk_files(dir: &Path) -> Vec<std::path::PathBuf> {
         let mut out = Vec::new();
         for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {

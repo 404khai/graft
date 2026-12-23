@@ -305,7 +305,7 @@ fn report_can_be_written_to_a_chosen_file() {
 }
 
 /// The database migrations an older graft would have run, in order.
-const MIGRATIONS: [&str; 13] = [
+const MIGRATIONS: [&str; 14] = [
     include_str!("../../crates/graft-store/src/schema/v1.sql"),
     include_str!("../../crates/graft-store/src/schema/v2.sql"),
     include_str!("../../crates/graft-store/src/schema/v3.sql"),
@@ -319,6 +319,7 @@ const MIGRATIONS: [&str; 13] = [
     include_str!("../../crates/graft-store/src/schema/v11.sql"),
     include_str!("../../crates/graft-store/src/schema/v12.sql"),
     include_str!("../../crates/graft-store/src/schema/v13.sql"),
+    include_str!("../../crates/graft-store/src/schema/v14.sql"),
 ];
 
 /// The Root's directory under `$GRAFT_HOME`.

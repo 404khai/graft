@@ -67,7 +67,9 @@ pub mod view;
 mod virtual_backend;
 mod write;
 
-pub use backend::{CreateReport, FsBackend, FsError, GraftSpec, ReflinkBackend, Result};
+pub use backend::{
+    CopyOutlook, CreateReport, FsBackend, FsError, GraftSpec, ReflinkBackend, Result,
+};
 pub use capabilities::{Availability, fuse_availability, nfs_client_availability};
 pub use changes::{
     ChangesError, RebasedFile, layer_mounts, rebase_ops, replayed_delta, virtual_changes,

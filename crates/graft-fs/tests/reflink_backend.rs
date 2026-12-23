@@ -38,6 +38,24 @@ fn shares_blocks_with_root_or_explains_why_not() {
 
     let name = "sharing".parse().unwrap();
     let id = graft_core::GraftId::random().unwrap();
+    // What the graft will cost is known before it is made: the probe and the
+    // object store's trees answer it, so the copy can be announced first.
+    let outlook = backend.copy_outlook(&fixture.root(), &fixture.base);
+    assert!(
+        !backend.path(&name).exists(),
+        "the outlook must not create the graft"
+    );
+    if reflinks {
+        assert_eq!(outlook, None, "{fs} reflinks, so nothing will be copied");
+    } else {
+        let outlook = outlook.unwrap_or_else(|| panic!("{fs}: no outlook for a copy"));
+        assert!(
+            outlook.reason.contains("does not support reflinks"),
+            "{outlook:?}"
+        );
+        assert!(outlook.files > 0, "{outlook:?}");
+        assert!(outlook.bytes >= LARGE_FILE_BYTES as u64, "{outlook:?}");
+    }
     let report = backend
         .create(
             &fixture.root(),

@@ -47,7 +47,7 @@ use graft_core::{
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 
-pub use claims::{AdmissionRow, ClaimRow};
+pub use claims::{AdmissionRow, ClaimRow, NewClaim};
 pub use error::{Result, StoreError};
 pub use inspect::{GraftSummary, RootSchema, Standing, inspect, inspect_grafts, inspect_roots};
 pub use journal::{Journaled, Staged, StagedChange};

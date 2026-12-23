@@ -7,13 +7,65 @@ use std::str::FromStr;
 pub const MAX_GRAFT_NAME_LEN: usize = 40;
 
 /// Error returned when a graft name is not valid.
+///
+/// The refusal names a valid name derived from what was typed, so a tag
+/// such as `release-v0.1.0` is one edit away from a name that works
+/// (`release-v0-1-0`) instead of a rule to re-read.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("invalid graft name {name:?}: {reason}")]
 pub struct InvalidGraftName {
     /// The rejected name.
     pub name: String,
     /// Why it was rejected.
     pub reason: &'static str,
+    /// A valid name derived from [`Self::name`], when one can be made.
+    pub suggestion: Option<String>,
+}
+
+impl InvalidGraftName {
+    /// What follows the reason: how a dot is read, when there was one, and
+    /// the valid name to use instead.
+    fn advice(&self) -> String {
+        let Some(slug) = &self.suggestion else {
+            return String::new();
+        };
+        let dot = if self.name.contains('.') {
+            ", and a dot becomes a hyphen"
+        } else {
+            ""
+        };
+        format!("{dot}: try {slug:?}")
+    }
+}
+
+impl fmt::Display for InvalidGraftName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "invalid graft name {:?}: {}{}",
+            self.name,
+            self.reason,
+            self.advice()
+        )
+    }
+}
+
+/// The valid name `s` becomes: lowercase ASCII letters and digits kept, any
+/// run of other characters read as one hyphen, no leading or trailing
+/// hyphen, at most [`MAX_GRAFT_NAME_LEN`] characters. `None` when nothing
+/// is left.
+#[must_use]
+pub fn slug_of(s: &str) -> Option<String> {
+    let mut slug = String::with_capacity(s.len().min(MAX_GRAFT_NAME_LEN));
+    for c in s.chars().filter_map(|c| c.to_lowercase().next()) {
+        if c.is_ascii_lowercase() || c.is_ascii_digit() {
+            slug.push(c);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.truncate(MAX_GRAFT_NAME_LEN);
+    let slug = slug.trim_matches('-');
+    (!slug.is_empty()).then(|| slug.to_owned())
 }
 
 /// A graft's human-chosen name, unique among the grafts of one Root.
@@ -42,6 +94,7 @@ impl FromStr for GraftName {
         let err = |reason| InvalidGraftName {
             name: s.to_owned(),
             reason,
+            suggestion: slug_of(s).filter(|slug| slug != s),
         };
         let allowed = |b: u8| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-');
         match s.as_bytes() {
@@ -208,6 +261,10 @@ mod tests {
         name.parse::<GraftName>().unwrap_err().reason
     }
 
+    fn suggestion(name: &str) -> Option<String> {
+        name.parse::<GraftName>().unwrap_err().suggestion
+    }
+
     #[test]
     fn accepts_valid_names() {
         for name in ["a", "auth", "fix-login-2", "0day", &"a".repeat(40)] {
@@ -225,6 +282,48 @@ mod tests {
         assert_eq!(reason("-a"), "must start with a letter or digit");
         assert_eq!(reason("a-"), "must not end with a hyphen");
         assert_eq!(reason("-"), "must start with a letter or digit");
+    }
+
+    #[test]
+    fn a_refusal_names_a_valid_slug_from_what_was_typed() {
+        for (typed, slug) in [
+            ("release-v0.1.0", "release-v0-1-0"),
+            ("Release v0.1.0", "release-v0-1-0"),
+            ("feature/login_v2", "feature-login-v2"),
+            ("feat//two  spaces", "feat-two-spaces"),
+            ("-leading", "leading"),
+            ("trailing-", "trailing"),
+            ("..", ""),
+            ("", ""),
+        ] {
+            assert_eq!(suggestion(typed).as_deref().unwrap_or(""), slug, "{typed}");
+        }
+        let too_long = format!("{}-{}", "a".repeat(38), "b".repeat(5));
+        assert_eq!(
+            suggestion(&too_long).map(|s| s.len()),
+            Some(MAX_GRAFT_NAME_LEN)
+        );
+        if let Some(slug) = suggestion("release-v0.1.0") {
+            assert!(slug.parse::<GraftName>().is_ok(), "{slug}");
+        }
+    }
+
+    #[test]
+    fn the_refusal_states_the_rule_and_the_slug() {
+        let err = "release-v0.1.0".parse::<GraftName>().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "invalid graft name \"release-v0.1.0\": may only contain lowercase letters, digits \
+             and hyphens, and a dot becomes a hyphen: try \"release-v0-1-0\""
+        );
+        let too_long = "a".repeat(41);
+        assert!(
+            too_long
+                .parse::<GraftName>()
+                .unwrap_err()
+                .to_string()
+                .contains(&format!("try {:?}", "a".repeat(40)))
+        );
     }
 
     #[test]

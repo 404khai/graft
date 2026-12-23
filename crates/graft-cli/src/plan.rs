@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, bail};
-use graft_core::{BackendKind, CommitId, GraftState};
+use graft_core::{BackendKind, ClaimScope, CommitId, GraftState};
 use graft_radar::symbols::Lang;
 use graft_sched::admission::{Claim, Verdict, admit};
 use graft_sched::graph::{Graph, build};
 use graft_sched::plan::{Plan, plan, seeds_and_unresolved};
-use graft_store::{ClaimRow, Store};
+use graft_store::{ClaimRow, NewClaim, Store};
 
 use crate::grafts::{Ctx, find, open, parse_name};
 use crate::{Environment, Output};
@@ -36,13 +36,22 @@ pub(crate) struct PlanArgs {
 
 /// Arguments for `graft claim`.
 #[derive(Debug, clap::Args)]
+#[command(after_help = CLAIM_AFTER_HELP)]
 pub(crate) struct ClaimArgs {
     /// The graft claiming.
     name: String,
-    /// What it claims: `path` (the whole file) or `path::symbol`.
+    /// What it claims: `path` (that file), `path::symbol` (one symbol in it),
+    /// or `dir/` (every file under the directory, including files made
+    /// later; a directory named without the slash is read the same way).
     #[arg(required = true)]
     claims: Vec<String>,
 }
+
+/// The line a graft's owner needs at the end of a claim: how its work
+/// leaves the graft.
+const CLAIM_AFTER_HELP: &str = "A claim lasts while its graft is live. When the work is done it \
+leaves the graft as a branch: `graft materialize <NAME> --branch <BRANCH> --push` commits the \
+graft's files onto that branch of Root and pushes it for review.";
 
 /// Arguments for `graft claims`.
 #[derive(Debug, clap::Args)]
@@ -153,10 +162,13 @@ fn apply(
         )?;
         out.warnings.extend(created.warnings);
         let record = find(&ctx.located.store, &name)?;
-        let claims: Vec<(String, Option<String>)> = node
+        let claims: Vec<NewClaim> = node
             .claims
             .iter()
-            .map(|c| (c.path.display().to_string(), c.symbol.clone()))
+            .map(|c| match &c.symbol {
+                Some(symbol) => NewClaim::symbol(c.path.display().to_string(), symbol.clone()),
+                None => NewClaim::file(c.path.display().to_string()),
+            })
             .collect();
         let order = u32::try_from(node.index).unwrap_or(u32::MAX);
         ctx.located
@@ -229,6 +241,7 @@ pub(crate) fn claims_for_admission(
             graft: c.graft,
             path: PathBuf::from(c.path),
             symbol: c.symbol,
+            scope: c.scope,
             plan: c.plan,
         })
         .collect())
@@ -240,6 +253,63 @@ pub(crate) fn plan_of(claims: &[Claim], name: &str) -> Option<(String, u32)> {
         .iter()
         .filter(|c| c.graft == name)
         .find_map(|c| c.plan.clone())
+}
+
+/// The scope `raw` claims: a `dir/` (or a path that is a directory in the
+/// graft's base) covers every file under it; anything else is one file,
+/// optionally one symbol in it.
+fn claim_scope(
+    ctx: &Ctx,
+    base: &CommitId,
+    raw: &str,
+    symbol: Option<&str>,
+) -> anyhow::Result<ClaimScope> {
+    let path = raw.trim_start_matches("./").trim_end_matches('/');
+    let directory = raw != path || is_directory(ctx, base, path)?;
+    match (directory, symbol) {
+        (true, Some(symbol)) => bail!(
+            "{path} is a directory: a claim on it covers every symbol in every file under it, \
+             so drop `::{symbol}`"
+        ),
+        (true, None) => Ok(ClaimScope::Prefix),
+        (false, _) => Ok(ClaimScope::File),
+    }
+}
+
+/// Whether `path` names a directory in `commit`'s tree.
+fn is_directory(ctx: &Ctx, commit: &CommitId, path: &str) -> anyhow::Result<bool> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(&ctx.located.record.path)
+        .args(["ls-tree", "-r", "-z", "--name-only", commit.as_str(), "--"])
+        .arg(path)
+        .output()
+        .context("running git ls-tree")?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let prefix = format!("{path}/");
+    Ok(out
+        .stdout
+        .split(|b| *b == 0)
+        .any(|p| p.starts_with(prefix.as_bytes())))
+}
+
+/// Why a directory claim on `dir` would collide with one already held, if
+/// it would: another graft's claim at or under it, or one above it.
+fn covers_held(claims: &[Claim], graft: &str, dir: &Path) -> Option<String> {
+    claims
+        .iter()
+        .filter(|c| c.graft != graft)
+        .find(|c| c.covers(dir) || c.path.starts_with(dir))
+        .map(|c| {
+            format!(
+                "rejected: {}/ would cover {}, which graft {} claims",
+                dir.display(),
+                c.describe(),
+                c.graft
+            )
+        })
 }
 
 /// `graft claim`.
@@ -262,31 +332,59 @@ pub(crate) fn claim(
     let mut out = Output::default();
     let mut ok = true;
     for spec in &args.claims {
-        let (path, symbol) = match spec.split_once("::") {
-            Some((p, s)) => (p.trim_start_matches("./").to_owned(), Some(s.to_owned())),
-            None => (spec.trim_start_matches("./").to_owned(), None),
+        let (raw, symbol) = match spec.split_once("::") {
+            Some((p, s)) => (p, Some(s.to_owned())),
+            None => (spec.as_str(), None),
         };
-        let changed: Option<BTreeSet<String>> = symbol.clone().map(|s| BTreeSet::from([s]));
-        let verdict = admit(
-            name.as_str(),
-            mine.as_ref(),
-            Path::new(&path),
-            changed.as_ref(),
-            &all,
-        );
-        if verdict == Verdict::Allowed {
-            ctx.located
-                .store
-                .add_claims(record.id, &[(path, symbol)], None)?;
-            let _ = writeln!(out.stdout, "claimed  {spec}");
+        let raw = raw.trim_start_matches("./");
+        let slashed = raw.trim_end_matches('/');
+        let scope = claim_scope(&ctx, &record.base_commit, raw, symbol.as_deref())?;
+        let path = if scope == ClaimScope::Prefix {
+            slashed.to_owned()
         } else {
+            raw.to_owned()
+        };
+        let shown = match scope {
+            ClaimScope::Prefix => format!("{path}/"),
+            ClaimScope::File => spec.clone(),
+        };
+        let claim = NewClaim {
+            path: path.clone(),
+            symbol,
+            scope,
+        };
+        let refused = match scope {
+            ClaimScope::Prefix => covers_held(&all, name.as_str(), Path::new(&path)),
+            ClaimScope::File => {
+                let changed: Option<BTreeSet<String>> =
+                    claim.symbol.clone().map(|s| BTreeSet::from([s]));
+                let verdict = admit(
+                    name.as_str(),
+                    mine.as_ref(),
+                    Path::new(&path),
+                    changed.as_ref(),
+                    &all,
+                );
+                (verdict != Verdict::Allowed).then(|| verdict.describe())
+            }
+        };
+        if let Some(text) = refused {
             ok = false;
-            let text = verdict.describe();
             ctx.located
                 .store
                 .record_admission(name.as_str(), &path, &text)?;
             let _ = writeln!(out.stdout, "{text}");
+            continue;
         }
+        ctx.located.store.add_claims(record.id, &[claim], None)?;
+        let _ = writeln!(
+            out.stdout,
+            "claimed  {shown}{}",
+            match scope {
+                ClaimScope::Prefix => "  (every file under it, including files made later)",
+                ClaimScope::File => "",
+            }
+        );
     }
     let code = if ok {
         std::process::ExitCode::SUCCESS
@@ -305,9 +403,13 @@ pub(crate) fn claims(args: &ClaimsArgs, env: &Environment) -> anyhow::Result<Out
         s.push_str("No live claims.\n");
     } else {
         for c in live {
-            let what = c
-                .symbol
-                .map_or(c.path.clone(), |sym| format!("{}::{sym}", c.path));
+            let what = match (&c.symbol, c.scope) {
+                (Some(sym), _) => format!("{}::{sym}", c.path),
+                (None, ClaimScope::Prefix) => {
+                    format!("{}/  (every file under it)", c.path.trim_end_matches('/'))
+                }
+                (None, ClaimScope::File) => c.path.clone(),
+            };
             let plan = c
                 .plan
                 .map(|(p, o)| format!("  (plan {p}, node {})", o + 1))
