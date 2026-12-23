@@ -892,7 +892,6 @@ fn root_id(home: &Path, dir: &Path) -> String {
 struct TwoRoots {
     home: tempfile::TempDir,
     repo: tempfile::TempDir,
-    elsewhere: tempfile::TempDir,
     worktree: PathBuf,
     other: String,
 }
@@ -940,7 +939,6 @@ impl TwoRoots {
         Self {
             home,
             repo,
-            elsewhere,
             worktree,
             other,
         }
