@@ -5,9 +5,17 @@
 //! and how keys are derived. Which grafts reference which layers is recorded
 //! in the store; builders and `graft gc` coordinate through
 //! [`LayerCache::lock`].
+//!
+//! A key is held by an OS file lock, which excludes other processes, and by
+//! a registry of the keys this process holds. The second is what refuses a
+//! same-process acquisition on filesystems that emulate `flock` with
+//! process-scoped POSIX locks (NFS, SMB), where the file lock alone lets the
+//! process take the key twice (ADR 0092).
 
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use graft_core::{CommandHash, LayerKey};
 
@@ -119,7 +127,110 @@ pub enum CacheEntry {
 /// on drop.
 #[derive(Debug)]
 pub struct LayerLock {
-    _file: File,
+    file: Option<File>,
+    claim: Claim,
+}
+
+impl LayerLock {
+    /// The layer key this lock covers. [`LayerCache::install`] and
+    /// [`LayerCache::remove`] act only on a lock for the key they are given.
+    #[must_use]
+    pub fn key(&self) -> LayerKey {
+        self.claim.key
+    }
+}
+
+impl Drop for LayerLock {
+    fn drop(&mut self) {
+        // Close the file first: that releases the OS lock, so an in-process
+        // waiter woken below does not wake only to block on a lock this
+        // process is still holding.
+        self.file = None;
+    }
+}
+
+/// The layer keys one cache directory holds in this process, with a signal
+/// for callers waiting on them.
+#[derive(Debug, Default)]
+struct Holders {
+    held: Mutex<HashSet<LayerKey>>,
+    freed: Condvar,
+}
+
+impl Holders {
+    fn held(&self) -> MutexGuard<'_, HashSet<LayerKey>> {
+        self.held
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Records that this process holds `key`, or says it already does.
+    fn take(&self, key: LayerKey) -> bool {
+        self.held().insert(key)
+    }
+
+    /// Records that this process holds `key`, first waiting for any holder
+    /// in this process to release it.
+    fn take_wait(&self, key: LayerKey) {
+        let mut held = self.held();
+        while held.contains(&key) {
+            held = self
+                .freed
+                .wait(held)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        held.insert(key);
+    }
+
+    fn release(&self, key: LayerKey) {
+        self.held().remove(&key);
+        self.freed.notify_all();
+    }
+}
+
+/// The keys of every cache directory this process has locked, so that two
+/// [`LayerCache`] values for one directory share their registry.
+fn in_flight() -> &'static Mutex<HashMap<PathBuf, Arc<Holders>>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashMap<PathBuf, Arc<Holders>>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// One key's entry in this process's registry, released on drop unless it
+/// becomes a [`LayerLock`].
+#[derive(Debug)]
+struct Claim {
+    holders: Arc<Holders>,
+    key: LayerKey,
+    held: bool,
+}
+
+impl Claim {
+    /// Claims `key` if no one in this process holds it.
+    fn take(holders: &Arc<Holders>, key: LayerKey) -> Option<Self> {
+        holders.take(key).then(|| Claim {
+            holders: Arc::clone(holders),
+            key,
+            held: true,
+        })
+    }
+
+    /// Claims `key`, waiting while this process holds it.
+    fn wait(holders: Arc<Holders>, key: LayerKey) -> Self {
+        holders.take_wait(key);
+        Claim {
+            holders,
+            key,
+            held: true,
+        }
+    }
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        if self.held {
+            self.holders.release(self.key);
+        }
+    }
 }
 
 /// The cache directory for one Root.
@@ -214,40 +325,79 @@ impl LayerCache {
             .map_err(io_err(&path))
     }
 
-    /// Takes the layer's lock, waiting for any other holder.
+    /// This process's registry for the cache directory.
+    fn holders(&self) -> Result<Arc<Holders>> {
+        self.ensure_dir()?;
+        let dir = std::fs::canonicalize(&self.dir).map_err(io_err(&self.dir))?;
+        let mut all = in_flight()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(Arc::clone(all.entry(dir).or_default()))
+    }
+
+    /// Takes the layer's lock, waiting for any other holder, in this
+    /// process or another.
     ///
     /// # Errors
     ///
     /// If the lock file cannot be opened or locked.
     pub fn lock(&self, key: &LayerKey) -> Result<LayerLock> {
+        let claim = Claim::wait(self.holders()?, *key);
         let file = self.open_lock(key)?;
         file.lock().map_err(io_err(&self.lock_path(key)))?;
-        Ok(LayerLock { _file: file })
+        Ok(LayerLock {
+            file: Some(file),
+            claim,
+        })
     }
 
-    /// Takes the layer's lock if nobody holds it.
+    /// Takes the layer's lock if nobody holds it, in this process or
+    /// another.
     ///
     /// # Errors
     ///
     /// If the lock file cannot be opened.
     pub fn try_lock(&self, key: &LayerKey) -> Result<Option<LayerLock>> {
+        let holders = self.holders()?;
+        let Some(claim) = Claim::take(&holders, *key) else {
+            return Ok(None);
+        };
         let file = self.open_lock(key)?;
         match file.try_lock() {
-            Ok(()) => Ok(Some(LayerLock { _file: file })),
+            Ok(()) => Ok(Some(LayerLock {
+                file: Some(file),
+                claim,
+            })),
             Err(std::fs::TryLockError::WouldBlock) => Ok(None),
             Err(std::fs::TryLockError::Error(e)) => Err(io_err(&self.lock_path(key))(e)),
         }
     }
 
+    /// Refuses a guard that was not taken for `key`.
+    fn check_lock(&self, key: &LayerKey, lock: &LayerLock) -> Result<()> {
+        if lock.key() == *key {
+            return Ok(());
+        }
+        Err(RootError::Io {
+            path: self.lock_path(key),
+            source: std::io::Error::other(format!(
+                "the lock held is for layer {}, not {key}",
+                lock.key()
+            )),
+        })
+    }
+
     /// Moves the freshly built directory `built` into the cache as `key`.
     /// The move goes through a temporary name, so a layer directory is
-    /// always complete. Call with the layer's lock held.
+    /// always complete. Call with the lock for `key` held.
     ///
     /// # Errors
     ///
-    /// If `built` is not a directory, a layer `key` already exists, or the
-    /// move fails (for example across filesystems).
-    pub fn install(&self, key: &LayerKey, built: &Path, _lock: &LayerLock) -> Result<PathBuf> {
+    /// If `lock` covers another key, `built` is not a directory, a layer
+    /// `key` already exists, or the move fails (for example across
+    /// filesystems).
+    pub fn install(&self, key: &LayerKey, built: &Path, lock: &LayerLock) -> Result<PathBuf> {
+        self.check_lock(key, lock)?;
         self.ensure_dir()?;
         let meta = std::fs::symlink_metadata(built).map_err(io_err(built))?;
         if !meta.is_dir() {
@@ -299,17 +449,19 @@ impl LayerCache {
         Ok(out)
     }
 
-    /// Removes a cache entry's directory (and, for a ready layer, its lock
-    /// file). Call with the layer's lock held.
+    /// Removes a cache entry's directory (and, for a ready layer, its build
+    /// log). Call with the lock for the entry's key held.
     ///
     /// # Errors
     ///
-    /// If the directory exists but cannot be removed.
-    pub fn remove(&self, entry: &CacheEntry, _lock: &LayerLock) -> Result<()> {
-        let path = match entry {
-            CacheEntry::Ready(key) => self.path(key),
-            CacheEntry::Temp { path, .. } => path.clone(),
+    /// If `lock` covers another key, or the directory exists but cannot be
+    /// removed.
+    pub fn remove(&self, entry: &CacheEntry, lock: &LayerLock) -> Result<()> {
+        let (path, key) = match entry {
+            CacheEntry::Ready(key) => (self.path(key), *key),
+            CacheEntry::Temp { key, path } => (path.clone(), *key),
         };
+        self.check_lock(&key, lock)?;
         match std::fs::symlink_metadata(&path) {
             Ok(m) if m.is_dir() => remove_tree(&path)?,
             Ok(_) => std::fs::remove_file(&path).map_err(io_err(&path))?,
@@ -462,7 +614,159 @@ mod tests {
         cache.remove(&CacheEntry::Ready(key), &lock).unwrap();
         assert!(!cache.is_ready(&key));
         drop(lock);
-        assert!(cache.try_lock(&key).unwrap().is_some());
+        assert!(
+            take_when_free(&cache, &key),
+            "a dropped lock must free the key"
+        );
+        let taken = cache.try_lock(&key).unwrap();
+        assert!(
+            cache.try_lock(&key).unwrap().is_none(),
+            "a freed key must be exclusive again once held"
+        );
+        drop(taken);
+    }
+
+    /// Waits up to five seconds for `key` to become takeable, reporting
+    /// whether it did.
+    ///
+    /// A lock's file descriptor survives `fork`, so a child another test
+    /// spawned in this binary holds a released lock until it `exec`s. That
+    /// window belongs to the child, not to the lock: a guard that was never
+    /// released holds the key for good, and fails this.
+    fn take_when_free(cache: &LayerCache, key: &LayerKey) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if cache.try_lock(key).unwrap().is_some() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_second_lock_in_this_process_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        let key = LayerKey::from_bytes([2; 32]);
+        let lock = cache.lock(&key).unwrap();
+        assert_eq!(lock.key(), key);
+        assert!(
+            cache.try_lock(&key).unwrap().is_none(),
+            "a second lock on one key in one process must be refused"
+        );
+        assert_eq!(lock.key(), key);
+    }
+
+    #[test]
+    fn the_lock_of_one_key_does_not_authorise_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        let key = LayerKey::from_bytes([3; 32]);
+        let other = LayerKey::from_bytes([4; 32]);
+        let wrong = cache.lock(&other).unwrap();
+        let built = dir.path().join("node_modules");
+        std::fs::create_dir_all(built.join("pkg")).unwrap();
+        assert!(cache.install(&key, &built, &wrong).is_err());
+        assert!(
+            cache
+                .remove(&CacheEntry::Temp { key, path: built }, &wrong)
+                .is_err()
+        );
+    }
+
+    /// The registry refuses the key even when the OS lock no longer covers
+    /// the path, which is the filesystem (NFS, SMB) where `flock` is
+    /// process-scoped and a same-process second lock would otherwise be
+    /// granted. Removing and re-creating the lock file drops the OS lock's
+    /// grip on the path, leaving only the registry.
+    #[test]
+    fn the_registry_refuses_a_key_the_file_lock_no_longer_covers() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        let key = LayerKey::from_bytes([5; 32]);
+        let lock = cache.lock(&key).unwrap();
+        std::fs::remove_file(cache.lock_path(&key)).unwrap();
+        std::fs::write(cache.lock_path(&key), b"").unwrap();
+        assert!(
+            cache.try_lock(&key).unwrap().is_none(),
+            "the registry must refuse a key this process holds"
+        );
+        drop(lock);
+        assert!(take_when_free(&cache, &key));
+    }
+
+    #[test]
+    fn a_second_lock_waits_for_the_first_in_this_process() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        let key = LayerKey::from_bytes([6; 32]);
+        let lock = cache.lock(&key).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second = {
+            let cache = cache.clone();
+            std::thread::spawn(move || {
+                let held = cache.lock(&key).unwrap();
+                tx.send(held.key()).unwrap();
+            })
+        };
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "the second lock was granted while the first was held"
+        );
+        drop(lock);
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(10)).unwrap(),
+            key
+        );
+        second.join().unwrap();
+    }
+
+    /// Set by `a_second_process_cannot_take_a_held_lock` to have this
+    /// binary's `child_reports_a_held_lock` attempt the lock in a child
+    /// process.
+    const CHILD_CACHE_DIR: &str = "GRAFT_TEST_LAYER_CACHE_DIR";
+
+    #[test]
+    fn a_second_process_cannot_take_a_held_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = LayerCache::new(dir.path().join("layers"));
+        let key = LayerKey::from_bytes([7; 32]);
+        let lock = cache.lock(&key).unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "layer::tests::child_reports_a_held_lock",
+                "--test-threads=1",
+            ])
+            .env(CHILD_CACHE_DIR, cache.dir())
+            .output()
+            .unwrap();
+        assert!(
+            child.status.success(),
+            "a second process took a held layer lock: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        drop(lock);
+        assert!(take_when_free(&cache, &key));
+    }
+
+    #[test]
+    fn child_reports_a_held_lock() {
+        let Some(dir) = std::env::var_os(CHILD_CACHE_DIR) else {
+            return;
+        };
+        // `[7; 32]` is the key the parent test holds.
+        let key = LayerKey::from_bytes([7; 32]);
+        let cache = LayerCache::new(PathBuf::from(dir));
+        let taken = cache.try_lock(&key).unwrap();
+        assert!(
+            taken.is_none(),
+            "a second process took a layer lock its parent holds"
+        );
     }
 
     #[test]
