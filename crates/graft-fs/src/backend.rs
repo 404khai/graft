@@ -182,6 +182,18 @@ pub struct ReflinkBackend {
     notify: Option<CopyNotifier>,
 }
 
+/// A graft's checkout that will be copied rather than reflinked, sized
+/// from the object store before the copying starts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CopyOutlook {
+    /// Why it copies.
+    pub reason: String,
+    /// Files in the tree, which all become real copies.
+    pub files: u64,
+    /// Their total size in bytes: what the graft will use on disk.
+    pub bytes: u64,
+}
+
 /// Prefix of a retired working tree in the mounts directory.
 const TRASH_PREFIX: &str = ".trash-";
 
@@ -207,6 +219,53 @@ impl ReflinkBackend {
     #[must_use]
     pub fn mounts(&self) -> &Path {
         &self.mounts
+    }
+
+    /// Whether a graft of `root`'s `base` will copy instead of reflinking,
+    /// decided before any file is made: the filesystem is probed and the
+    /// tree is sized from the object store, so a copy can be announced with
+    /// its cost first. `None` when reflinks work.
+    ///
+    /// Creates the mounts directory if it does not exist yet, which
+    /// [`FsBackend::create`] does anyway.
+    #[must_use]
+    pub fn copy_outlook(&self, root: &Repo, base: &CommitId) -> Option<CopyOutlook> {
+        if self.ensure_mounts().is_err() {
+            return None;
+        }
+        let reason = self.copy_reason(root)?;
+        let size = root.checkout_size(base).ok()?;
+        Some(CopyOutlook {
+            reason,
+            files: size.files,
+            bytes: size.bytes,
+        })
+    }
+
+    /// Why this backend would copy rather than reflink `root`'s working
+    /// tree into `mounts`, if it would.
+    fn copy_reason(&self, root: &Repo) -> Option<String> {
+        match crate::same_filesystem(root.workdir(), &self.mounts) {
+            Ok(true) => {}
+            Ok(false) => {
+                return Some(format!(
+                    "{} and {} are on different filesystems",
+                    root.workdir().display(),
+                    self.mounts.display()
+                ));
+            }
+            Err(e) => return Some(format!("cannot compare filesystems: {e}")),
+        }
+        match crate::probe_reflink(&self.mounts) {
+            Ok(false) => {
+                let fs = crate::filesystem_type(&self.mounts)
+                    .map_or_else(|_| "this filesystem".to_owned(), |f| f.name().to_owned());
+                Some(format!("{fs} does not support reflinks"))
+            }
+            // Reflinks work, or the probe itself failed: let the first file
+            // that cannot be reflinked say so, with its own error.
+            Ok(true) | Err(_) => None,
+        }
     }
 
     fn tmp_path(&self, id: GraftId) -> PathBuf {
@@ -516,7 +575,7 @@ impl FsBackend for ReflinkBackend {
     }
 
     fn create(&self, root: &Repo, spec: &GraftSpec<'_>) -> Result<CreateReport> {
-        let mounts = self.ensure_mounts()?;
+        self.ensure_mounts()?;
         let target = self.path(spec.name);
         if std::fs::symlink_metadata(&target).is_ok() {
             return Err(FsError::AlreadyExists { path: target });
@@ -524,14 +583,9 @@ impl FsBackend for ReflinkBackend {
         let tmp = self.tmp_path(spec.id);
         self.remove_child(&tmp)?;
 
-        let cloner = match crate::same_filesystem(root.workdir(), &mounts) {
-            Ok(true) => ReflinkCloner::new(),
-            Ok(false) => ReflinkCloner::copy_only(format!(
-                "{} and {} are on different filesystems",
-                root.workdir().display(),
-                mounts.display()
-            )),
-            Err(e) => ReflinkCloner::copy_only(format!("cannot compare filesystems: {e}")),
+        let cloner = match self.copy_reason(root) {
+            Some(reason) => ReflinkCloner::copy_only(reason),
+            None => ReflinkCloner::new(),
         };
         let cloner = match &self.notify {
             Some(n) => cloner.notify(n.clone()),

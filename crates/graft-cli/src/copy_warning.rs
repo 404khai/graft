@@ -82,6 +82,24 @@ impl Gate {
         }
     }
 
+    /// Warns on stderr, before any file is written, that a graft's checkout
+    /// of `files` files (`bytes`) will be copied because of `reason`.
+    /// Returns whether it said so, so the caller knows the copy has already
+    /// been announced and need not attach a notifier for the same tree.
+    pub(crate) fn notice_copy(&self, reason: &str, files: u64, bytes: u64) -> bool {
+        if !self.warn(reason) {
+            return false;
+        }
+        let n = CopyNotice {
+            reason,
+            files,
+            bytes,
+        };
+        let line = message(None, &n, self.hint());
+        let _ = writeln!(std::io::stderr(), "graft: warning: {line}");
+        true
+    }
+
     /// A notifier that warns on stderr, as soon as a cloner knows it will
     /// copy, what the copy costs: for a graft's checkout when `what` is
     /// `None`, else for `what` (a layer or a cloned directory).

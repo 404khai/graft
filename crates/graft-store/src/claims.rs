@@ -1,6 +1,6 @@
 //! Scheduler claims and refused writes (ADR 0018).
 
-use graft_core::{GraftId, Timestamp};
+use graft_core::{ClaimScope, GraftId, Timestamp};
 use rusqlite::params;
 
 use crate::{Result, Store};
@@ -12,12 +12,57 @@ pub struct ClaimRow {
     pub graft: String,
     /// The graft's ID.
     pub graft_id: GraftId,
-    /// The file.
+    /// The file, or the directory a [`ClaimScope::Prefix`] claim names.
     pub path: String,
     /// The symbol, or `None` for the whole file.
     pub symbol: Option<String>,
+    /// Whether it covers one file or every file under a directory.
+    pub scope: ClaimScope,
     /// The plan and position that created it.
     pub plan: Option<(String, u32)>,
+}
+
+/// A claim to record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewClaim {
+    /// The file, or the directory of a [`ClaimScope::Prefix`] claim.
+    pub path: String,
+    /// The symbol, or `None` for the whole file.
+    pub symbol: Option<String>,
+    /// Whether it covers one file or every file under a directory.
+    pub scope: ClaimScope,
+}
+
+impl NewClaim {
+    /// A claim on one whole file.
+    #[must_use]
+    pub fn file(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            symbol: None,
+            scope: ClaimScope::File,
+        }
+    }
+
+    /// A claim on one symbol of a file.
+    #[must_use]
+    pub fn symbol(path: impl Into<String>, symbol: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            symbol: Some(symbol.into()),
+            scope: ClaimScope::File,
+        }
+    }
+
+    /// A claim on every file under a directory, including files made later.
+    #[must_use]
+    pub fn prefix(path: impl Into<String>) -> Self {
+        Self {
+            path: path.into(),
+            symbol: None,
+            scope: ClaimScope::Prefix,
+        }
+    }
 }
 
 /// A refused write.
@@ -42,7 +87,7 @@ impl Store {
     pub fn add_claims(
         &mut self,
         id: GraftId,
-        claims: &[(String, Option<String>)],
+        claims: &[NewClaim],
         plan: Option<(&str, u32)>,
     ) -> Result<()> {
         let gid = id.to_string();
@@ -52,14 +97,21 @@ impl Store {
             source,
         };
         let tx = self.conn.transaction().map_err(sql)?;
-        for (p, s) in claims {
+        for c in claims {
+            // A claim already recorded is kept, except that a file claim on
+            // a path may be widened to the directory it names: claiming a
+            // directory twice must not leave the weaker claim in place.
             tx.execute(
-                "INSERT OR IGNORE INTO claims (graft_id, path, symbol, plan, plan_order)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO claims (graft_id, path, symbol, scope, plan, plan_order)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (graft_id, path, symbol) DO UPDATE SET
+                     scope = CASE WHEN excluded.scope = 'prefix' THEN 'prefix'
+                                  ELSE claims.scope END",
                 params![
                     gid,
-                    p,
-                    s.as_deref().unwrap_or(""),
+                    c.path,
+                    c.symbol.as_deref().unwrap_or(""),
+                    c.scope.as_str(),
                     plan.map(|(p, _)| p),
                     plan.map(|(_, o)| i64::from(o))
                 ],
@@ -69,7 +121,9 @@ impl Store {
         tx.commit().map_err(sql)
     }
 
-    /// Claims held by live grafts, optionally only on `path`.
+    /// Claims held by live grafts, optionally only those a write to `path`
+    /// could meet: the claim on `path` itself, and any directory claim
+    /// covering it.
     ///
     /// # Errors
     ///
@@ -78,9 +132,12 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT g.name, c.graft_id, c.path, c.symbol, c.plan, c.plan_order
+                "SELECT g.name, c.graft_id, c.path, c.symbol, c.scope, c.plan, c.plan_order
                  FROM claims c JOIN grafts g ON g.graft_id = c.graft_id
-                 WHERE g.state = 'live' AND (?1 IS NULL OR c.path = ?1)
+                 WHERE g.state = 'live'
+                   AND (?1 IS NULL OR c.path = ?1
+                        OR (c.scope = 'prefix'
+                            AND substr(?1, 1, length(c.path) + 1) = c.path || '/'))
                  ORDER BY g.name, c.path, c.symbol",
             )
             .map_err(|e| self.sql(e))?;
@@ -91,14 +148,15 @@ impl Store {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, Option<i64>>(6)?,
                 ))
             })
             .map_err(|e| self.sql(e))?;
         let mut out = Vec::new();
         for row in rows {
-            let (graft, gid, path, symbol, plan, order) = row.map_err(|e| self.sql(e))?;
+            let (graft, gid, path, symbol, scope, plan, order) = row.map_err(|e| self.sql(e))?;
             out.push(ClaimRow {
                 graft,
                 graft_id: gid
@@ -106,6 +164,9 @@ impl Store {
                     .map_err(|e| self.corrupt(format!("claims.graft_id: {e}")))?,
                 path,
                 symbol: (!symbol.is_empty()).then_some(symbol),
+                scope: scope
+                    .parse()
+                    .map_err(|e| self.corrupt(format!("claims.scope: {e}")))?,
                 plan: plan.zip(order.and_then(|o| u32::try_from(o).ok())),
             });
         }

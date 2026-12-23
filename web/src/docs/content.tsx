@@ -100,10 +100,14 @@ cd "$(graft path auth)"   # work in it like any git checkout
 graft ls                  # name, base, state, changed files, unshared disk
 graft status auth         # what changed since the base
 graft diff auth           # as a unified diff
+graft materialize auth --branch feat/auth --push   # its work, on a branch, pushed
 graft prune auth          # refuses if work would be lost; --force to discard`}</Code>
             <p>
               A graft is anonymous: it never takes a branch lock, so Root and every graft can have{" "}
-              <code>main</code> checked out at once.
+              <code>main</code> checked out at once. A graft is done when its work is on a branch, and{" "}
+              <code>graft materialize &lt;name&gt; --branch &lt;branch&gt; --push</code> is the command
+              that puts it there: a commit on the graft's base, then the push a pull request is opened
+              from. <code>--dry-run</code> prints the paths it would write and writes nothing.
             </p>
           </>
         ),

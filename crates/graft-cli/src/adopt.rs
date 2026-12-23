@@ -225,11 +225,26 @@ fn claimed_elsewhere(ctx: &Ctx, plan: &Plan, changed: &[String]) -> Vec<String> 
     };
     let mut out = Vec::new();
     for claim in claims {
-        if claim.graft != plan.name.as_str() && changed.contains(&claim.path) {
-            out.push(format!(
-                "graft {} claims {}; graft {} changes it too, so `graft radar` will show them overlapping",
-                claim.graft, claim.path, plan.name
-            ));
+        if claim.graft == plan.name.as_str() {
+            continue;
+        }
+        let covered = match claim.scope {
+            graft_core::ClaimScope::File => changed.contains(&claim.path),
+            graft_core::ClaimScope::Prefix => changed
+                .iter()
+                .any(|path| Path::new(path).starts_with(Path::new(&claim.path))),
+        };
+        if covered {
+            out.push(match claim.scope {
+                graft_core::ClaimScope::File => format!(
+                    "graft {} claims {}; graft {} changes it too, so `graft radar` will show them overlapping",
+                    claim.graft, claim.path, plan.name
+                ),
+                graft_core::ClaimScope::Prefix => format!(
+                    "graft {} claims {}/; graft {} changes files under it too, so `graft radar` will show them overlapping",
+                    claim.graft, claim.path, plan.name
+                ),
+            });
         }
     }
     out
@@ -289,13 +304,20 @@ fn name_for(path: &Path, given: Option<&str>) -> anyhow::Result<GraftName> {
         .and_then(|n| n.to_str())
         .unwrap_or_default()
         .to_lowercase();
-    parse_name(&raw).map_err(|e| {
-        crate::agent::coded(
-            "invalid_name",
-            format!("{} is not a graft name ({e})", path.display()),
-            Some("pass --name with lowercase letters, digits and hyphens".to_owned()),
-        )
-    })
+    match raw.parse::<graft_core::GraftName>() {
+        Ok(name) => Ok(name),
+        Err(e) => {
+            let hint = e.suggestion.as_ref().map_or_else(
+                || "pass --name with lowercase letters, digits and hyphens".to_owned(),
+                |slug| format!("pass --name \"{slug}\""),
+            );
+            Err(crate::agent::coded(
+                "invalid_name",
+                format!("{} is not a graft name ({e})", path.display()),
+                Some(hint),
+            ))
+        }
+    }
 }
 
 /// Refuses a directory that nests with another graft's: two grafts sharing

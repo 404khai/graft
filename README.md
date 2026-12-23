@@ -99,6 +99,7 @@ graft status auth         # what changed since the base
 graft diff auth           # as a unified diff; --stat for a summary
 graft diff                # in a graft, its diff; in Root, a summary of every live graft
 graft ports               # which graft each listening TCP port belongs to
+graft materialize auth --branch feat/auth --push   # its work, on a branch, pushed for review
 graft prune auth          # refuses if work would be lost or a process is in it; --discard overrides
 graft forget              # remove this Root's records; no file is touched
 ```
@@ -377,6 +378,11 @@ so tightly coupled files stay together, puts changes to shared hub files in
 a first "contract" node, and orders the rest. `graft plan task.md --apply`
 creates the grafts that are ready, each holding claims on its files; a
 graft that touches another's claims is refused, by name.
+
+Claims by hand work the same way: `graft claim auth src/billing` claims that
+directory — every file under it, including ones created later, which a
+sibling graft's write to is refused — and `graft claim auth lib.py::total`
+claims one symbol. `graft claims` says what each claim covers.
 
 ### See grafts in your editor and git tools
 

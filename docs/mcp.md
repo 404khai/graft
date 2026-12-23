@@ -97,7 +97,7 @@ Create a graft: a private copy-on-write workspace checked out from Root. Returns
 | `blueprint` | string | no | Blueprint of graft.toml to provision: ports, services, env files. |
 | `clone_ignored` | array of string | no | Git-ignored directories to reflink from Root's working tree as they are, with no build, e.g. ["target", "web/node_modules"]. Reflink grafts only. |
 | `from` | string | no | Revision to start from: a branch, tag or commit, e.g. origin/main to base the graft on what pull requests target. Defaults to new.from in config.toml, then Root's HEAD; a graft cut from Root's HEAD that is not the default branch reports it in default_branch and prints a warning. |
-| `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
 
 ### `graft_adopt`
 
@@ -106,7 +106,7 @@ Register a directory that already exists — a git worktree of Root, a checkout 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `path` | string | yes | The directory to adopt; it stays where it is. |
-| `name` | string | no | Graft name (lowercase letters, digits and hyphens); defaults to the directory's own name. |
+| `name` | string | no | Graft name (lowercase letters, digits and hyphens); defaults to the directory's own name, made valid in the same way (a dot becomes a hyphen). |
 | `from` | string | no | The ref the directory's files came from. Defaults to the newest commit it shares with any ref but its own branch (a checkout), or Root's HEAD (no git of its own). |
 | `dry_run` | boolean | no | Report what adopting would do without recording anything or writing a `.git`. |
 
@@ -124,7 +124,7 @@ The absolute path of a graft's working tree, as JSON {name, path}. Run shell com
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
 
 ### `graft_doctor`
 
@@ -188,7 +188,7 @@ existing semantics: they compare against the recorded base.
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `name` | string | no | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `name` | string | no | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
 
 ### `graft_diff`
 
@@ -196,7 +196,7 @@ Show a graft's changes as a unified diff, or with stat: true as a diffstat (line
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
 | `stat` | boolean | no | Show a diffstat instead of the diff. |
 
 ### `graft_ref`
@@ -225,7 +225,7 @@ both sides; the pristine side's writes go to its disposable copy.
 | --- | --- | --- | --- |
 | `against` | string | no | The revision to run the command in beside it (default origin/HEAD). |
 | `command` | array of string | yes | Program and arguments, e.g. ["cargo", "test"]. |
-| `name` | string | yes | The graft whose failure you are asking about. Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `name` | string | yes | The graft whose failure you are asking about. Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
 
 ### `graft_run`
 
@@ -236,7 +236,7 @@ Run a command confined to a graft: it can only write inside the graft (and its p
 | `command` | array of string | yes | Program and arguments, e.g. ["cargo", "test"]. |
 | `cwd` | string | no | Run in this directory instead of the graft's root: a relative path is inside the graft, and a path that leaves the graft is refused. |
 | `dev_caches` | boolean | no | Also make toolchain caches writable: on macOS the per-user cache and temp directories (clang module cache, xcrun) and SwiftPM's caches; on Linux ~/.cache. Shared with other runs, so off by default. |
-| `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
 | `timeout_secs` | integer | no | Kill it after this many seconds (default 600). |
 | `write` | array of string | no | Absolute paths outside the graft to make writable for this run only, e.g. a tool's cache. |
 
@@ -247,7 +247,7 @@ Fork a virtual graft (backend fuse or nfs) in constant time: a new graft with th
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
 | `dst` | string | yes | The new graft's name. |
-| `src` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `src` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
 
 ### `graft_ring`
 
@@ -263,7 +263,7 @@ itself. Taking a ring leaves HEAD and the real index unchanged.
 | --- | --- | --- | --- |
 | `label` | string | no | The ring's label (default ring-<seq>). |
 | `list` | boolean | no | List the graft's rings instead. |
-| `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
 
 ### `graft_rewind`
 
@@ -271,7 +271,7 @@ Restore a graft's changes to a ring made with graft_ring (on a reflink graft: it
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
 | `ring` | string | yes | The ring's label, as graft_ring lists it. |
 
 ### `graft_radar`
@@ -295,7 +295,7 @@ it, so a materialize never drops commits it did not make. pass
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
 | `branch` | string | no | Create this branch in Root. |
 | `dir` | string | no | Write the files to this directory, which must not exist or be empty. |
 | `message` | string | no | The commit message for the branch's commit (default: chore: materialize graft <name>). |
@@ -366,7 +366,7 @@ Return a landed graft to live, moved onto the branch it landed on, so a review r
 
 | Parameter | Type | Required | Meaning |
 | --- | --- | --- | --- |
-| `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
 | `onto` | string | no | The branch to reopen onto (default: the branch it landed on). |
 
 ### `graft_prune`
@@ -378,7 +378,7 @@ Remove a graft. Refuses if work would be lost (code work_would_be_lost): changes
 | `confirm` | boolean | no | Required (true) with force. |
 | `dry_run` | boolean | no | Report what pruning would do, and the space it would free, without removing anything. Returns JSON {dry_run, would_prune, refused, freed_bytes, shared_bytes, grafts: [{name, decision, code?, reason?, freed_bytes?, shared_bytes?, discarded_files?, discarded_commits?, processes?, saved_on, left_in_place}]}. |
 | `force` | boolean | no | Discard that work, and any process working in the graft (the CLI also takes `--discard`). |
-| `name` | string | yes | Graft name: lowercase letters, digits and hyphens, at most 40 characters. |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
 
 ### `graft_forget`
 

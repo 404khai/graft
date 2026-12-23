@@ -1,6 +1,6 @@
 # On-disk format
 
-**Format version: 25** (metadata schema v13)
+**Format version: 26** (metadata schema v14)
 
 This file describes everything Graft persists. Any change to a structure
 below bumps the format version, adds a migration, and updates this file in
@@ -130,6 +130,7 @@ registered from keeps every file, and so do its `refs/graft/*` pins
 | 23 | Schema v12: `grafts.base_ref`, the ref a graft was based on, and `new.from` in `config.toml` (ADR 0073) | Schema v11 → v12 runs automatically on open; one nullable column added, so grafts from earlier formats simply have no recorded ref |
 | 24 | Adds `written-by` (UTF-8 text, the graft version that last opened the Root) to each Root's directory (ADR 0079) | None: additive; a Root without the file shows "no writing graft recorded" until the next command opens it, and older binaries ignore it |
 | 25 | Schema v13: ref grafts — `grafts.kind` (`graft` or `ref`), the revision it serves in `grafts.ref`, and the working-tree directories it overlays read-only in `grafts.overlays` (ADR 0081) | Schema v12 → v13 runs automatically on open; every existing graft becomes `kind = 'graft'`, and the two nullable columns are added |
+| 26 | Schema v14: `claims.scope` (`file` or `prefix`), so a claim on a directory covers every file under it, including files created later (ADR 0090) | Schema v13 → v14 runs automatically on open; every existing claim becomes `file`, which is what it already meant |
 
 ## `config.toml`
 
@@ -349,18 +350,21 @@ Primary key: `(graft_id, seq)`.
 
 ### `claims` (v10)
 
-`WITHOUT ROWID`. A graft's soft claim on a file or one symbol in it
-(ADR 0018). Only claims of `live` grafts count.
+`WITHOUT ROWID`. A graft's soft claim on a file, one symbol in it, or every
+file under a directory (ADR 0018, ADR 0090). Only claims of `live` grafts
+count.
 
 | Column | Type | Notes |
 | --- | --- | --- |
 | `graft_id` | TEXT | References `grafts`, `ON DELETE CASCADE` |
-| `path` | TEXT | Graft-relative path |
+| `path` | TEXT | Graft-relative path: the file, or the directory of a `prefix` claim |
 | `symbol` | TEXT | Qualified symbol as Radar names it, or `''` for the whole file |
+| `scope` | TEXT | `file` (the path itself, or one symbol in it) or `prefix` (every path at or under it, created later included); v14 |
 | `plan` | TEXT | The plan that created it (16 hex digits of blake3 over Root's HEAD and the task), or `NULL` |
 | `plan_order` | INTEGER | The node's position in that plan, or `NULL` |
 
-Primary key `(graft_id, path, symbol)`; index `claims_by_path`.
+Primary key `(graft_id, path, symbol)`; index `claims_by_path`. A `prefix`
+claim has no symbol, and covers files it does not name.
 
 ### `admissions` (v10)
 

@@ -150,6 +150,16 @@ fn new_validates_and_reserves_names() {
     s.run(&["new", "Auth"])
         .failure()
         .stderr(predicate::str::contains("invalid graft name \"Auth\""));
+    // A name that cannot work says which rule it broke and which name would
+    // work, derived from what was typed.
+    for command in ["new", "prune", "path"] {
+        s.run(&[command, "release-v0.1.0"])
+            .failure()
+            .stderr(predicate::str::contains(
+                "may only contain lowercase letters, digits and hyphens, and a dot becomes a \
+                 hyphen: try \"release-v0-1-0\"",
+            ));
+    }
     s.run(&["new", "auth"]).success();
     s.run(&["new", "auth"])
         .failure()
@@ -1438,6 +1448,21 @@ fn copy_warning_is_shown_once_per_root_unless_configured() {
     .unwrap();
     assert_eq!(json["reflinked"], 0, "{json}");
     assert!(json["copied"].as_u64().unwrap() > 0, "{json}");
+    // The copy is a figure of its own, before it is a count of what happened.
+    let copy = &json["copy"];
+    assert!(
+        copy["reason"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not support reflinks"),
+        "{json}"
+    );
+    assert_eq!(
+        copy["files"].as_u64(),
+        json["tree"]["files"].as_u64(),
+        "{json}"
+    );
+    assert!(copy["bytes"].as_u64().unwrap() > 0, "{json}");
 
     let config = s.home.path().join("config.toml");
     std::fs::write(&config, "[fs]\ncopy_warning = \"always\"\n").unwrap();

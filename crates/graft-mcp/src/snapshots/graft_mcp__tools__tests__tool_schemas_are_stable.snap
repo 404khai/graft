@@ -53,7 +53,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
           "type": "string"
         },
         "name": {
-          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
           "type": "string"
         }
       },
@@ -92,7 +92,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "additionalProperties": false,
       "properties": {
         "name": {
-          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
           "type": "string"
         }
       },
@@ -217,7 +217,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "additionalProperties": false,
       "properties": {
         "name": {
-          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
           "type": "string"
         }
       },
@@ -235,7 +235,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "additionalProperties": false,
       "properties": {
         "name": {
-          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
           "type": "string"
         },
         "stat": {
@@ -299,7 +299,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
           "type": "array"
         },
         "name": {
-          "description": "The graft whose failure you are asking about. Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "description": "The graft whose failure you are asking about. Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
           "type": "string"
         }
       },
@@ -338,7 +338,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
           "type": "boolean"
         },
         "name": {
-          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
           "type": "string"
         },
         "timeout_secs": {
@@ -378,7 +378,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
           "type": "string"
         },
         "src": {
-          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
           "type": "string"
         }
       },
@@ -409,7 +409,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
           "type": "boolean"
         },
         "name": {
-          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
           "type": "string"
         }
       },
@@ -431,7 +431,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "additionalProperties": false,
       "properties": {
         "name": {
-          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
           "type": "string"
         },
         "ring": {
@@ -519,7 +519,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
           "type": "string"
         },
         "name": {
-          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
           "type": "string"
         },
         "no_graft_trailer": {
@@ -568,7 +568,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
           "type": "string"
         },
         "name": {
-          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters. Defaults to the directory's own name.",
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. Defaults to the directory's own name.",
           "type": "string"
         },
         "path": {
@@ -594,7 +594,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "additionalProperties": false,
       "properties": {
         "name": {
-          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
           "type": "string"
         },
         "onto": {
@@ -791,7 +791,7 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
           "type": "boolean"
         },
         "name": {
-          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
           "type": "string"
         }
       },

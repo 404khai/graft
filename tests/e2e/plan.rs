@@ -213,3 +213,62 @@ fn a_later_node_is_queued_behind_an_earlier_one() {
     ]);
     f.ok(&["claim", "users", "billing/tax.py::rate"]);
 }
+
+/// A claim on a directory covers every file under it, including files that
+/// do not exist yet; a claim on a file never covers a sibling (ADR 0090).
+#[test]
+fn a_claim_covers_what_it_names() {
+    let f = Fixture::new();
+    f.ok(&["new", "holder", "--backend", "reflink"]);
+    f.ok(&["new", "other", "--backend", "reflink"]);
+
+    // A path that is a directory in the graft's base is a prefix claim
+    // whether or not it is written with a slash, and says so.
+    let claimed = f.ok(&["claim", "holder", "billing"]);
+    assert!(
+        claimed.contains("claimed  billing/  (every file under it, including files made later)"),
+        "{claimed}"
+    );
+    // A file claim stays a file claim.
+    let file = f.ok(&["claim", "holder", "app/types.py"]);
+    assert_eq!(file, "claimed  app/types.py\n", "{file}");
+
+    let claims = f.ok(&["claims"]);
+    assert!(
+        claims.contains("holder               billing/  (every file under it)"),
+        "{claims}"
+    );
+    assert!(
+        claims.contains("holder               app/types.py\n"),
+        "{claims}"
+    );
+
+    // A directory claim has no symbols to narrow to.
+    let refused = f.fails(&["claim", "holder", "billing::rate"]);
+    assert!(
+        refused.contains("billing is a directory: a claim on it covers every symbol"),
+        "{refused}"
+    );
+
+    // Another graft cannot take a path under it, nor claim a directory that
+    // holds a claim.
+    let under = f.fails(&["claim", "other", "billing/new.py"]);
+    assert!(
+        under.contains("rejected: billing/ is claimed by graft holder"),
+        "{under}"
+    );
+    let over = f.fails(&["claim", "other", "app"]);
+    assert!(
+        over.contains("rejected: app/ would cover app/types.py, which graft holder claims"),
+        "{over}"
+    );
+
+    // Claiming the directory again (as a file claim would have been) keeps
+    // the stronger claim rather than quietly weakening it.
+    f.ok(&["claim", "holder", "billing"]);
+    let claims = f.ok(&["claims"]);
+    assert!(
+        claims.contains("holder               billing/  (every file under it)"),
+        "{claims}"
+    );
+}

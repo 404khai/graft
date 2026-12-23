@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use graft_core::GraftId;
+use graft_core::{ClaimScope, GraftId};
 use graft_fs::Admission;
 use graft_root::Repo;
 use graft_store::ClaimRow;
@@ -89,9 +89,11 @@ impl ClaimsAdmission {
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("no graft {graft}"))
         })?;
+        // Nothing another graft claims here or above here: no need to read
+        // the file and compare symbols.
         if claims
             .iter()
-            .filter(|c| c.path == shown)
+            .filter(|c| covers(c, &shown))
             .all(|c| c.graft_id == graft)
         {
             return Ok(Ok(()));
@@ -103,10 +105,12 @@ impl ClaimsAdmission {
             .read_file_at(&record.base_commit, &rel)
             .map_err(|e| e.to_string())?;
         let new = std::fs::read(contents).map_err(|e| e.to_string())?;
-        if new.is_empty() {
+        if new.is_empty() && old.is_some() {
             // `open(O_TRUNC)` then `write`: the emptied file can be journaled
             // before its new contents arrive (NFS). Those are checked when
-            // they are journaled.
+            // they are journaled. A file that did not exist has nothing to
+            // wait for, so a claim on its path is answered now: a directory
+            // claim covers the files created under it (ADR 0090).
             return Ok(Ok(()));
         }
         let changed = graft_radar::symbols::changed_symbols(&rel, old.as_deref(), Some(&new));
@@ -116,6 +120,7 @@ impl ClaimsAdmission {
                 graft: c.graft,
                 path: PathBuf::from(c.path),
                 symbol: c.symbol,
+                scope: c.scope,
                 plan: c.plan,
             })
             .collect();
@@ -140,6 +145,15 @@ impl ClaimsAdmission {
                 .map_err(|e| e.to_string())
         })?;
         Ok(Err(text))
+    }
+}
+
+/// Whether claim `c` covers the written path `path`, component by
+/// component: the file itself, or any file under a claimed directory.
+fn covers(c: &ClaimRow, path: &str) -> bool {
+    match c.scope {
+        ClaimScope::File => c.path == path,
+        ClaimScope::Prefix => Path::new(path).starts_with(Path::new(&c.path)),
     }
 }
 

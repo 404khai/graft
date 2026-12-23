@@ -46,7 +46,8 @@ fn tool(
     Tool::new(name, description, object(schema)).with_annotations(annotations)
 }
 
-const NAME: &str = "Graft name: lowercase letters, digits and hyphens, at most 40 characters.";
+const NAME: &str = "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), \
+                    at most 40 characters.";
 
 /// Every tool, in a fixed order.
 #[must_use]

@@ -678,6 +678,17 @@ impl GraftView {
             return Err(Errno::EEXIST);
         }
         let s = self.new_staged(&mut w, &path, mode, None)?;
+        // A file that does not exist yet is still a path a claim can cover
+        // (ADR 0090): refusing here keeps a claimed directory from gaining
+        // an empty placeholder from a graft that may not write there.
+        if let Some(admission) = &self.admission
+            && let Err(why) = admission.admit(w.graft, &path, &s.work)
+        {
+            tracing::warn!(path = %String::from_utf8_lossy(&path), why, "create refused");
+            w.unstage(s.id);
+            let _ = std::fs::remove_file(&s.work);
+            return Err(Errno::EACCES);
+        }
         let blobs = self.blobs.as_ref().ok_or(Errno::EIO)?;
         let created = blobs
             .put_bytes(b"")
