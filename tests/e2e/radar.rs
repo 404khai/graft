@@ -902,7 +902,9 @@ impl TwoRoots {
         let home = tempfile::tempdir().unwrap();
         let repo = git_repo();
         let elsewhere = tempfile::tempdir().unwrap();
-        let worktree = elsewhere.path().join("wt");
+        // Canonical, so macOS's /private/var and /var do not read as two
+        // paths: the record keeps the path the Root was registered from.
+        let worktree = elsewhere.path().canonicalize().unwrap().join("wt");
         git(
             repo.path(),
             &[
@@ -984,11 +986,6 @@ fn radar_names_the_other_root_of_this_repository_it_did_not_search() {
         "{text}"
     );
 
-    assert!(
-        t.worktree.starts_with(t.elsewhere.path()),
-        "{}",
-        t.worktree.display()
-    );
     let v = t.json(&["radar", "--json"]);
     assert_eq!(v["overlaps"].as_array().unwrap().len(), 0, "{v}");
     assert_eq!(v["second_roots"][0]["root"], t.other, "{v}");
