@@ -156,6 +156,30 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
   },
   {
     "annotations": {
+      "readOnlyHint": true,
+      "title": "Find the ports grafts listen on"
+    },
+    "description": "The TCP ports graft processes listen on and the graft each belongs to, as JSON {scanner, listening, unattributed, grafts: [{name, path, reserved_ports, ports: [{port, pid, command}]}], outside: [{port, pid, command}]}: ask it before starting a dev server, or when three of them have fallen back to neighbouring ports. A graft's reserved_ports are the ones its blueprint declares; unattributed is null when the reading cannot tell. With free: true, instead one port that no process is listening on and no live graft has reserved, for PORT=$(...); from is where it starts looking (default 5173). A free port is a reading of this moment, not a reservation: another process may bind it first.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "free": {
+          "description": "Name one free port instead of listing what listens.",
+          "type": "boolean"
+        },
+        "from": {
+          "description": "The first port free: true considers (default 5173, vite's).",
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "name": "graft_ports"
+  },
+  {
+    "annotations": {
       "destructiveHint": false,
       "idempotentHint": true,
       "readOnlyHint": false,
@@ -225,6 +249,67 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "type": "object"
     },
     "name": "graft_diff"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "readOnlyHint": false,
+      "title": "Serve a revision read-only"
+    },
+    "description": "Serve a revision as a read-only ref graft: the commit rev resolves to, as a second tree beside a workspace, sharing Root's object store and the layer cache. It is what a baseline is - writes inside it are refused, so what you read is that revision exactly. Keyed by the resolved commit, so the same revision gives the same name and path every time, and a ref that has moved gives a new ref graft. Returns JSON {ref, base, name, path, created, backend, read_only, state, layers: [{path, status, key}], overlays}. Needs a virtual filesystem (fuse on Linux, nfs on macOS). Read it with graft_diff, or run the same command in both trees with graft_compare.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "clone_ignored": {
+          "description": "Git-ignored directories of Root's working tree to serve read-only too, without copying them, e.g. [\"web/node_modules\"], so the revision's tests can run. A matching layer is skipped.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "rev": {
+          "description": "The revision to serve: a branch, tag or commit as the repository names it (origin/main, v0.3.0, a sha). Defaults to origin/HEAD.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "graft_ref"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "readOnlyHint": false,
+      "title": "Ask whose failure it is"
+    },
+    "description": "Run the same command in a graft and in a read-only ref graft of a pristine base, and say whose failure it is. Returns JSON {verdict, graft: {path, exit_code, signature, duration_ms}, ref: {ref, base, name, read_only, disposable, path, exit_code, signature, duration_ms}, only_graft, only_ref, normalised}: verdict is both_pass, pre_existing (both fail identically, so not the graft's), yours (only the graft fails), fixed (only the ref side fails) or different (both fail, on different failures); signature is the failures each side named after normalisation, and only_graft and only_ref are the ones only one side named; normalised says what was normalised away (timings, absolute paths, hex addresses, dates and test line numbers), so a difference in what the command printed is reported, not smoothed over. The verdict is the answer: yours and different are successful calls, not tool errors. against names the revision to compare with (default origin/HEAD) and its ref graft is created if it is not there; the pristine side runs in a disposable writable copy of it, removed when the call ends. Needs a virtual filesystem. The command is an argument list, not a shell line (as with graft_run), runs twice confined to its tree, so expect about twice one run; the call is killed after 30 minutes.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "against": {
+          "description": "The revision to run the command in beside it (default origin/HEAD).",
+          "type": "string"
+        },
+        "command": {
+          "description": "Program and arguments, e.g. [\"cargo\", \"test\"].",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "name": {
+          "description": "The graft whose failure you are asking about. Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "command"
+      ],
+      "type": "object"
+    },
+    "name": "graft_compare"
   },
   {
     "annotations": {
@@ -399,6 +484,75 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
     "annotations": {
       "destructiveHint": false,
       "readOnlyHint": false,
+      "title": "Write a graft out as files"
+    },
+    "description": "Write a graft's files out as a branch in Root or a plain directory, for pull requests and tools that cannot work on a graft directly. The graft stays live and nothing is moved. Returns JSON {graft, dir, branch, commit, appended, up_to_date, dry_run, pushed, landing: {paths, added, modified, deleted, changes: [{path, status}]}} ({graft, dir} for dir). branch is created as one commit on the graft's base (or on parent); append adds a commit to the branch an earlier materialize made instead, and nothing is committed when it already has the files. push names a remote of Root to push the branch to, and needs confirm: true. dry_run reports the paths the landing would write, and writes nothing: no objects, no branch, no push.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "append": {
+          "description": "Add a commit to the branch if it exists (as an earlier materialize made it): its parent is the branch's tip. Nothing is committed if it already has the files.",
+          "type": "boolean"
+        },
+        "author": {
+          "description": "The commit's author, as \"Name <email>\" (default: from git config).",
+          "type": "string"
+        },
+        "branch": {
+          "description": "Create this branch in Root.",
+          "type": "string"
+        },
+        "confirm": {
+          "description": "Required (true) with push.",
+          "type": "boolean"
+        },
+        "dir": {
+          "description": "Write the files to this directory, which must not exist or be empty.",
+          "type": "string"
+        },
+        "dry_run": {
+          "description": "Report the paths the landing would write, and write nothing.",
+          "type": "boolean"
+        },
+        "message": {
+          "description": "The commit message for the branch's commit (default: chore: materialize graft <name>).",
+          "type": "string"
+        },
+        "name": {
+          "description": "Graft name: lowercase letters, digits and hyphens, at most 40 characters.",
+          "type": "string"
+        },
+        "no_graft_trailer": {
+          "description": "Leave out the Graft: <name> <id> trailer.",
+          "type": "boolean"
+        },
+        "parent": {
+          "description": "Commit onto this branch or commit of Root instead of the graft's base. The commit's files are still the graft's.",
+          "type": "string"
+        },
+        "push": {
+          "description": "Then push the branch to this remote of Root, e.g. origin. Needs confirm: true.",
+          "type": "string"
+        },
+        "trailer": {
+          "description": "A trailer to add to the message, e.g. \"Co-Authored-By: A <a@b.c>\".",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "graft_materialize"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "readOnlyHint": false,
       "title": "Adopt an existing directory"
     },
     "description": "Register a directory that already exists — a git worktree of Root, a checkout made by hand, an agent's scratch copy — as a graft, so graft_status, graft_diff, graft_radar, graft_rebase and graft_integrate work on it where it is. A directory with no repository of its own gets one written into it (a .git directory sharing Root's object store); its files are never moved or rewritten. Refused when the directory is Root, is inside Root or another graft, nests with a live graft's directory, or is a repository unrelated to Root (its commits could not land). Returns JSON {name, path, base, branch, changed, attached_git}.",
@@ -520,6 +674,64 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "type": "object"
     },
     "name": "graft_integrate"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "readOnlyHint": false,
+      "title": "Land grafts: integrate, commit, push"
+    },
+    "description": "Land grafts in one step, the way a crew ends a round: integrate them onto the branch Root has checked out, commit what the landing wrote in Root (path-limited to it, so another thread's staged work stays out of the commit), and push it to the branch's upstream. onto must be that checked-out branch, else the call is refused (not_checked_out). Every check graft_integrate makes applies unchanged: structural merge, the [integrate] test gate, and the rules for Root's checkout and its uncommitted changes. Requires confirm: true unless dry_run. Returns JSON {branch, target_source, upstream, code, commit, committed, landing: {paths, added, modified, deleted, changes: [{path, status}]}, pushed, results, steps}: target_source is onto, integrate_branch or root_head and says what chose the branch, steps narrates integrate, commit and push in order, pushed is false when the push did not reach the upstream (the commit stays in Root and the remote is untouched), and code is landed, already_landed, landed_rewritten, nothing_to_land, landing_failed, push_rejected or push_failed. A failure is a tool error carrying the failing step's code (root_not_clean, root_dirty_overlap, conflict, gate_failed, push_rejected, ...), a hint naming the argument that gets past it, and the same JSON in output. Land without pushing with no_push: true.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "allow_dirty": {
+          "description": "Let Root keep other uncommitted work through the landing, as long as it is not a file being landed.",
+          "type": "boolean"
+        },
+        "confirm": {
+          "description": "Required (true) to land anything.",
+          "type": "boolean"
+        },
+        "dry_run": {
+          "description": "Do every step but the landing, the commit and the push.",
+          "type": "boolean"
+        },
+        "message": {
+          "description": "The commit message, when the landing needs a commit in Root (default: chore: integrate graft <name>).",
+          "type": "string"
+        },
+        "names": {
+          "description": "Grafts, in order.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "no_push": {
+          "description": "Land without pushing.",
+          "type": "boolean"
+        },
+        "onto": {
+          "description": "The branch to land on: it must be the branch Root has checked out. Defaults to [integrate] branch in graft.toml, then that branch.",
+          "type": "string"
+        },
+        "prune": {
+          "description": "Prune each graft once it has landed, instead of marking it integrated.",
+          "type": "boolean"
+        },
+        "squash": {
+          "description": "Squash each graft into one commit instead of keeping its history.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "names"
+      ],
+      "type": "object"
+    },
+    "name": "graft_land"
   },
   {
     "annotations": {

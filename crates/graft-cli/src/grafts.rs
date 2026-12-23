@@ -521,8 +521,11 @@ pub(crate) fn ensure_writable(record: &GraftRecord, what: &str) -> anyhow::Resul
             record.base_commit.short(12)
         ),
         Some(
-            "write in a workspace (`graft new <name>`), or run the same command in both trees with `graft compare <name> -- <command>`"
-                .to_owned(),
+            crate::agent::suggest(
+                "write in a workspace (`graft new <name>`), or run the same command in both trees with `graft compare <name> -- <command>`",
+                "write in a workspace (graft_new), or ask whether the failure is the revision's with graft_compare",
+            )
+            .to_owned(),
         ),
     ))
 }

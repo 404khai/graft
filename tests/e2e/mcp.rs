@@ -257,17 +257,22 @@ fn an_agent_runs_the_whole_cycle_over_mcp() {
             "graft_doctor",
             "graft_fsck",
             "graft_stats",
+            "graft_ports",
             "graft_telemetry",
             "graft_status",
             "graft_diff",
+            "graft_ref",
+            "graft_compare",
             "graft_run",
             "graft_bud",
             "graft_ring",
             "graft_rewind",
             "graft_radar",
+            "graft_materialize",
             "graft_adopt",
             "graft_reopen",
             "graft_integrate",
+            "graft_land",
             "graft_plan",
             "graft_prune",
             "graft_forget"
@@ -1030,4 +1035,358 @@ fn graft_prune_refuses_while_a_process_works_in_the_graft() {
     let _ = holder.kill();
     let _ = holder.wait();
     c.ok("graft_prune", json!({"name": "busy"}));
+}
+
+/// `git` in `dir`, returning its trimmed stdout.
+fn git_out(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim_end().to_owned()
+}
+
+/// A Root with a bare `origin` its `main` tracks, as `graft land` needs.
+fn root_with_origin() -> (tempfile::TempDir, tempfile::TempDir, tempfile::TempDir) {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let remote = tempfile::tempdir().unwrap();
+    git(remote.path(), &["init", "-q", "--bare", "-b", "main", "."]);
+    git(repo.path(), &["config", "user.name", "Graft Test"]);
+    git(repo.path(), &["config", "user.email", "test@graft.invalid"]);
+    git(
+        repo.path(),
+        &[
+            "remote",
+            "add",
+            "origin",
+            &remote.path().display().to_string(),
+        ],
+    );
+    git(repo.path(), &["push", "-q", "-u", "origin", "main"]);
+    (home, repo, remote)
+}
+
+/// Another commit pushed to `origin/main` by someone else.
+fn advance_remote(remote: &Path) {
+    let other = tempfile::tempdir().unwrap();
+    let url = remote.display().to_string();
+    git(other.path(), &["clone", "-q", &url, "."]);
+    git(other.path(), &["config", "user.name", "Other"]);
+    git(
+        other.path(),
+        &["config", "user.email", "other@example.invalid"],
+    );
+    std::fs::write(other.path().join("theirs.txt"), "theirs\n").unwrap();
+    git(other.path(), &["add", "theirs.txt"]);
+    git(other.path(), &["commit", "-qm", "theirs"]);
+    git(other.path(), &["push", "-q", "origin", "main"]);
+}
+
+/// `graft_ports` lists what listens and names a free port.
+#[test]
+fn ports_over_mcp() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let mut c = Client::start(home.path(), repo.path());
+    c.ok("graft_init", json!({}));
+    let listed: Value = serde_json::from_str(&c.ok("graft_ports", json!({}))).unwrap();
+    assert!(listed["scanner"].is_string(), "{listed}");
+    assert!(listed["listening"].is_u64(), "{listed}");
+    assert_eq!(listed["grafts"], json!([]), "{listed}");
+
+    let free: Value =
+        serde_json::from_str(&c.ok("graft_ports", json!({"free": true, "from": 60000}))).unwrap();
+    assert!(free["port"].as_u64().unwrap() >= 60000, "{free}");
+    assert_eq!(free["from"], 60000);
+
+    // from says where free starts, so it is refused without free.
+    let e = error_of(&mut c, "graft_ports", json!({"from": 3000}));
+    assert_eq!(e["code"], "invalid_arguments", "{e}");
+    assert!(e["message"].as_str().unwrap().contains("free: true"), "{e}");
+}
+
+/// `graft_materialize` writes a branch and a directory, commits nothing
+/// twice, and needs `confirm` to push.
+#[test]
+fn materialize_over_mcp() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let r = repo.path();
+    git(r, &["config", "user.name", "Graft Test"]);
+    git(r, &["config", "user.email", "test@graft.invalid"]);
+    let mut c = Client::start(home.path(), r);
+    c.ok("graft_init", json!({}));
+    c.ok("graft_new", json!({"name": "ship", "backend": "reflink"}));
+    c.ok(
+        "graft_run",
+        json!({"name": "ship", "command": ["sh", "-c", "echo shipped > shipped.txt"]}),
+    );
+
+    // Pushing publishes a branch, so it needs the confirmation.
+    let e = error_of(
+        &mut c,
+        "graft_materialize",
+        json!({"name": "ship", "branch": "pr/ship", "push": "origin"}),
+    );
+    assert_eq!(e["code"], "confirm_required", "{e}");
+    assert!(
+        !git_out(r, &["branch", "--list", "pr/ship"]).contains("pr/ship"),
+        "a refused materialize created the branch"
+    );
+
+    let made: Value = serde_json::from_str(&c.ok(
+        "graft_materialize",
+        json!({"name": "ship", "branch": "pr/ship", "message": "feat: ship it"}),
+    ))
+    .unwrap();
+    assert_eq!(made["graft"], "ship", "{made}");
+    assert_eq!(made["branch"], "pr/ship", "{made}");
+    assert_eq!(made["up_to_date"], false, "{made}");
+    let commit = made["commit"].as_str().unwrap();
+    assert_eq!(git_out(r, &["rev-parse", "pr/ship"]), commit);
+    assert_eq!(git_out(r, &["show", "pr/ship:shipped.txt"]), "shipped");
+    assert_eq!(
+        git_out(r, &["log", "-1", "--format=%s", "pr/ship"]),
+        "feat: ship it"
+    );
+
+    // Appending when the branch has the files already commits nothing.
+    let again: Value = serde_json::from_str(&c.ok(
+        "graft_materialize",
+        json!({"name": "ship", "branch": "pr/ship", "append": true}),
+    ))
+    .unwrap();
+    assert_eq!(again["up_to_date"], true, "{again}");
+    assert_eq!(git_out(r, &["rev-parse", "pr/ship"]), commit);
+
+    // A plain directory, outside Root, for a tool that cannot use a graft.
+    let dir = home.path().join("out");
+    let written: Value = serde_json::from_str(&c.ok(
+        "graft_materialize",
+        json!({"name": "ship", "dir": dir.display().to_string()}),
+    ))
+    .unwrap();
+    assert_eq!(written["dir"], dir.display().to_string(), "{written}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("shipped.txt")).unwrap(),
+        "shipped\n"
+    );
+
+    // A dry run names the paths and writes neither objects nor a branch.
+    let dry: Value = serde_json::from_str(&c.ok(
+        "graft_materialize",
+        json!({"name": "ship", "branch": "pr/dry", "dry_run": true}),
+    ))
+    .unwrap();
+    assert_eq!(dry["dry_run"], true, "{dry}");
+    assert_eq!(dry["pushed"], false, "{dry}");
+    assert_eq!(git_out(r, &["branch", "--list", "pr/dry"]), "");
+}
+
+/// `graft_land` integrates, commits and pushes; a dirty Root is refused
+/// with its own code and an MCP hint, and nothing is pushed.
+#[test]
+fn land_over_mcp_refuses_a_dirty_root_then_pushes() {
+    let (home, repo, remote) = root_with_origin();
+    let r = repo.path();
+    let mut c = Client::start(home.path(), r);
+    c.ok("graft_init", json!({}));
+    c.ok("graft_new", json!({"name": "grip", "backend": "reflink"}));
+    c.ok(
+        "graft_run",
+        json!({"name": "grip", "command": ["sh", "-c", "echo grip > grip.txt"]}),
+    );
+    let before = git_out(r, &["rev-parse", "HEAD"]);
+
+    std::fs::write(r.join("README.md"), "dirty\n").unwrap();
+    let e = error_of(
+        &mut c,
+        "graft_land",
+        json!({"names": ["grip"], "confirm": true}),
+    );
+    assert_eq!(e["code"], "root_not_clean", "{e}");
+    let hint = e["hint"].as_str().unwrap();
+    assert!(hint.contains("allow_dirty: true"), "{e}");
+    assert!(!hint.contains("--allow-dirty"), "{e}");
+    assert!(
+        e["output"].as_str().unwrap().contains("\"pushed\":false"),
+        "{e}"
+    );
+    assert_eq!(git_out(r, &["rev-parse", "HEAD"]), before);
+    assert_eq!(git_out(remote.path(), &["rev-parse", "main"]), before);
+
+    // Without confirm it refuses before anything runs.
+    git(r, &["checkout", "--", "README.md"]);
+    let e = error_of(&mut c, "graft_land", json!({"names": ["grip"]}));
+    assert_eq!(e["code"], "confirm_required", "{e}");
+
+    let landed: Value =
+        serde_json::from_str(&c.ok("graft_land", json!({"names": ["grip"], "confirm": true})))
+            .unwrap();
+    assert_eq!(landed["code"], "landed", "{landed}");
+    assert_eq!(landed["branch"], "main", "{landed}");
+    assert_eq!(landed["target_source"], "root_head", "{landed}");
+    assert_eq!(landed["pushed"], true, "{landed}");
+    let head = git_out(r, &["rev-parse", "HEAD"]);
+    assert_eq!(landed["commit"], head, "{landed}");
+    assert_eq!(git_out(remote.path(), &["rev-parse", "main"]), head);
+    assert_eq!(git_out(r, &["show", "main:grip.txt"]), "grip");
+}
+
+/// A rejected push leaves the remote untouched: the commit stays in Root
+/// and the call says why.
+#[test]
+fn land_over_mcp_pushes_nothing_when_the_push_is_rejected() {
+    let (home, repo, remote) = root_with_origin();
+    let r = repo.path();
+    let mut c = Client::start(home.path(), r);
+    c.ok("graft_init", json!({}));
+    c.ok("graft_new", json!({"name": "late", "backend": "reflink"}));
+    c.ok(
+        "graft_run",
+        json!({"name": "late", "command": ["sh", "-c", "echo late > late.txt"]}),
+    );
+    let base = git_out(r, &["rev-parse", "HEAD"]);
+    advance_remote(remote.path());
+    let theirs = git_out(remote.path(), &["rev-parse", "main"]);
+    assert_ne!(theirs, base);
+
+    let e = error_of(
+        &mut c,
+        "graft_land",
+        json!({"names": ["late"], "confirm": true}),
+    );
+    assert_eq!(e["code"], "push_rejected", "{e}");
+    assert!(
+        e["hint"]
+            .as_str()
+            .unwrap()
+            .contains("call graft_land again"),
+        "{e}"
+    );
+    assert_eq!(
+        git_out(remote.path(), &["rev-parse", "main"]),
+        theirs,
+        "a rejected push changed the remote"
+    );
+    assert!(
+        e["output"].as_str().unwrap().contains("\"pushed\":false"),
+        "{e}"
+    );
+    // The landing is committed in Root's checkout and safe, with nothing
+    // else left uncommitted.
+    assert_ne!(git_out(r, &["rev-parse", "main"]), base);
+    assert_eq!(git_out(r, &["show", "HEAD:late.txt"]), "late");
+    assert_eq!(crate::porcelain(r), "");
+}
+
+/// `graft_ref` serves a read-only baseline and `graft_compare` answers
+/// whose a failure is; both need a virtual filesystem.
+#[cfg(any(
+    all(feature = "fuse-tests", target_os = "linux"),
+    all(feature = "nfs-tests", target_os = "macos")
+))]
+#[test]
+fn ref_and_compare_over_mcp() {
+    let (var, backend) = if cfg!(target_os = "linux") {
+        ("GRAFT_TEST_FUSE", "fuse")
+    } else {
+        ("GRAFT_TEST_NFS", "nfs")
+    };
+    assert_eq!(std::env::var(var).as_deref(), Ok("1"), "needs {var}=1");
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let r = repo.path();
+    git(r, &["config", "user.name", "Graft Test"]);
+    git(r, &["config", "user.email", "test@graft.invalid"]);
+    std::fs::write(
+        r.join("check.sh"),
+        "#!/bin/sh\nif grep -q broken app.txt; then echo 'FAIL check.sh > app is broken'; exit 1; fi\necho ok\n",
+    )
+    .unwrap();
+    std::fs::write(r.join("app.txt"), "ok\n").unwrap();
+    git(r, &["add", "-A"]);
+    git(r, &["commit", "-qm", "check"]);
+    git(r, &["tag", "good"]);
+    let mut c = Client::start(home.path(), r);
+    c.ok("graft_init", json!({}));
+    c.ok("graft_new", json!({"name": "t", "backend": backend}));
+    c.ok(
+        "graft_run",
+        json!({"name": "t", "command": ["sh", "-c", "echo broken > app.txt"]}),
+    );
+
+    // The baseline: one ref graft per commit, read-only.
+    let first: Value = serde_json::from_str(&c.ok("graft_ref", json!({"rev": "good"}))).unwrap();
+    assert_eq!(first["ref"], "good", "{first}");
+    assert_eq!(first["created"], true, "{first}");
+    assert_eq!(first["read_only"], true, "{first}");
+    let path = std::path::PathBuf::from(first["path"].as_str().unwrap());
+    let second: Value = serde_json::from_str(&c.ok("graft_ref", json!({"rev": "good"}))).unwrap();
+    assert_eq!(second["created"], false, "{second}");
+    assert_eq!(second["name"], first["name"], "{second}");
+    assert_eq!(second["path"], first["path"], "{second}");
+    let refused = std::fs::write(path.join("app.txt"), "mine\n").unwrap_err();
+    assert!(
+        matches!(refused.raw_os_error(), Some(30 | 13)),
+        "{refused:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(path.join("app.txt")).unwrap(),
+        "ok\n"
+    );
+
+    // Only the graft fails, and that verdict is a successful call.
+    let cmp: Value = serde_json::from_str(&c.ok(
+        "graft_compare",
+        json!({"name": "t", "against": "good", "command": ["sh", "check.sh"]}),
+    ))
+    .unwrap();
+    assert_eq!(cmp["verdict"], "yours", "{cmp}");
+    assert_eq!(cmp["graft"]["exit_code"], 1, "{cmp}");
+    assert_eq!(cmp["ref"]["exit_code"], 0, "{cmp}");
+    assert_eq!(cmp["ref"]["read_only"], true, "{cmp}");
+    assert_eq!(cmp["only_graft"].as_array().unwrap().len(), 1, "{cmp}");
+    assert_eq!(cmp["only_ref"], json!([]), "{cmp}");
+    assert!(
+        cmp["normalised"].as_str().unwrap().contains("timing"),
+        "{cmp}"
+    );
+
+    // A revision that does not resolve is refused by name, with its code.
+    for (tool, args) in [
+        (
+            "graft_compare",
+            json!({"name": "t", "against": "no-such-branch", "command": ["true"]}),
+        ),
+        ("graft_ref", json!({"rev": "no-such-branch"})),
+    ] {
+        let e = error_of(&mut c, tool, args);
+        assert_eq!(e["code"], "bad_revision", "{tool}: {e}");
+        assert!(
+            e["message"].as_str().unwrap().contains("no-such-branch"),
+            "{e}"
+        );
+    }
+
+    c.ok(
+        "graft_prune",
+        json!({"name": "t", "force": true, "confirm": true}),
+    );
+    let stop = Command::new(env!("CARGO_BIN_EXE_graft"))
+        .args(["daemon", "stop"])
+        .current_dir(r)
+        .env("GRAFT_HOME", home.path())
+        .status()
+        .unwrap();
+    assert!(stop.success());
 }
