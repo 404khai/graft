@@ -118,6 +118,9 @@ pub(crate) struct ImportArgs {
     /// Take the files from this branch or commit of Root.
     #[arg(long, value_name = "REV")]
     branch: Option<String>,
+    /// Print JSON: `{graft, source, written, removed}`.
+    #[arg(long)]
+    json: bool,
 }
 
 /// A scratch checkout of `commit` under `$GRAFT_HOME`, removed on drop.
@@ -1000,14 +1003,22 @@ pub(crate) fn import(args: &ImportArgs, env: &Environment) -> anyhow::Result<Out
             }
         }
     }
+    let source_label = args.dir.as_ref().map_or_else(
+        || args.branch.clone().unwrap_or_default(),
+        |d| d.display().to_string(),
+    );
     let _ = writeln!(
         out.stdout,
-        "Imported {} into graft {name}: {written} written, {removed} removed",
-        args.dir.as_ref().map_or_else(
-            || args.branch.clone().unwrap_or_default(),
-            |d| d.display().to_string()
-        )
+        "Imported {source_label} into graft {name}: {written} written, {removed} removed"
     );
+    if args.json {
+        out.json = Some(serde_json::json!({
+            "graft": name.as_str(),
+            "source": source_label,
+            "written": written,
+            "removed": removed,
+        }));
+    }
     Ok(out)
 }
 

@@ -45,6 +45,10 @@ pub(crate) struct ClaimArgs {
     /// later; a directory named without the slash is read the same way).
     #[arg(required = true)]
     claims: Vec<String>,
+    /// Print JSON: `{graft, claims: [{path, symbol, scope, claimed,
+    /// refusal}], claimed, refused}`.
+    #[arg(long)]
+    json: bool,
 }
 
 /// The line a graft's owner needs at the end of a claim: how its work
@@ -59,6 +63,10 @@ pub(crate) struct ClaimsArgs {
     /// How many recent refused writes to show.
     #[arg(long, default_value_t = 10)]
     refused: u32,
+    /// Print JSON: `{claims: [{graft, path, symbol, scope, plan}],
+    /// refused: [{at, graft, path, verdict}]}`.
+    #[arg(long)]
+    json: bool,
 }
 
 /// Every file Radar can parse at `commit`, plus `go.mod`.
@@ -313,6 +321,7 @@ fn covers_held(claims: &[Claim], graft: &str, dir: &Path) -> Option<String> {
 }
 
 /// `graft claim`.
+#[allow(clippy::too_many_lines)] // each claim result, text and JSON, in one place
 pub(crate) fn claim(
     args: &ClaimArgs,
     env: &Environment,
@@ -331,6 +340,9 @@ pub(crate) fn claim(
     let mine = plan_of(&all, name.as_str());
     let mut out = Output::default();
     let mut ok = true;
+    let mut results = Vec::new();
+    let mut claimed = 0usize;
+    let mut refused_count = 0usize;
     for spec in &args.claims {
         let (raw, symbol) = match spec.split_once("::") {
             Some((p, s)) => (p, Some(s.to_owned())),
@@ -350,7 +362,7 @@ pub(crate) fn claim(
         };
         let claim = NewClaim {
             path: path.clone(),
-            symbol,
+            symbol: symbol.clone(),
             scope,
         };
         let refused = match scope {
@@ -370,13 +382,29 @@ pub(crate) fn claim(
         };
         if let Some(text) = refused {
             ok = false;
+            refused_count += 1;
             ctx.located
                 .store
                 .record_admission(name.as_str(), &path, &text)?;
+            results.push(serde_json::json!({
+                "path": path,
+                "symbol": symbol,
+                "scope": scope.as_str(),
+                "claimed": false,
+                "refusal": text,
+            }));
             let _ = writeln!(out.stdout, "{text}");
             continue;
         }
         ctx.located.store.add_claims(record.id, &[claim], None)?;
+        claimed += 1;
+        results.push(serde_json::json!({
+            "path": path,
+            "symbol": symbol,
+            "scope": scope.as_str(),
+            "claimed": true,
+            "refusal": serde_json::Value::Null,
+        }));
         let _ = writeln!(
             out.stdout,
             "claimed  {shown}{}",
@@ -385,6 +413,14 @@ pub(crate) fn claim(
                 ClaimScope::File => "",
             }
         );
+    }
+    if args.json {
+        out.json = Some(serde_json::json!({
+            "graft": name.as_str(),
+            "claims": results,
+            "claimed": claimed,
+            "refused": refused_count,
+        }));
     }
     let code = if ok {
         std::process::ExitCode::SUCCESS
@@ -399,10 +435,25 @@ pub(crate) fn claims(args: &ClaimsArgs, env: &Environment) -> anyhow::Result<Out
     let ctx = open(env)?;
     let mut s = String::new();
     let live = ctx.located.store.live_claims(None)?;
+    let live_json: Vec<serde_json::Value> = live
+        .iter()
+        .map(|c| {
+            serde_json::json!({
+                "graft": c.graft,
+                "path": c.path,
+                "symbol": c.symbol,
+                "scope": c.scope.as_str(),
+                "plan": c.plan.as_ref().map(|(p, o)| serde_json::json!({
+                    "id": p,
+                    "node": o + 1,
+                })),
+            })
+        })
+        .collect();
     if live.is_empty() {
         s.push_str("No live claims.\n");
     } else {
-        for c in live {
+        for c in &live {
             let what = match (&c.symbol, c.scope) {
                 (Some(sym), _) => format!("{}::{sym}", c.path),
                 (None, ClaimScope::Prefix) => {
@@ -412,17 +463,36 @@ pub(crate) fn claims(args: &ClaimsArgs, env: &Environment) -> anyhow::Result<Out
             };
             let plan = c
                 .plan
+                .as_ref()
                 .map(|(p, o)| format!("  (plan {p}, node {})", o + 1))
                 .unwrap_or_default();
             let _ = writeln!(s, "{:<20} {what}{plan}", c.graft);
         }
     }
     let refused = ctx.located.store.admissions(args.refused)?;
+    let refused_json: Vec<serde_json::Value> = refused
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "at": r.at.to_string(),
+                "graft": r.graft,
+                "path": r.path,
+                "verdict": r.verdict,
+            })
+        })
+        .collect();
     if !refused.is_empty() {
         s.push_str("\nRefused writes:\n");
-        for r in refused {
+        for r in &refused {
             let _ = writeln!(s, "{} {:<20} {}: {}", r.at, r.graft, r.path, r.verdict);
         }
     }
-    Ok(Output::stdout(s))
+    let mut out = Output::stdout(s);
+    if args.json {
+        out.json = Some(serde_json::json!({
+            "claims": live_json,
+            "refused": refused_json,
+        }));
+    }
+    Ok(out)
 }

@@ -505,9 +505,14 @@ pub(crate) struct TrustArgs {
     /// Revision whose graft.toml to approve. Defaults to Root's HEAD.
     #[arg(long, value_name = "REF")]
     from: Option<String>,
+    /// Print JSON: `{ref, base, approved: [...], already_approved:
+    /// [...], note}`.
+    #[arg(long)]
+    json: bool,
 }
 
 /// Approves the layer commands and sandbox write paths in `graft.toml`.
+#[allow(clippy::too_many_lines)] // one approval loop per kind of command, with its JSON
 pub(crate) fn trust(args: &TrustArgs, env: &Environment) -> anyhow::Result<Output> {
     let home = env.require_home()?;
     let mut located = graft_store::registry::locate(home, env.start())?;
@@ -515,10 +520,21 @@ pub(crate) fn trust(args: &TrustArgs, env: &Environment) -> anyhow::Result<Outpu
     let rev = args.from.as_deref().unwrap_or("HEAD");
     let base = located.repo.resolve_commit(rev)?;
     let Some(specs) = layers_at(&located.repo, &base)? else {
-        return Ok(Output::stdout(format!(
-            "No {BLUEPRINT_FILE} at {rev} ({}); nothing to approve.\n",
+        let note = format!(
+            "No {BLUEPRINT_FILE} at {rev} ({}); nothing to approve.",
             base.short(7)
-        )));
+        );
+        let mut out = Output::stdout(format!("{note}\n"));
+        if args.json {
+            out.json = Some(serde_json::json!({
+                "ref": rev,
+                "base": base.as_str(),
+                "approved": [],
+                "already_approved": [],
+                "note": note,
+            }));
+        }
+        return Ok(out);
     };
     let sandbox = crate::run::sandbox_at(&located.repo, &base)?;
     let has_blueprints = !crate::blueprints::blueprints_at(&located.repo, &base)?.is_empty();
@@ -532,63 +548,111 @@ pub(crate) fn trust(args: &TrustArgs, env: &Environment) -> anyhow::Result<Outpu
         && !has_radar
         && !has_integrate
     {
-        return Ok(Output::stdout(format!(
-            "{BLUEPRINT_FILE} at {rev} declares nothing to approve.\n"
-        )));
+        let note = format!("{BLUEPRINT_FILE} at {rev} declares nothing to approve.");
+        let mut out = Output::stdout(format!("{note}\n"));
+        if args.json {
+            out.json = Some(serde_json::json!({
+                "ref": rev,
+                "base": base.as_str(),
+                "approved": [],
+                "already_approved": [],
+                "note": note,
+            }));
+        }
+        return Ok(out);
     }
     let shell = crate::shell::for_graft(&located.repo, &base)?;
     let mut out = String::new();
+    let mut approved = Vec::new();
+    let mut already = Vec::new();
+    let approve = |store: &mut graft_store::Store,
+                   hash: CommandHash,
+                   what: String,
+                   out: &mut String,
+                   approved: &mut Vec<String>,
+                   already: &mut Vec<String>|
+     -> anyhow::Result<()> {
+        if store.is_trusted(&hash)? {
+            let _ = writeln!(out, "Already approved {what}");
+            already.push(what);
+        } else {
+            store.trust(&hash, &what)?;
+            let _ = writeln!(out, "Approved {what}");
+            approved.push(what);
+        }
+        Ok(())
+    };
     for spec in crate::blueprints::blueprints_at(&located.repo, &base)?.values() {
         for (hash, what) in crate::blueprints::approvals(spec, &shell) {
-            if located.store.is_trusted(&hash)? {
-                let _ = writeln!(out, "Already approved {what}");
-            } else {
-                located.store.trust(&hash, &what)?;
-                let _ = writeln!(out, "Approved {what}");
-            }
+            approve(
+                &mut located.store,
+                hash,
+                what,
+                &mut out,
+                &mut approved,
+                &mut already,
+            )?;
         }
     }
     for (hash, what) in crate::integrate::approvals_at(&located.repo, &base)? {
-        if located.store.is_trusted(&hash)? {
-            let _ = writeln!(out, "Already approved {what}");
-        } else {
-            located.store.trust(&hash, &what)?;
-            let _ = writeln!(out, "Approved {what}");
-        }
+        approve(
+            &mut located.store,
+            hash,
+            what,
+            &mut out,
+            &mut approved,
+            &mut already,
+        )?;
     }
     if let Some(test) =
         graft_blueprint::parse_radar(&text_at(&located.repo, &base)?, BLUEPRINT_FILE)?.test
     {
         let hash = crate::radar::approval_hash(&test);
         let what = format!("radar test `{test}`");
-        if located.store.is_trusted(&hash)? {
-            let _ = writeln!(out, "Already approved {what}");
-        } else {
-            located.store.trust(&hash, &what)?;
-            let _ = writeln!(out, "Approved {what}");
-        }
+        approve(
+            &mut located.store,
+            hash,
+            what,
+            &mut out,
+            &mut approved,
+            &mut already,
+        )?;
     }
     for path in &sandbox.write {
         let hash = graft_root::layer::sandbox_write_hash(path);
         let what = format!("sandbox write {path}");
-        if located.store.is_trusted(&hash)? {
-            let _ = writeln!(out, "Already approved {what}");
-        } else {
-            located.store.trust(&hash, &what)?;
-            let _ = writeln!(out, "Approved {what}");
-        }
+        approve(
+            &mut located.store,
+            hash,
+            what,
+            &mut out,
+            &mut approved,
+            &mut already,
+        )?;
     }
     for spec in &specs {
         let hash = hash_of(spec, &shell);
         let what = describe(spec, &shell);
-        if located.store.is_trusted(&hash)? {
-            let _ = writeln!(out, "Already approved {what}");
-        } else {
-            located.store.trust(&hash, &what)?;
-            let _ = writeln!(out, "Approved {what}");
-        }
+        approve(
+            &mut located.store,
+            hash,
+            what,
+            &mut out,
+            &mut approved,
+            &mut already,
+        )?;
     }
-    Ok(Output::stdout(out))
+    let mut output = Output::stdout(out);
+    if args.json {
+        output.json = Some(serde_json::json!({
+            "ref": rev,
+            "base": base.as_str(),
+            "approved": approved,
+            "already_approved": already,
+            "note": serde_json::Value::Null,
+        }));
+    }
+    Ok(output)
 }
 
 /// Arguments for `graft gc`.
@@ -597,6 +661,10 @@ pub(crate) struct GcArgs {
     /// Report what would be removed without removing it.
     #[arg(long)]
     dry_run: bool,
+    /// Print JSON: `{dry_run, removed_layers, freed_bytes, kept, busy,
+    /// blobs_removed, blobs_freed_bytes, trash_removed}`.
+    #[arg(long)]
+    json: bool,
 }
 
 /// Removes layers no graft references, and leftovers of interrupted builds.
@@ -676,7 +744,20 @@ pub(crate) fn gc(args: &GcArgs, env: &Environment) -> anyhow::Result<Output> {
     if trash > 0 {
         let _ = writeln!(out, "Removed {trash} pruned working tree(s).");
     }
-    Ok(Output::stdout(out))
+    let mut output = Output::stdout(out);
+    if args.json {
+        output.json = Some(serde_json::json!({
+            "dry_run": args.dry_run,
+            "removed_layers": removed,
+            "freed_bytes": freed,
+            "kept": kept,
+            "busy": busy,
+            "blobs_removed": blobs.map(|(count, _)| count),
+            "blobs_freed_bytes": blobs.map(|(_, bytes)| bytes),
+            "trash_removed": trash,
+        }));
+    }
+    Ok(output)
 }
 
 /// Deletes delta blobs no graft references. graftd does it under every

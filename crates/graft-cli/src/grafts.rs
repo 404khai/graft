@@ -3486,6 +3486,10 @@ fn prune_virtual(
 pub(crate) struct LogArgs {
     /// The graft's name.
     name: String,
+    /// Print JSON: `{graft, entries: [{seq, at, kind, path, ...}],
+    /// note}`.
+    #[arg(long)]
+    json: bool,
 }
 
 /// Prints a graft's op log, oldest first.
@@ -3505,36 +3509,87 @@ pub(crate) fn log(args: &LogArgs, env: &Environment) -> anyhow::Result<Output> {
         } else {
             "only virtual (fuse or nfs) grafts keep an op log"
         };
-        return Ok(Output::stdout(format!("graft {name}: {note}\n")));
+        let mut out = Output::stdout(format!("graft {name}: {note}\n"));
+        if args.json {
+            out.json = Some(serde_json::json!({
+                "graft": name.as_str(),
+                "entries": [],
+                "note": note,
+            }));
+        }
+        return Ok(out);
     }
     let show = |p: &[u8]| String::from_utf8_lossy(p).into_owned();
     let mut out = String::new();
+    let mut entries = Vec::new();
     for r in records {
+        let mut entry = serde_json::Map::new();
+        entry.insert("seq".to_owned(), serde_json::json!(r.seq));
+        entry.insert("at".to_owned(), serde_json::json!(r.at.to_string()));
+        entry.insert("kind".to_owned(), serde_json::json!(r.op.kind()));
+        if let Some(actor) = &r.actor {
+            entry.insert("actor".to_owned(), serde_json::json!(actor));
+        }
         let detail = match &r.op {
             Op::Write {
                 path, blob, mode, ..
             } => {
+                entry.insert("path".to_owned(), serde_json::json!(show(path)));
+                entry.insert("blob".to_owned(), serde_json::json!(blob.to_string()));
+                entry.insert("mode".to_owned(), serde_json::json!(mode));
                 format!("{} ({}, {mode:o})", show(path), &blob.to_string()[..12])
             }
-            Op::Rename { from, to } => format!("{} -> {}", show(from), show(to)),
-            Op::Symlink { path, target } => format!("{} -> {}", show(path), show(target)),
+            Op::Rename { from, to } => {
+                entry.insert("from".to_owned(), serde_json::json!(show(from)));
+                entry.insert("to".to_owned(), serde_json::json!(show(to)));
+                format!("{} -> {}", show(from), show(to))
+            }
+            Op::Symlink { path, target } => {
+                entry.insert("path".to_owned(), serde_json::json!(show(path)));
+                entry.insert("target".to_owned(), serde_json::json!(show(target)));
+                format!("{} -> {}", show(path), show(target))
+            }
             Op::Mkdir { path, mode } | Op::Chmod { path, mode } => {
+                entry.insert("path".to_owned(), serde_json::json!(show(path)));
+                entry.insert("mode".to_owned(), serde_json::json!(mode));
                 format!("{} ({mode:o})", show(path))
             }
-            Op::Touch { path, mtime } => format!("{} (mtime {mtime})", show(path)),
-            Op::Unlink { path } | Op::Rmdir { path } => show(path),
-            Op::Rewind { to } => format!("to op {to}"),
-            Op::Rebase { base } => format!("onto {}", &base[..base.len().min(12)]),
+            Op::Touch { path, mtime } => {
+                entry.insert("path".to_owned(), serde_json::json!(show(path)));
+                entry.insert("mtime".to_owned(), serde_json::json!(mtime));
+                format!("{} (mtime {mtime})", show(path))
+            }
+            Op::Unlink { path } | Op::Rmdir { path } => {
+                entry.insert("path".to_owned(), serde_json::json!(show(path)));
+                show(path)
+            }
+            Op::Rewind { to } => {
+                entry.insert("to".to_owned(), serde_json::json!(to));
+                format!("to op {to}")
+            }
+            Op::Rebase { base } => {
+                entry.insert("base".to_owned(), serde_json::json!(base));
+                format!("onto {}", &base[..base.len().min(12)])
+            }
         };
+        entries.push(serde_json::Value::Object(entry));
         let _ = write!(out, "{:>6}  {}  {:<8}  {detail}", r.seq, r.at, r.op.kind());
         if let Some(actor) = &r.actor {
             let _ = write!(out, "  [{actor}]");
         }
         out.push('\n');
     }
-    Ok(Output {
+    let mut output = Output {
         stdout: out,
         warnings,
         ..Output::default()
-    })
+    };
+    if args.json {
+        output.json = Some(serde_json::json!({
+            "graft": name.as_str(),
+            "entries": entries,
+            "note": serde_json::Value::Null,
+        }));
+    }
+    Ok(output)
 }

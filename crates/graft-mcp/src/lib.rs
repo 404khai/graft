@@ -477,6 +477,28 @@ fn land_hint(code: &str) -> Option<&'static str> {
     })
 }
 
+/// `graft_claim`'s result: a refused claim exits non-zero, and the JSON it
+/// printed is the details, with a coded error and a hint that names the
+/// next step.
+fn claim_result(ran: &Ran) -> CallToolResponse {
+    if ran.ok {
+        return text_result(with_warnings(ran.stdout.clone(), &ran.stderr), false);
+    }
+    if let Ok(v) = serde_json::from_str::<Value>(&ran.stdout)
+        && v.get("claims").is_some_and(Value::is_array)
+    {
+        let err = serde_json::json!({
+            "code": "claim_refused",
+            "message": "one or more claims were refused because another live graft holds them",
+            "hint": "call graft_claims to see the holders, then coordinate or claim another path",
+            "output": ran.stdout.trim_end(),
+            "request_id": ran.request_id,
+        });
+        return text_result(err.to_string(), true);
+    }
+    error_result(&ran.stdout, &ran.stderr, &ran.request_id)
+}
+
 /// The error for a call refused before anything ran.
 fn refused(why: &str) -> CallToolResponse {
     let code = if why.contains("pass confirm: true") {
@@ -518,7 +540,7 @@ impl ServerHandler for GraftServer {
              invalid_arguments, confirm_required, not_registered, not_a_repository, \
              layer_build_failed, backend_unsupported, work_would_be_lost, graft_in_use, \
              checkout_would_fall_behind, root_not_clean, bad_revision, push_rejected, \
-             command_failed, timed_out and failed.",
+             claim_refused, command_failed, timed_out and failed.",
             self.cwd.display(),
             env!("CARGO_PKG_VERSION"),
         ))
@@ -548,6 +570,7 @@ impl ServerHandler for GraftServer {
             "graft_run" => Some(run_result as fn(&Ran) -> CallToolResponse),
             "graft_compare" => Some(compare_result as fn(&Ran) -> CallToolResponse),
             "graft_land" => Some(land_result as fn(&Ran) -> CallToolResponse),
+            "graft_claim" => Some(claim_result as fn(&Ran) -> CallToolResponse),
             _ => None,
         };
         if let Some(report) = special {
