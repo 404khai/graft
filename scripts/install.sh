@@ -2,7 +2,7 @@
 # Installs graft and graftd from a GitHub release.
 #
 #   curl -fsSL https://raw.githubusercontent.com/404khai/graft/main/scripts/install.sh | sh
-#   curl -fsSL .../install.sh | sh -s -- 0.4.0          # a specific version
+#   curl -fsSL .../install.sh | sh -s -- 0.5.0          # a specific version
 #
 # GRAFT_VERSION     version to install (default: the latest release)
 # GRAFT_INSTALL_DIR where to put the binaries (default: ~/.local/bin)

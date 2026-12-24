@@ -22,6 +22,7 @@ type Entry = {
 
 /** Newest first. Dates are when each release was tagged. */
 const RELEASES = [
+  { version: "0.5.0", date: "2026-12-25" },
   { version: "0.4.0", date: "2026-12-16" },
   { version: "0.3.0", date: "2026-12-16" },
   { version: "0.2.1", date: "2026-11-29" },
@@ -32,6 +33,67 @@ const RELEASES = [
 
 // From the merged PRs on main.
 const ENTRIES: Entry[] = [
+  {
+    release: "0.5.0",
+    date: "2026-12-25",
+    title: "A loop an agent can run without a shell",
+    tag: "Feature",
+    lede: "MCP gains the three calls a Captain repeats — baseline, compare, land — plus materialize and ports. A refusal tells you what state it is in, and what to run next.",
+    items: [
+      { title: "graft_ref, graft_compare, graft_land over MCP", body: "An orchestrating agent gets a pristine baseline, the verdict on a failure and the landing over MCP instead of shelling out, with the CLI's safety checks, coded refusals whose hints name MCP arguments, and confirm always required for push.", pr: 172 },
+      { title: "Ten more tools over MCP", body: "graft_root, graft_env, graft_log, graft_claim, graft_claims, graft_queue, graft_rebase, graft_import, graft_trust and graft_gc join the server, and existing tools carry the new fields: savings, copy cost, land target and its source, last use, space, claim scope and dry_run. A test fails when a CLI command has neither an MCP tool nor a written reason to stay CLI-only.", pr: 178 },
+      { title: "A verdict is a successful call", body: "graft_compare returns {verdict, graft, ref, only_graft, only_ref, normalised} and treats yours or different as success; graft_land reports the failing request's code such as root_not_clean or conflict rather than the CLI's coarse landing_failed.", pr: 172 },
+      { title: "Claims cover directories", body: "A claim keeps a scope: a claim on a directory covers every path at or under it, including files created later, and graft claim and graft claims say which was recorded. A new file under another graft's directory claim is refused as it is created, leaving no empty placeholder.", pr: 177 },
+      { title: "On-disk format 26, schema v14", body: "The on-disk format moves from 25 to 26 and schema from v13 to v14 with claim scope. A 0.4.0 Root migrates itself on first use, one way; an older graft meeting a v14 Root refuses and names the version that wrote it.", pr: 177 },
+    ],
+    art: "branch",
+  },
+  {
+    release: "0.5.0",
+    date: "2026-12-25",
+    title: "Every refusal names the state it is in",
+    tag: "Feature",
+    lede: "A command run in the wrong place says where you are and one next step. Radar warns past other Roots, prune can answer without deleting, and doctor accounts for the space a prune would free.",
+    items: [
+      { title: "The state, then the one next step", body: "A refusal outside a Root names the directory's state — in no repository, below several Roots, never registered — and one next step, on the CLI and over MCP. An unknown graft name in a Root with no grafts names graft new <name>.", pr: 164 },
+      { title: "graft ls outside a Root lists the Roots", body: "graft ls from anywhere lists the Roots registered on this machine and exits 0, with ROOT and SCHEMA columns or --json {roots, version}. Where it ran goes to stderr, and no database is opened or migrated.", pr: 166 },
+      { title: "Radar names Roots it did not search", body: "When another Root of the same repository exists, radar says so, naming each Root, its path and why it is there, and scopes its green line to this Root. --forecast carries the same warning.", pr: 175 },
+      { title: "graft prune --dry-run", body: "Prune decides each named graft, or every graft with --all, through the same code as the real prune. It prints the decision, the facts of any refusal and the space pruning frees beside the bytes Root and the layer cache keep, and writes nothing.", pr: 168 },
+      { title: "Space and last use, per graft", body: "graft doctor accounts for space per Root and per graft: occupied, freeing and shared bytes, largest first, with --no-space to skip it. graft ls gains BRANCH and LAST USE columns, and --json names the source of each.", pr: 165 },
+    ],
+    art: "leaf1",
+  },
+  {
+    release: "0.5.0",
+    date: "2026-12-25",
+    title: "What a graft will cost before it costs you",
+    tag: "Feature",
+    lede: "Init shows a starter graft.toml and the cost of a copy, new warns before the tree is made, land names what chose its target, and a name that cannot be a graft name gets one that can.",
+    items: [
+      { title: "A starter graft.toml from graft init", body: "Init writes every table Graft reads as commented, with the detected radar test for the project type shown in place. An existing graft.toml is never touched, --no-template opts out, and init reports the filesystem and what a full copy of Root's HEAD costs on it.", pr: 173 },
+      { title: "A copy is announced before it starts", body: "On a filesystem without reflinks, graft new probes the filesystem and sizes the base tree from the object store before creating anything, then prints the copy warning with its file and byte counts; --json carries copy {reason, files, bytes}, and a copying graft no longer attempts a reflink per file.", pr: 177 },
+      { title: "Land names its target, ls names its saving", body: "graft land prints the target branch and what chose it — onto, [integrate] branch or Root's checked-out branch — with target_source in --json. graft ls adds a SAVES column: the share of a full copy the graft does not use, 0% included.", pr: 173 },
+      { title: "A name that cannot be fixed gets a fix", body: "graft new release-v0.1.0 is refused with the valid slug release-v0-1-0 and one clause saying a dot becomes a hyphen; graft adopt names the --name to pass. Help and quickstart name materialize --branch --push as the command that finishes a graft.", pr: 177 },
+      { title: "A layer lock held twice over", body: "A forked child could hold a layer key open, so a second build in the same process was sometimes refused or delayed. Keys are now held by a process registry as well as on disk, and install and remove refuse a lock taken for another key.", pr: 176 },
+      { title: "A ref graft taken twice is one graft", body: "Two graft ref calls that cross leave one ref graft instead of one failing with already exists: the call that lost the insert race serves the graft the other made, and refuses name_taken only for a different graft.", pr: 174 },
+    ],
+    art: "leaf2",
+  },
+  {
+    release: "0.5.0",
+    date: "2026-12-25",
+    title: "Why Graft, in plain terms",
+    tag: "Platform",
+    lede: "The home page features are one tab per capability with hand-drawn scenes, the original worktree grid and See Graft at work are restored, and the benchmark tables moved to their own page.",
+    items: [
+      { title: "The Why Graft showcase", body: "Six tabs — Root, delta, layers, radar, landing, confinement — each with a hand-drawn SVG scene that is prerendered, moves only while on screen, and renders complete under reduced motion. Tabs advance on a timer until the person shows interest once.", pr: 171 },
+      { title: "[01] and See Graft at work restored", body: "The worktree feature grid and the See Graft at work band are back beneath the showcase, and the Root, Delta, Radar and Confinement scenes were redrawn as schematics on one square-cornered vocabulary.", pr: 171 },
+      { title: "A page for the benchmarks", body: "The home page's results tables now live on /benchmarks, prerendered and built from one table definition each, so no number is typed twice. A check script fails when a cited run directory is missing or a table row is the wrong width.", pr: 167 },
+      { title: "Stepped cards for the plain-terms section", body: "The four plain-terms points became wide stepped cards with dithered panels and real graft output, CSS only and no layout shift, before the showcase took the section's place.", pr: 169 },
+      { title: "Mount time bounded by ratio", body: "The mount-time test compares a 200-file and a 10,000-file tree in one process and bounds their ratio with a stall guard, instead of failing an absolute one-second bound when a shared runner stalls.", pr: 163 },
+    ],
+    art: "graft",
+  },
   {
     release: "0.4.0",
     date: "2026-12-16",
