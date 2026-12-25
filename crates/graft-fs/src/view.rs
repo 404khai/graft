@@ -462,9 +462,22 @@ impl GitDir {
             let spawned = std::thread::Builder::new()
                 .name("graft-git-init".to_owned())
                 .spawn(move || {
-                    let _ = inner.ready.set(inner.build());
+                    let built = inner.build();
+                    if let Err(e) = &built {
+                        tracing::error!(
+                            path = %inner.dir.display(),
+                            error = %e,
+                            "building the graft's .git failed"
+                        );
+                    }
+                    let _ = inner.ready.set(built);
                 });
             if let Err(e) = spawned {
+                tracing::error!(
+                    path = %self.inner.dir.display(),
+                    error = %e,
+                    "starting the thread to build the graft's .git failed"
+                );
                 let _ = self.inner.ready.set(Err(e.to_string()));
             }
         }
