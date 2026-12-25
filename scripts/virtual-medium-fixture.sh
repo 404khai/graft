@@ -19,7 +19,17 @@ fixture=$("$bin/graft-bench" fixture medium "$work/fixtures")
 cd "$fixture"
 "$bin/graft" init
 "$bin/graft" trust
-trap '"$bin/graft" daemon stop >/dev/null 2>&1 || true' EXIT
+finish() {
+    status=$?
+    trap - EXIT
+    if [ "$status" -ne 0 ]; then
+        echo "--- $GRAFT_HOME/run/graftd.log (graftd failed the step) ---" >&2
+        tail -80 "$GRAFT_HOME/run/graftd.log" >&2 2>/dev/null || true
+    fi
+    "$bin/graft" daemon stop >/dev/null 2>&1 || true
+    exit "$status"
+}
+trap finish EXIT
 
 case "$(uname -s)" in
     Linux) backend=fuse ;;
