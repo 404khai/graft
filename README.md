@@ -11,18 +11,18 @@ detects overlapping edits between agents while they work, and lands finished
 work into Root through a tested merge queue. The output is always ordinary git
 history.
 
-> **Status:** 0.4.0. Every phase of the plan is built and tested. This release
-> makes a failure answerable: `graft ref` serves any revision read-only as a
-> graft of its own, `graft compare` runs a command in both it and your graft to
-> say whose failure it is, and `graft diff --against` reviews a delta against
-> it. The fleet answers for itself too — `graft ports` names the graft behind
-> every listening port, `graft radar` names the hunks each graft changes, a
-> landing says what it wrote, and `graft prune` refuses a graft a process is
-> working in. Virtual graft writes got about 3× faster and a repeated landing
-> about 30 %. The performance work (beating worktrees on every workload) is
-> still in progress, and the measured results below show where grafts still
+> **Status:** 0.5.0. Every phase of the plan is built and tested. This release
+> gives an orchestrating agent a loop over MCP — `graft_ref`, `graft_compare`,
+> `graft_land`, `graft_materialize` and `graft_ports` — and makes every refusal
+> say which state it is in and one next step. `graft radar` warns when another
+> Root of the repository was not searched, `graft prune --dry-run` decides
+> without deleting, `graft doctor` accounts for space and what pruning frees,
+> and `graft ls` names a graft's landing branch, last use and saving. Init
+> writes a starter `graft.toml`, `graft new` announces a copy before it
+> starts, and claims on a directory cover the files created under it (schema
+> v14, format 26). The performance work (beating worktrees on every workload)
+> is still in progress, and the measured results below show where grafts still
 > lose. See
-> [docs/STATUS.md](docs/STATUS.md) for what is done and
 > [docs/architecture.md](docs/architecture.md) for the design.
 
 ## Install
@@ -38,7 +38,7 @@ history.
   It picks the archive for your platform, installs the latest release's
   `graft` and `graftd` into `~/.local/bin` after checking the archive's
   SHA-256 ([script](scripts/install.sh); set `GRAFT_INSTALL_DIR` for another
-  directory, or pass a version: `sh -s -- 0.4.0`). There are three release
+  directory, or pass a version: `sh -s -- 0.5.0`). There are three release
   archives, one per supported platform:
   `graft-<version>-x86_64-unknown-linux-gnu.tar.gz`,
   `graft-<version>-aarch64-unknown-linux-gnu.tar.gz` and
@@ -47,7 +47,7 @@ history.
   `graft-<version>-<target>/` directory:
 
   ```sh
-  v=0.4.0 t=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
+  v=0.5.0 t=x86_64-unknown-linux-gnu   # or aarch64-unknown-linux-gnu, aarch64-apple-darwin
   curl -fsSLO "https://github.com/404khai/graft/releases/download/v$v/graft-$v-$t.tar.gz"
   gh attestation verify "graft-$v-$t.tar.gz" --repo 404khai/graft   # optional: build provenance
   mkdir -p ~/.local/bin
@@ -57,7 +57,7 @@ history.
   With the GitHub CLI, match the target triple at the end of the asset
   name (`graft-<version>-<target>.tar.gz`); a pattern like
   `'*linux*x86_64*'` matches nothing. This fetches the latest release's
-  archive and its `.sha256` (add a tag such as `v0.4.0` for another):
+  archive and its `.sha256` (add a tag such as `v0.5.0` for another):
 
   ```sh
   gh release download --repo 404khai/graft --pattern '*x86_64-unknown-linux-gnu.tar.gz*'   # Linux x86_64
