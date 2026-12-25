@@ -42,6 +42,7 @@ object ([ADR 0025](decisions/0025-mcp-errors-for-agents.md)):
 | `graft_read_only` | `graft_materialize` (or another write) on a ref graft: a read-only view has no changes of its own to write out. |
 | `ports_unreadable` | `graft_ports` could not read which processes listen, so it will not call a port free. |
 | `conflict`, `gate_failed`, `not_approved`, `nothing_to_integrate`, `claimed` | Why a `graft_integrate` request stopped; each request's code is in the results in `output`, and the call's code is the first one's. |
+| `claim_refused` | A `graft_claim` was refused because another live graft holds the path; the same JSON with the refused claims is in `output` and the `hint` says to call `graft_claims`. |
 | `command_failed` | A `graft_run` command exited non-zero or was killed; the error also carries `exit_code`, `signal`, `stdout`, `stderr`, `duration_ms`. |
 | `fsck_failed` | `graft_fsck` found at least one error; the findings are in `output`. |
 | `timed_out` | The call ran past its time limit and was killed. |
@@ -59,10 +60,13 @@ filesystem without reflinks) are a `warnings` list in a JSON result.
 
 Tools that change Root's history or discard work need `confirm: true`:
 `graft_land` and `graft_integrate` (unless `dry_run: true`), `graft_prune`
-with `force: true`, `graft_materialize` with `push`, and `graft_telemetry`
-with `action: "on"` (the user's consent). `graft_run` only runs commands
-inside the graft's sandbox, and `graft_compare` runs them in a graft and a
-disposable copy, never in Root.
+with `force: true`, `graft_materialize` with `push`, `graft_gc` unless
+`dry_run: true`, `graft_queue` with `prune: true` unless `dry_run: true`,
+`graft_env` with `reveal: true`, `graft_trust` always (it approves
+commands that will then run), and `graft_telemetry` with `action: "on"`
+(the user's consent). `graft_run` only runs commands inside the graft's
+sandbox, and `graft_compare` runs them in a graft and a disposable copy,
+never in Root.
 
 ## Resources
 
@@ -388,3 +392,96 @@ Remove a Root's records under Graft's home without touching any file: a second R
 | --- | --- | --- | --- |
 | `path` | string | no | Instead of an id: a path inside the repository whose Root to forget. |
 | `root` | string | no | The Root's id, or the first characters of it. Defaults to the Root this server runs in. |
+
+### `graft_root`
+
+Describe the Root this server runs for, as JSON {root, path, repository, first_commit, head: {commit, branch}, registered, grafts, schema, database, second_roots: [{root, path, path_state, why}]}. `second_roots` names another Root registered for the same repository: grafts in the two can never be integrated. Call it to see the repository's current head and how many grafts exist without listing them all. (read-only)
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `path` | string | no | A path inside the repository to describe. Defaults to the directory this server runs in. |
+
+### `graft_env`
+
+Print a graft's resolved blueprint environment, as JSON {graft, blueprint, variables: [{name, value, redacted}]}. Secret-looking names (`*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`) are redacted unless `reveal: true`, which needs `confirm: true`. Returns an empty `variables` list when the graft has no blueprint. (read-only)
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `confirm` | boolean | no | Required (true) with reveal: the user asked to see secrets. |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
+| `reveal` | boolean | no | Show values of secret-looking names instead of redacting them. Needs confirm: true. |
+
+### `graft_log`
+
+Show a graft's op log: every write, rename and delete, in order, as JSON {graft, entries: [{seq, at, kind, actor?, path?, from?, to?, blob?, mode?, target?, mtime?, base?, to?}], note}. Only virtual (fuse or nfs) grafts keep an op log; `note` says so when `entries` is empty. (read-only)
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
+
+### `graft_claim`
+
+Claim files, symbols or directories for a graft, if no other live graft holds them. A path ending in `/` (or naming a directory) claims every file under it, including files created there later; `scope` is `"prefix"` for such a claim and `"file"` for one file or symbol. Returns JSON {graft, claims: [{path, symbol, scope, claimed, refusal}], claimed, refused}. A refused claim is a tool error with code `claim_refused` and the same JSON in `output`.
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `claims` | array of string | yes | What to claim: path, path::symbol, or dir/ for every file under a directory. |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
+
+### `graft_claims`
+
+List live claims and recently refused writes, as JSON {claims: [{graft, path, symbol, scope, plan}], refused: [{at, graft, path, verdict}]}. `scope` is `"prefix"` (every file under `path`, including files made later) or `"file"`. `refused` are the last `refused: N` writes (default 10). (read-only)
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `refused` | integer | no | How many recent refused writes to show (default 10). |
+
+### `graft_queue`
+
+Show the integrate queue as JSON {requests: [{id, state, graft, target, commit, dry_run, message, output, enqueued_at, updated_at}], total, limit}: every request with what landed (`state: "landed"`), what is waiting and what stopped (`state: "conflict"` or `"failed"`, with the gate output). With `prune: true`, list the dead requests (their graft is gone or not live) and remove them; `all: true` removes landed requests too, and `dry_run: true` lists without removing. Prune needs `confirm: true` unless `dry_run`. Prune returns JSON {prune, dry_run, removed: [{id, state, graft, target, reason}], removed_count, remaining}. (read-only)
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `all` | boolean | no | With prune: remove every request, landed ones included. |
+| `confirm` | boolean | no | Required (true) to prune without dry_run. |
+| `dry_run` | boolean | no | With prune: list what would be removed and remove nothing. |
+| `limit` | integer | no | How many recent requests to show (default 20). |
+| `prune` | boolean | no | List dead requests, then remove them. |
+| `verbose` | boolean | no | Include the full output of every request. |
+
+### `graft_rebase`
+
+Move a live graft onto the target branch's current head, merging its changes over Root's new files so its delta no longer applies to a stale base. Target defaults to `[integrate] branch` in graft.toml, else the branch Root has checked out. Returns JSON {graft, target, base, already_based, rebased, notes}: `notes` lists kept changes, sidecars and any conflicts to resolve (marked with `<<<<<<<`).
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
+| `onto` | string | no | The branch whose head to move onto (default as for graft_integrate). |
+
+### `graft_import`
+
+Make a graft's files match a directory or a revision of Root, so its delta becomes what differs from its base. The graft's files are replaced (its ignored files and layers stay). Returns JSON {graft, source, written, removed}. Give exactly one of `dir` and `branch`. Only a live writable graft can be imported into; a ref graft is refused (`graft_read_only`).
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `branch` | string | no | Take the files from this branch or commit of Root. |
+| `dir` | string | no | Take the files from this directory (its .git is ignored). |
+| `name` | string | yes | Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters. |
+
+### `graft_trust`
+
+Approve the layer build commands, blueprint commands, `[radar] test`, `[integrate]` gate and sandbox write paths declared in graft.toml, so they may run. This is what lets those commands execute later, so the user should have reviewed the file at the revision being approved before confirming: this tool writes the approval, it does not review the file for you. Returns JSON {ref, base, approved: [...], already_approved: [...], note}. Needs `confirm: true`. (destructive)
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `confirm` | boolean | no | Required (true): approve the commands for later execution. |
+| `from` | string | no | Revision whose graft.toml to approve (default HEAD). |
+
+### `graft_gc`
+
+Remove layer cache entries no live graft references and leftovers of interrupted builds and prunes, plus unreferenced delta blobs. Never removes a referenced layer. With `dry_run: true` it reports what would be freed without removing anything (no blobs or trash are touched). Returns JSON {dry_run, removed_layers, freed_bytes, kept, busy, blobs_removed, blobs_freed_bytes, trash_removed}. Needs `confirm: true` unless `dry_run`. (destructive)
+
+| Parameter | Type | Required | Meaning |
+| --- | --- | --- | --- |
+| `confirm` | boolean | no | Required (true) to remove anything. |
+| `dry_run` | boolean | no | Report what would be removed and remove nothing. |

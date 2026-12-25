@@ -236,6 +236,9 @@ fn an_agent_runs_the_whole_cycle_over_mcp() {
     );
     let init: Value = serde_json::from_str(&c.ok("graft_init", json!({}))).unwrap();
     assert_eq!(init["registered"], true, "{init}");
+    assert!(init["filesystem"].is_object(), "{init}");
+    assert!(init["blueprint"].is_object(), "{init}");
+    assert!(init["radar"].is_object(), "{init}");
     let again: Value = serde_json::from_str(&c.ok("graft_init", json!({}))).unwrap();
     assert_eq!(again["registered"], false, "{again}");
     assert_eq!(again["root"], init["root"]);
@@ -275,7 +278,17 @@ fn an_agent_runs_the_whole_cycle_over_mcp() {
             "graft_land",
             "graft_plan",
             "graft_prune",
-            "graft_forget"
+            "graft_forget",
+            "graft_root",
+            "graft_env",
+            "graft_log",
+            "graft_claim",
+            "graft_claims",
+            "graft_queue",
+            "graft_rebase",
+            "graft_import",
+            "graft_trust",
+            "graft_gc"
         ]
     );
 
@@ -324,6 +337,21 @@ fn an_agent_runs_the_whole_cycle_over_mcp() {
     let radar: Value = serde_json::from_str(&c.ok("graft_radar", json!({"graft": "a"}))).unwrap();
     assert_eq!(radar["overlaps"][0]["level"], "symbol", "{radar}");
     assert_eq!(radar["overlaps"][0]["symbols"], json!(["f"]));
+    assert!(radar["second_roots"].is_array(), "{radar}");
+    let forecast: Value = serde_json::from_str(&c.ok(
+        "graft_radar",
+        json!({"forecast": true, "names": ["a", "b"]}),
+    ))
+    .unwrap();
+    assert!(forecast.get("conflicts").is_some(), "{forecast}");
+    let listing: Value = serde_json::from_str(&c.ok("graft_list", json!({}))).unwrap();
+    let first = &listing["grafts"][0];
+    assert!(first.get("branch").is_some(), "{listing}");
+    assert!(first.get("last_used_at").is_some(), "{listing}");
+    assert!(first.get("saved_bytes").is_some(), "{listing}");
+    assert!(first.get("saved_percent").is_some(), "{listing}");
+    let doctor: Value = serde_json::from_str(&c.ok("graft_doctor", json!({}))).unwrap();
+    assert!(doctor.get("space").is_some(), "{doctor}");
     let read = c.request("resources/read", json!({"uri": "graft://radar/a"}));
     assert!(
         read["contents"][0]["text"]
@@ -375,6 +403,11 @@ fn an_agent_runs_the_whole_cycle_over_mcp() {
     assert!(String::from_utf8_lossy(&landed).contains("return 10"));
 
     // prune: b has unintegrated work, so force needs confirmation.
+    let (text, _) = c.call("graft_prune", json!({"name": "b", "dry_run": true}));
+    let dry: Value = serde_json::from_str(&text).unwrap();
+    let output: Value = serde_json::from_str(dry["output"].as_str().unwrap()).unwrap();
+    assert!(output.get("freed_bytes").is_some(), "{output}");
+    assert!(output.get("shared_bytes").is_some(), "{output}");
     let (text, err) = c.call("graft_prune", json!({"name": "b"}));
     assert!(
         err && text.contains("work that pruning would lose"),
@@ -389,6 +422,146 @@ fn an_agent_runs_the_whole_cycle_over_mcp() {
     c.ok("graft_prune", json!({"name": "a"}));
     let left: Value = serde_json::from_str(&c.ok("graft_list", json!({}))).unwrap();
     assert_eq!(left["grafts"], json!([]), "grafts left behind");
+}
+
+#[test]
+fn claim_scope_and_queue_cross_the_mcp_wire() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let r = repo.path();
+    git(r, &["config", "user.name", "Graft Test"]);
+    git(r, &["config", "user.email", "test@graft.invalid"]);
+    git(r, &["branch", "review"]);
+    let mut c = Client::start(home.path(), r);
+    c.ok("graft_init", json!({}));
+    c.ok("graft_new", json!({"name": "auth", "backend": "reflink"}));
+
+    let root: Value = serde_json::from_str(&c.ok("graft_root", json!({}))).unwrap();
+    assert!(root["registered"].is_string(), "{root}");
+    assert!(root["grafts"].as_u64().unwrap() >= 1, "{root}");
+
+    let claimed: Value =
+        serde_json::from_str(&c.ok("graft_claim", json!({"name": "auth", "claims": ["src/"]})))
+            .unwrap();
+    assert_eq!(claimed["claims"][0]["scope"], "prefix", "{claimed}");
+    assert_eq!(claimed["claimed"], 1, "{claimed}");
+
+    let claims: Value = serde_json::from_str(&c.ok("graft_claims", json!({}))).unwrap();
+    assert!(
+        claims["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["graft"] == "auth" && c["scope"] == "prefix" && c["path"] == "src"),
+        "{claims}"
+    );
+
+    c.ok(
+        "graft_run",
+        json!({"name": "auth", "command": ["sh", "-c", "echo x > file.txt"]}),
+    );
+    c.ok(
+        "graft_integrate",
+        json!({"names": ["auth"], "onto": "review", "dry_run": true}),
+    );
+    let queue: Value = serde_json::from_str(&c.ok("graft_queue", json!({}))).unwrap();
+    let request = queue["requests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|q| q["graft"] == "auth")
+        .unwrap_or_else(|| panic!("no request for auth in {queue}"));
+    assert_eq!(request["state"], "checked", "{queue}");
+    assert_eq!(request["dry_run"], true, "{queue}");
+    assert!(
+        request["output"].as_str().unwrap().contains("would land"),
+        "{queue}"
+    );
+
+    let log: Value = serde_json::from_str(&c.ok("graft_log", json!({"name": "auth"}))).unwrap();
+    assert!(log["entries"].is_array(), "{log}");
+    let env: Value = serde_json::from_str(&c.ok("graft_env", json!({"name": "auth"}))).unwrap();
+    assert_eq!(env["variables"], json!([]), "{env}");
+    let gc: Value = serde_json::from_str(&c.ok("graft_gc", json!({"dry_run": true}))).unwrap();
+    assert_eq!(gc["dry_run"], true, "{gc}");
+    let (text, err) = c.call("graft_queue", json!({"prune": true}));
+    assert!(err && text.contains("confirm: true"), "{text}");
+    let (text, err) = c.call("graft_trust", json!({}));
+    assert!(err && text.contains("confirm: true"), "{text}");
+}
+
+#[test]
+fn new_tools_work_over_mcp() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let r = repo.path();
+    git(r, &["config", "user.name", "Graft Test"]);
+    git(r, &["config", "user.email", "test@graft.invalid"]);
+    let mut c = Client::start(home.path(), r);
+    c.ok("graft_init", json!({}));
+    for g in ["a", "b"] {
+        c.ok("graft_new", json!({"name": g, "backend": "reflink"}));
+    }
+    c.ok("graft_claim", json!({"name": "a", "claims": ["lib.py"]}));
+    let (text, err) = c.call("graft_claim", json!({"name": "b", "claims": ["lib.py"]}));
+    assert!(err, "claim conflict was not an error: {text}");
+    let refused: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(refused["code"], "claim_refused", "{refused}");
+    assert!(
+        refused["hint"].as_str().unwrap().contains("graft_claims"),
+        "{refused}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("lib.py"), "def f():\n    return 3\n").unwrap();
+    let imported: Value = serde_json::from_str(&c.ok(
+        "graft_import",
+        json!({"name": "a", "dir": dir.path().to_str().unwrap()}),
+    ))
+    .unwrap();
+    assert_eq!(imported["graft"], "a", "{imported}");
+    assert!(imported["written"].as_u64().unwrap() >= 1, "{imported}");
+
+    std::fs::write(r.join("new-in-root.txt"), "root moves on\n").unwrap();
+    git(r, &["add", "new-in-root.txt"]);
+    git(r, &["commit", "-qm", "root moved"]);
+    let rebased: Value = serde_json::from_str(&c.ok("graft_rebase", json!({"name": "a"}))).unwrap();
+    assert_eq!(rebased["graft"], "a", "{rebased}");
+    assert_eq!(rebased["rebased"], true, "{rebased}");
+    assert!(rebased["notes"].is_array(), "{rebased}");
+
+    let trusted: Value =
+        serde_json::from_str(&c.ok("graft_trust", json!({"confirm": true}))).unwrap();
+    assert!(trusted["approved"].is_array(), "{trusted}");
+    assert!(trusted["already_approved"].is_array(), "{trusted}");
+    let gc: Value = serde_json::from_str(&c.ok("graft_gc", json!({"confirm": true}))).unwrap();
+    assert_eq!(gc["dry_run"], false, "{gc}");
+    assert!(gc["removed_layers"].is_number(), "{gc}");
+}
+
+#[test]
+fn land_dry_run_reports_target_source_over_mcp() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    let r = repo.path();
+    git(r, &["config", "user.name", "Graft Test"]);
+    git(r, &["config", "user.email", "test@graft.invalid"]);
+    let mut c = Client::start(home.path(), r);
+    c.ok("graft_init", json!({}));
+    c.ok("graft_new", json!({"name": "a", "backend": "reflink"}));
+    c.ok(
+        "graft_run",
+        json!({"name": "a", "command": ["sh", "-c", "echo x > file.txt"]}),
+    );
+    let landed: Value = serde_json::from_str(&c.ok(
+        "graft_land",
+        json!({"names": ["a"], "dry_run": true, "no_push": true}),
+    ))
+    .unwrap();
+    assert!(
+        landed["target_source"].is_string(),
+        "graft_land dropped target_source: {landed}"
+    );
 }
 
 #[test]

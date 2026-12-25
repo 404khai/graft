@@ -653,4 +653,71 @@ mod tests {
             .collect();
         assert_eq!(public, KNOWN_COMMANDS);
     }
+
+    /// Every CLI subcommand is exposed as an MCP tool, or is listed here
+    /// with why it is not: adding a subcommand must make this test fail.
+    #[test]
+    fn every_subcommand_has_an_mcp_tool_or_a_reason() {
+        use clap::CommandFactory;
+        use std::collections::BTreeSet;
+        let cli: BTreeSet<String> = Cli::command()
+            .get_subcommands()
+            .map(|c| c.get_name().to_owned())
+            .collect();
+        let tools: BTreeSet<String> = graft_mcp::tools()
+            .iter()
+            .filter_map(|t| t.name.strip_prefix("graft_"))
+            .map(|n| n.replace('_', "-"))
+            .collect();
+        let mut covered = tools.clone();
+        // `ls` is named `graft_list`, after what it returns.
+        covered.insert("ls".to_owned());
+        let cli_only: &[(&str, &str)] = &[
+            (
+                "daemon",
+                "starts and stops graftd; tools make the daemon start on demand",
+            ),
+            ("mcp", "starts this MCP server"),
+            (
+                "exec",
+                "runs a command outside the sandbox; tools use graft_run or graft_path",
+            ),
+            (
+                "__confine",
+                "hidden internal: confines a process for graft_run",
+            ),
+            (
+                "__empty-trash",
+                "hidden internal: deletes working trees moved aside by prune",
+            ),
+            (
+                "__telemetry-send",
+                "hidden internal: sends queued telemetry in the background",
+            ),
+        ];
+        let allowed: BTreeSet<&str> = cli_only.iter().map(|(name, _)| *name).collect();
+        for (name, reason) in cli_only {
+            assert!(
+                cli.contains(*name),
+                "CLI-only list names no subcommand {name}"
+            );
+            assert!(!reason.trim().is_empty(), "{name}: missing reason");
+        }
+        let missing: Vec<&String> = cli
+            .iter()
+            .filter(|n| !covered.contains(*n) && !allowed.contains(n.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "subcommands with no MCP tool and no CLI-only reason: {missing:?}"
+        );
+        for tool in &tools {
+            let subcommand = if tool == "list" { "ls" } else { tool.as_str() };
+            assert!(
+                cli.contains(subcommand),
+                "MCP tool graft_{} names no CLI subcommand",
+                tool.replace('-', "_")
+            );
+        }
+    }
 }

@@ -457,6 +457,10 @@ pub(crate) struct EnvArgs {
     /// `*PASSWORD*`) instead of redacting them.
     #[arg(long)]
     reveal: bool,
+    /// Print JSON: `{graft, blueprint, variables: [{name, value,
+    /// redacted}]}`.
+    #[arg(long)]
+    json: bool,
 }
 
 /// Whether a variable's value must not be shown by default (AGENTS.md §11).
@@ -473,19 +477,38 @@ pub(crate) fn env(args: &EnvArgs, env: &Environment) -> anyhow::Result<Output> {
     let ctx = open(env)?;
     let record = find(&ctx.located.store, &name)?;
     if record.blueprint.is_none() {
-        return Ok(Output::stdout(format!("graft {name} has no blueprint\n")));
+        let mut out = Output::stdout(format!("graft {name} has no blueprint\n"));
+        if args.json {
+            out.json = Some(serde_json::json!({
+                "graft": name.as_str(),
+                "blueprint": serde_json::Value::Null,
+                "variables": [],
+            }));
+        }
+        return Ok(out);
     }
     let graft_dir = ctx.dir(&record);
     let mut out = String::new();
+    let mut variables = Vec::new();
     for (k, v) in environment(&ctx, &record, &graft_dir)? {
-        let shown = if is_secret(&k) && !args.reveal {
-            "<redacted>"
-        } else {
-            v.as_str()
-        };
+        let redacted = is_secret(&k) && !args.reveal;
+        let shown = if redacted { "<redacted>" } else { v.as_str() };
         let _ = writeln!(out, "{k}={shown}");
+        variables.push(serde_json::json!({
+            "name": k,
+            "value": shown,
+            "redacted": redacted,
+        }));
     }
-    Ok(Output::stdout(out))
+    let mut output = Output::stdout(out);
+    if args.json {
+        output.json = Some(serde_json::json!({
+            "graft": name.as_str(),
+            "blueprint": record.blueprint,
+            "variables": variables,
+        }));
+    }
+    Ok(output)
 }
 
 #[cfg(test)]

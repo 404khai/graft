@@ -176,6 +176,12 @@ pub(crate) struct QueueArgs {
     /// With `--prune`, list what would be removed and remove nothing.
     #[arg(long, requires = "prune")]
     dry_run: bool,
+    /// Print JSON: `{requests: [{id, state, graft, target, commit,
+    /// dry_run, message, output, enqueued_at, updated_at}], total,
+    /// limit}`, or with `--prune` `{prune, dry_run, removed: [{id,
+    /// state, graft, target, reason}], removed_count, remaining}`.
+    #[arg(long)]
+    json: bool,
 }
 
 /// Arguments for `graft reopen`.
@@ -199,6 +205,10 @@ pub(crate) struct RebaseArgs {
     /// The branch whose head to move it to (default as for integrate).
     #[arg(long, value_name = "BRANCH")]
     onto: Option<String>,
+    /// Print JSON: `{graft, target, base, already_based, rebased,
+    /// notes: [...]}`.
+    #[arg(long)]
+    json: bool,
 }
 
 /// Runs `git` in `dir` and returns its stdout, trimmed.
@@ -3102,7 +3112,15 @@ pub(crate) fn queue(args: &QueueArgs, env: &Environment) -> anyhow::Result<Outpu
     let mut ctx = open(env)?;
     let all = ctx.located.store.all_integrations()?;
     if all.is_empty() {
-        return Ok(Output::stdout("The integrate queue is empty.\n".to_owned()));
+        let mut out = Output::stdout("The integrate queue is empty.\n".to_owned());
+        if args.json {
+            out.json = Some(serde_json::json!({
+                "requests": [],
+                "total": 0,
+                "limit": args.limit,
+            }));
+        }
+        return Ok(out);
     }
     if args.prune {
         return prune(&mut ctx, args, &all);
@@ -3147,7 +3165,31 @@ pub(crate) fn queue(args: &QueueArgs, env: &Environment) -> anyhow::Result<Outpu
             }
         }
     }
-    Ok(Output::stdout(s))
+    let mut out = Output::stdout(s);
+    if args.json {
+        out.json = Some(serde_json::json!({
+            "requests": recent.iter().map(integration_json).collect::<Vec<_>>(),
+            "total": all.len(),
+            "limit": args.limit,
+        }));
+    }
+    Ok(out)
+}
+
+/// One queue request as `graft queue --json` reports it.
+fn integration_json(i: &Integration) -> serde_json::Value {
+    serde_json::json!({
+        "id": i.id,
+        "state": i.state.as_str(),
+        "graft": i.graft_name,
+        "target": i.target,
+        "commit": i.commit,
+        "dry_run": i.dry_run,
+        "message": i.message,
+        "output": i.output,
+        "enqueued_at": i.enqueued_at.to_string(),
+        "updated_at": i.updated_at.to_string(),
+    })
 }
 
 /// Why request `i` can never run again, or `None` if it still can (or
@@ -3199,7 +3241,17 @@ fn prune(ctx: &mut Ctx, args: &QueueArgs, all: &[Integration]) -> anyhow::Result
             "Nothing to prune: no request's graft is gone or no longer live; {} in the queue.",
             crate::grafts::plural(all.len(), "request", "requests")
         );
-        return Ok(Output::stdout(s));
+        let mut out = Output::stdout(s);
+        if args.json {
+            out.json = Some(serde_json::json!({
+                "prune": true,
+                "dry_run": args.dry_run,
+                "removed": [],
+                "removed_count": 0,
+                "remaining": all.len(),
+            }));
+        }
+        return Ok(out);
     }
     let _ = writeln!(
         s,
@@ -3221,7 +3273,23 @@ fn prune(ctx: &mut Ctx, args: &QueueArgs, all: &[Integration]) -> anyhow::Result
         "{} left in the queue.",
         crate::grafts::plural(left, "request", "requests")
     );
-    Ok(Output::stdout(s))
+    let mut out = Output::stdout(s);
+    if args.json {
+        out.json = Some(serde_json::json!({
+            "prune": true,
+            "dry_run": args.dry_run,
+            "removed": chosen.iter().map(|(i, reason)| serde_json::json!({
+                "id": i.id,
+                "state": i.state.as_str(),
+                "graft": i.graft_name,
+                "target": i.target,
+                "reason": reason,
+            })).collect::<Vec<_>>(),
+            "removed_count": chosen.len(),
+            "remaining": if args.dry_run { all.len() } else { all.len() - chosen.len() },
+        }));
+    }
+    Ok(out)
 }
 
 /// The files `range` changed in Root (paths relative to the top level).
@@ -3473,6 +3541,7 @@ fn rebase_virtual(
     target: &str,
     head: &CommitId,
     sidecars: SidecarPolicy,
+    json: bool,
 ) -> anyhow::Result<Output> {
     let name = &record.name;
     let mut out = Output::default();
@@ -3540,6 +3609,16 @@ fn rebase_virtual(
         head.short(7)
     );
     rebase_notes(&mut out, &notes);
+    if json {
+        out.json = Some(serde_json::json!({
+            "graft": name.as_str(),
+            "target": target,
+            "base": head.as_str(),
+            "already_based": false,
+            "rebased": true,
+            "notes": notes,
+        }));
+    }
     Ok(out)
 }
 
@@ -3584,7 +3663,7 @@ pub(crate) fn reopen(args: &ReopenArgs, env: &Environment) -> anyhow::Result<Out
     }
     let moved = head != record.base_commit;
     ctx.located.store.set_state(record.id, GraftState::Live)?;
-    if moved && let Err(e) = move_to(&mut ctx, &record, &target) {
+    if moved && let Err(e) = move_to(&mut ctx, &record, &target, false) {
         let _ = ctx
             .located
             .store
@@ -3687,23 +3766,40 @@ pub(crate) fn rebase(args: &RebaseArgs, env: &Environment) -> anyhow::Result<Out
     }
     crate::grafts::ensure_writable(&record, "be rebased")?;
     let target = target_branch(&ctx, args.onto.as_deref())?;
-    move_to(&mut ctx, &record, &target)
+    move_to(&mut ctx, &record, &target, args.json)
 }
 
 /// Moves live graft `record` onto the head of `target`: `graft rebase`, and
 /// the step `graft reopen` takes to bring a landed graft forward.
-fn move_to(ctx: &mut Ctx, record: &GraftRecord, target: &str) -> anyhow::Result<Output> {
+#[allow(clippy::too_many_lines)] // rebase steps and their JSON results together
+fn move_to(
+    ctx: &mut Ctx,
+    record: &GraftRecord,
+    target: &str,
+    json: bool,
+) -> anyhow::Result<Output> {
     let name = &record.name;
     let head = branch_head(ctx, target)?;
     if head == record.base_commit {
-        return Ok(Output::stdout(format!(
+        let mut out = Output::stdout(format!(
             "graft {name} is already based on {target} ({})\n",
             head.short(7)
-        )));
+        ));
+        if json {
+            out.json = Some(serde_json::json!({
+                "graft": name.as_str(),
+                "target": target,
+                "base": head.as_str(),
+                "already_based": true,
+                "rebased": false,
+                "notes": [],
+            }));
+        }
+        return Ok(out);
     }
     let sidecars = spec_at(&ctx.located.repo, &head)?.sidecars;
     if record.backend.is_virtual() {
-        return rebase_virtual(ctx, record, target, &head, sidecars);
+        return rebase_virtual(ctx, record, target, &head, sidecars, json);
     }
     let mut out = Output::default();
     let dir = ctx.dir(record);
@@ -3776,6 +3872,16 @@ fn move_to(ctx: &mut Ctx, record: &GraftRecord, target: &str) -> anyhow::Result<
         head.short(7)
     );
     rebase_notes(&mut out, &notes);
+    if json {
+        out.json = Some(serde_json::json!({
+            "graft": name.as_str(),
+            "target": target,
+            "base": head.as_str(),
+            "already_based": false,
+            "rebased": true,
+            "notes": notes,
+        }));
+    }
     Ok(out)
 }
 

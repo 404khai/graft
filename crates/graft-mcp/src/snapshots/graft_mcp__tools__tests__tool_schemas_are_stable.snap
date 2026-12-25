@@ -824,5 +824,266 @@ expression: "serde_json::to_string_pretty(&all).unwrap()"
       "type": "object"
     },
     "name": "graft_forget"
+  },
+  {
+    "annotations": {
+      "readOnlyHint": true,
+      "title": "Show the Root"
+    },
+    "description": "Describe the Root this server runs for, as JSON {root, path, repository, first_commit, head: {commit, branch}, registered, grafts, schema, database, second_roots: [{root, path, path_state, why}]}. second_roots names another Root registered for the same repository (git's common directory): grafts in the two can never be integrated. Call it to see the repository's current head and how many grafts exist without listing them all.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "description": "A path inside the repository to describe. Defaults to the directory this server runs in.",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "graft_root"
+  },
+  {
+    "annotations": {
+      "readOnlyHint": true,
+      "title": "Show a graft's blueprint environment"
+    },
+    "description": "Print a graft's resolved blueprint environment, as JSON {graft, blueprint, variables: [{name, value, redacted}]}. Secret-looking names (*KEY*, *TOKEN*, *SECRET*, *PASSWORD*) are redacted unless reveal: true, which needs confirm: true. Returns an empty variables list when the graft has no blueprint.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "confirm": {
+          "description": "Required (true) with reveal: the user asked to see secrets.",
+          "type": "boolean"
+        },
+        "name": {
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
+          "type": "string"
+        },
+        "reveal": {
+          "description": "Show values of secret-looking names instead of redacting them. Needs confirm: true.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "graft_env"
+  },
+  {
+    "annotations": {
+      "readOnlyHint": true,
+      "title": "Show a graft's op log"
+    },
+    "description": "Show a graft's op log: every write, rename and delete, in order, as JSON {graft, entries: [{seq, at, kind, actor?, path?, from?, to?, blob?, mode?, target?, mtime?, base?, to?}], note}. Only virtual (fuse or nfs) grafts keep an op log; note says so when entries is empty.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "graft_log"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "readOnlyHint": false,
+      "title": "Claim files for a graft"
+    },
+    "description": "Claim files, symbols or directories for a graft, if no other live graft holds them. A path ending in '/' (or naming a directory) claims every file under it, including files created there later; scope is \"prefix\" for such a claim and \"file\" for one file or symbol. Returns JSON {graft, claims: [{path, symbol, scope, claimed, refusal}], claimed, refused}. A refused claim is a tool error with code claim_refused and the same JSON in output.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "claims": {
+          "description": "What to claim: path, path::symbol, or dir/ for every file under a directory.",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        "name": {
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "claims"
+      ],
+      "type": "object"
+    },
+    "name": "graft_claim"
+  },
+  {
+    "annotations": {
+      "readOnlyHint": true,
+      "title": "List claims"
+    },
+    "description": "List live claims and recently refused writes, as JSON {claims: [{graft, path, symbol, scope, plan}], refused: [{at, graft, path, verdict}]}. scope is \"prefix\" (every file under path, including files made later) or \"file\". refused are the last refused: N writes (default 10).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "refused": {
+          "description": "How many recent refused writes to show (default 10).",
+          "maximum": 1000,
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "type": "object"
+    },
+    "name": "graft_claims"
+  },
+  {
+    "annotations": {
+      "readOnlyHint": true,
+      "title": "Show the integrate queue"
+    },
+    "description": "Show the integrate queue as JSON {requests: [{id, state, graft, target, commit, dry_run, message, output, enqueued_at, updated_at}], total, limit}: every request with what landed (state landed), what is waiting and what stopped (state conflict or failed, with the gate output). With prune: true, list the dead requests (their graft is gone or not live) and remove them; all: true removes landed requests too, and dry_run: true lists without removing. Prune needs confirm: true unless dry_run. Prune returns JSON {prune, dry_run, removed: [{id, state, graft, target, reason}], removed_count, remaining}.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "all": {
+          "description": "With prune: remove every request, landed ones included.",
+          "type": "boolean"
+        },
+        "confirm": {
+          "description": "Required (true) to prune without dry_run.",
+          "type": "boolean"
+        },
+        "dry_run": {
+          "description": "With prune: list what would be removed and remove nothing.",
+          "type": "boolean"
+        },
+        "limit": {
+          "description": "How many recent requests to show (default 20).",
+          "maximum": 1000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "prune": {
+          "description": "List dead requests, then remove them.",
+          "type": "boolean"
+        },
+        "verbose": {
+          "description": "Include the full output of every request.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "graft_queue"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "readOnlyHint": false,
+      "title": "Rebase a graft"
+    },
+    "description": "Move a live graft onto the target branch's current head, merging its changes over Root's new files so its delta no longer applies to a stale base. Target defaults to [integrate] branch in graft.toml, else the branch Root has checked out. Returns JSON {graft, target, base, already_based, rebased, notes}: notes lists kept changes, sidecars and any conflicts to resolve (marked with <<<<<<<).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
+          "type": "string"
+        },
+        "onto": {
+          "description": "The branch whose head to move onto (default as for graft_integrate).",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "graft_rebase"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "readOnlyHint": false,
+      "title": "Replace a graft's files"
+    },
+    "description": "Make a graft's files match a directory or a revision of Root, so its delta becomes what differs from its base. The graft's files are replaced (its ignored files and layers stay). Returns JSON {graft, source, written, removed}. Give exactly one of dir and branch. Only a live writable graft can be imported into; a ref graft is refused (graft_read_only).",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "branch": {
+          "description": "Take the files from this branch or commit of Root.",
+          "type": "string"
+        },
+        "dir": {
+          "description": "Take the files from this directory (its .git is ignored).",
+          "type": "string"
+        },
+        "name": {
+          "description": "Graft name: lowercase letters, digits and hyphens (a dot becomes a hyphen), at most 40 characters.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "graft_import"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "readOnlyHint": false,
+      "title": "Approve graft.toml commands"
+    },
+    "description": "Approve the layer build commands, blueprint commands, [radar] test, [integrate] gate and sandbox write paths declared in graft.toml, so they may run. This is what lets those commands execute later, so the user should have reviewed the file at the revision being approved before confirming: this tool writes the approval, it does not review the file for you. Returns JSON {ref, base, approved: [...], already_approved: [...], note}. Needs confirm: true.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "confirm": {
+          "description": "Required (true): approve the commands for later execution.",
+          "type": "boolean"
+        },
+        "from": {
+          "description": "Revision whose graft.toml to approve (default HEAD).",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "graft_trust"
+  },
+  {
+    "annotations": {
+      "destructiveHint": true,
+      "readOnlyHint": false,
+      "title": "Remove unused layers and leftovers"
+    },
+    "description": "Remove layer cache entries no live graft references and leftovers of interrupted builds and prunes, plus unreferenced delta blobs. Never removes a referenced layer. With dry_run: true it reports what would be freed without removing anything (no blobs or trash are touched). Returns JSON {dry_run, removed_layers, freed_bytes, kept, busy, blobs_removed, blobs_freed_bytes, trash_removed}. Needs confirm: true unless dry_run.",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "confirm": {
+          "description": "Required (true) to remove anything.",
+          "type": "boolean"
+        },
+        "dry_run": {
+          "description": "Report what would be removed and remove nothing.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "name": "graft_gc"
   }
 ]

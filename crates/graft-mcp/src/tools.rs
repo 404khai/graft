@@ -457,6 +457,154 @@ pub fn tools() -> Vec<Tool> {
             }),
             ToolAnnotations::new().read_only(false).destructive(true),
         ),
+        tool(
+            "graft_root",
+            "Show the Root",
+            "Describe the Root this server runs for, as JSON {root, path, repository, first_commit, head: {commit, branch}, registered, grafts, schema, database, second_roots: [{root, path, path_state, why}]}. second_roots names another Root registered for the same repository (git's common directory): grafts in the two can never be integrated. Call it to see the repository's current head and how many grafts exist without listing them all.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "A path inside the repository to describe. Defaults to the directory this server runs in."}
+                },
+                "additionalProperties": false
+            }),
+            read_only(),
+        ),
+        tool(
+            "graft_env",
+            "Show a graft's blueprint environment",
+            "Print a graft's resolved blueprint environment, as JSON {graft, blueprint, variables: [{name, value, redacted}]}. Secret-looking names (*KEY*, *TOKEN*, *SECRET*, *PASSWORD*) are redacted unless reveal: true, which needs confirm: true. Returns an empty variables list when the graft has no blueprint.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": NAME},
+                    "reveal": {"type": "boolean", "description": "Show values of secret-looking names instead of redacting them. Needs confirm: true."},
+                    "confirm": {"type": "boolean", "description": "Required (true) with reveal: the user asked to see secrets."}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+            read_only(),
+        ),
+        tool(
+            "graft_log",
+            "Show a graft's op log",
+            "Show a graft's op log: every write, rename and delete, in order, as JSON {graft, entries: [{seq, at, kind, actor?, path?, from?, to?, blob?, mode?, target?, mtime?, base?, to?}], note}. Only virtual (fuse or nfs) grafts keep an op log; note says so when entries is empty.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": NAME}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+            read_only(),
+        ),
+        tool(
+            "graft_claim",
+            "Claim files for a graft",
+            "Claim files, symbols or directories for a graft, if no other live graft holds them. A path ending in '/' (or naming a directory) claims every file under it, including files created there later; scope is \"prefix\" for such a claim and \"file\" for one file or symbol. Returns JSON {graft, claims: [{path, symbol, scope, claimed, refusal}], claimed, refused}. A refused claim is a tool error with code claim_refused and the same JSON in output.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": NAME},
+                    "claims": {"type": "array", "items": {"type": "string"}, "minItems": 1, "description": "What to claim: path, path::symbol, or dir/ for every file under a directory."}
+                },
+                "required": ["name", "claims"],
+                "additionalProperties": false
+            }),
+            writes(),
+        ),
+        tool(
+            "graft_claims",
+            "List claims",
+            "List live claims and recently refused writes, as JSON {claims: [{graft, path, symbol, scope, plan}], refused: [{at, graft, path, verdict}]}. scope is \"prefix\" (every file under path, including files made later) or \"file\". refused are the last refused: N writes (default 10).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "refused": {"type": "integer", "minimum": 0, "maximum": 1000, "description": "How many recent refused writes to show (default 10)."}
+                },
+                "additionalProperties": false
+            }),
+            read_only(),
+        ),
+        tool(
+            "graft_queue",
+            "Show the integrate queue",
+            "Show the integrate queue as JSON {requests: [{id, state, graft, target, commit, dry_run, message, output, enqueued_at, updated_at}], total, limit}: every request with what landed (state landed), what is waiting and what stopped (state conflict or failed, with the gate output). With prune: true, list the dead requests (their graft is gone or not live) and remove them; all: true removes landed requests too, and dry_run: true lists without removing. Prune needs confirm: true unless dry_run. Prune returns JSON {prune, dry_run, removed: [{id, state, graft, target, reason}], removed_count, remaining}.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "How many recent requests to show (default 20)."},
+                    "verbose": {"type": "boolean", "description": "Include the full output of every request."},
+                    "prune": {"type": "boolean", "description": "List dead requests, then remove them."},
+                    "all": {"type": "boolean", "description": "With prune: remove every request, landed ones included."},
+                    "dry_run": {"type": "boolean", "description": "With prune: list what would be removed and remove nothing."},
+                    "confirm": {"type": "boolean", "description": "Required (true) to prune without dry_run."}
+                },
+                "additionalProperties": false
+            }),
+            read_only(),
+        ),
+        tool(
+            "graft_rebase",
+            "Rebase a graft",
+            "Move a live graft onto the target branch's current head, merging its changes over Root's new files so its delta no longer applies to a stale base. Target defaults to [integrate] branch in graft.toml, else the branch Root has checked out. Returns JSON {graft, target, base, already_based, rebased, notes}: notes lists kept changes, sidecars and any conflicts to resolve (marked with <<<<<<<).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": NAME},
+                    "onto": {"type": "string", "description": "The branch whose head to move onto (default as for graft_integrate)."}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+            writes(),
+        ),
+        tool(
+            "graft_import",
+            "Replace a graft's files",
+            "Make a graft's files match a directory or a revision of Root, so its delta becomes what differs from its base. The graft's files are replaced (its ignored files and layers stay). Returns JSON {graft, source, written, removed}. Give exactly one of dir and branch. Only a live writable graft can be imported into; a ref graft is refused (graft_read_only).",
+            json!({
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": NAME},
+                    "dir": {"type": "string", "description": "Take the files from this directory (its .git is ignored)."},
+                    "branch": {"type": "string", "description": "Take the files from this branch or commit of Root."}
+                },
+                "required": ["name"],
+                "additionalProperties": false
+            }),
+            writes(),
+        ),
+        tool(
+            "graft_trust",
+            "Approve graft.toml commands",
+            "Approve the layer build commands, blueprint commands, [radar] test, [integrate] gate and sandbox write paths declared in graft.toml, so they may run. This is what lets those commands execute later, so the user should have reviewed the file at the revision being approved before confirming: this tool writes the approval, it does not review the file for you. Returns JSON {ref, base, approved: [...], already_approved: [...], note}. Needs confirm: true.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "from": {"type": "string", "description": "Revision whose graft.toml to approve (default HEAD)."},
+                    "confirm": {"type": "boolean", "description": "Required (true): approve the commands for later execution."}
+                },
+                "additionalProperties": false
+            }),
+            ToolAnnotations::new().read_only(false).destructive(true),
+        ),
+        tool(
+            "graft_gc",
+            "Remove unused layers and leftovers",
+            "Remove layer cache entries no live graft references and leftovers of interrupted builds and prunes, plus unreferenced delta blobs. Never removes a referenced layer. With dry_run: true it reports what would be freed without removing anything (no blobs or trash are touched). Returns JSON {dry_run, removed_layers, freed_bytes, kept, busy, blobs_removed, blobs_freed_bytes, trash_removed}. Needs confirm: true unless dry_run.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "dry_run": {"type": "boolean", "description": "Report what would be removed and remove nothing."},
+                    "confirm": {"type": "boolean", "description": "Required (true) to remove anything."}
+                },
+                "additionalProperties": false
+            }),
+            ToolAnnotations::new().read_only(false).destructive(true),
+        ),
     ]
 }
 
@@ -906,6 +1054,129 @@ pub fn invocation(name: &str, args: &JsonObject) -> Result<Invocation, String> {
             }
             optional(args, "path", a)?;
         }
+        "graft_root" => {
+            a.push("root".to_owned());
+            if let Some(path) = word(args, "path")? {
+                a.push(path);
+            }
+        }
+        "graft_env" => {
+            let reveal = flag(args, "reveal")?;
+            if reveal && !flag(args, "confirm")? {
+                return Err(
+                    "graft_env with reveal shows secret values: pass confirm: true only if the user asked to see them"
+                        .to_owned(),
+                );
+            }
+            a.push("env".to_owned());
+            a.push(required(args, "name")?);
+            if reveal {
+                a.push("--reveal".to_owned());
+            }
+        }
+        "graft_log" => {
+            a.push("log".to_owned());
+            a.push(required(args, "name")?);
+        }
+        "graft_claim" => {
+            a.push("claim".to_owned());
+            a.push(required(args, "name")?);
+            for c in strings(args, "claims")? {
+                if c.starts_with('-') {
+                    return Err("claims must not start with '-'".to_owned());
+                }
+                a.push(c);
+            }
+        }
+        "graft_claims" => {
+            a.push("claims".to_owned());
+            if let Some(n) = args.get("refused").filter(|v| !v.is_null()) {
+                let n = n
+                    .as_u64()
+                    .filter(|n| *n <= 1000)
+                    .ok_or("refused must be an integer from 0 to 1000")?;
+                a.push(format!("--refused={n}"));
+            }
+        }
+        "graft_queue" => {
+            let prune = flag(args, "prune")?;
+            let dry_run = flag(args, "dry_run")?;
+            let all = flag(args, "all")?;
+            if (all || dry_run) && !prune {
+                return Err("graft_queue takes all and dry_run only with prune: true".to_owned());
+            }
+            if prune && !dry_run && !flag(args, "confirm")? {
+                return Err(
+                    "graft_queue with prune removes queue records: pass confirm: true to do it, or dry_run: true to check first"
+                        .to_owned(),
+                );
+            }
+            a.push("queue".to_owned());
+            if let Some(limit) = args.get("limit").filter(|v| !v.is_null()) {
+                let limit = limit
+                    .as_u64()
+                    .filter(|n| (1..=1000).contains(n))
+                    .ok_or("limit must be an integer from 1 to 1000")?;
+                a.push(format!("--limit={limit}"));
+            }
+            if flag(args, "verbose")? {
+                a.push("--verbose".to_owned());
+            }
+            if prune {
+                a.push("--prune".to_owned());
+                if all {
+                    a.push("--all".to_owned());
+                }
+                if dry_run {
+                    a.push("--dry-run".to_owned());
+                }
+            }
+        }
+        "graft_rebase" => {
+            a.push("rebase".to_owned());
+            a.push(required(args, "name")?);
+            option(a, "--onto", word(args, "onto")?);
+        }
+        "graft_import" => {
+            let dir = word(args, "dir")?;
+            let branch = word(args, "branch")?;
+            match (&dir, &branch) {
+                (None, None) => {
+                    return Err("pass dir (a directory) or branch (a revision of Root)".to_owned());
+                }
+                (Some(_), Some(_)) => {
+                    return Err("graft_import takes dir or branch, not both".to_owned());
+                }
+                _ => {}
+            }
+            a.push("import".to_owned());
+            a.push(required(args, "name")?);
+            option(a, "--dir", dir);
+            option(a, "--branch", branch);
+        }
+        "graft_trust" => {
+            if !flag(args, "confirm")? {
+                return Err(
+                    "graft_trust approves the commands in graft.toml so they may run: pass confirm: true only after the user reviewed the file"
+                        .to_owned(),
+                );
+            }
+            a.push("trust".to_owned());
+            option(a, "--from", word(args, "from")?);
+        }
+        "graft_gc" => {
+            let dry_run = flag(args, "dry_run")?;
+            if !dry_run && !flag(args, "confirm")? {
+                return Err(
+                    "graft_gc removes unused layers and leftovers: pass confirm: true to do it, or dry_run: true to check first"
+                        .to_owned(),
+                );
+            }
+            a.push("gc".to_owned());
+            if dry_run {
+                a.push("--dry-run".to_owned());
+            }
+        }
         _ => return Err(format!("no tool {name}")),
     }
     // Every command whose result is more than text answers in JSON.
@@ -923,6 +1194,16 @@ pub fn invocation(name: &str, args: &JsonObject) -> Result<Invocation, String> {
             | "graft_ref"
             | "graft_materialize"
             | "graft_land"
+            | "graft_root"
+            | "graft_env"
+            | "graft_log"
+            | "graft_claim"
+            | "graft_claims"
+            | "graft_queue"
+            | "graft_rebase"
+            | "graft_import"
+            | "graft_trust"
+            | "graft_gc"
     ) {
         inv.args.insert(1, "--json".to_owned());
     }
@@ -1194,6 +1475,126 @@ mod tests {
                 "--update-checkout",
                 "--allow-dirty"
             ]
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)] // one success and one refusal per new tool
+    fn new_tools_build_arguments_and_refuse_bad_calls() {
+        assert_eq!(call("graft_root", json!({})).unwrap(), ["root", "--json"]);
+        assert_eq!(
+            call("graft_root", json!({"path": "sub"})).unwrap(),
+            ["root", "--json", "sub"]
+        );
+        assert!(call("graft_root", json!({"path": "-x"})).is_err());
+
+        assert_eq!(
+            call("graft_env", json!({"name": "a"})).unwrap(),
+            ["env", "--json", "a"]
+        );
+        assert_eq!(
+            call(
+                "graft_env",
+                json!({"name": "a", "reveal": true, "confirm": true})
+            )
+            .unwrap(),
+            ["env", "--json", "a", "--reveal"]
+        );
+        let e = call("graft_env", json!({"name": "a", "reveal": true})).unwrap_err();
+        assert!(e.contains("confirm: true"), "{e}");
+        assert!(call("graft_env", json!({})).is_err());
+
+        assert_eq!(
+            call("graft_log", json!({"name": "a"})).unwrap(),
+            ["log", "--json", "a"]
+        );
+        assert!(call("graft_log", json!({})).is_err());
+
+        assert_eq!(
+            call(
+                "graft_claim",
+                json!({"name": "a", "claims": ["src/", "lib.py::f"]})
+            )
+            .unwrap(),
+            ["claim", "--json", "a", "src/", "lib.py::f"]
+        );
+        assert!(call("graft_claim", json!({"name": "a", "claims": []})).is_err());
+        assert!(call("graft_claim", json!({"name": "a", "claims": ["-x"]})).is_err());
+
+        assert_eq!(
+            call("graft_claims", json!({})).unwrap(),
+            ["claims", "--json"]
+        );
+        assert_eq!(
+            call("graft_claims", json!({"refused": 5})).unwrap(),
+            ["claims", "--json", "--refused=5"]
+        );
+        assert!(call("graft_claims", json!({"refused": 1001})).is_err());
+
+        assert_eq!(call("graft_queue", json!({})).unwrap(), ["queue", "--json"]);
+        assert_eq!(
+            call(
+                "graft_queue",
+                json!({"limit": 5, "verbose": true, "prune": true, "all": true, "dry_run": true})
+            )
+            .unwrap(),
+            [
+                "queue",
+                "--json",
+                "--limit=5",
+                "--verbose",
+                "--prune",
+                "--all",
+                "--dry-run"
+            ]
+        );
+        let e = call("graft_queue", json!({"prune": true})).unwrap_err();
+        assert!(e.contains("confirm: true"), "{e}");
+        assert!(call("graft_queue", json!({"all": true})).is_err());
+
+        assert_eq!(
+            call("graft_rebase", json!({"name": "a", "onto": "main"})).unwrap(),
+            ["rebase", "--json", "a", "--onto", "main"]
+        );
+        assert!(call("graft_rebase", json!({})).is_err());
+
+        assert_eq!(
+            call("graft_import", json!({"name": "a", "dir": "/tmp/out"})).unwrap(),
+            ["import", "--json", "a", "--dir", "/tmp/out"]
+        );
+        assert_eq!(
+            call("graft_import", json!({"name": "a", "branch": "main"})).unwrap(),
+            ["import", "--json", "a", "--branch", "main"]
+        );
+        assert!(call("graft_import", json!({"name": "a"})).is_err());
+        assert!(
+            call(
+                "graft_import",
+                json!({"name": "a", "dir": "/tmp", "branch": "main"})
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            call("graft_trust", json!({"confirm": true})).unwrap(),
+            ["trust", "--json"]
+        );
+        assert_eq!(
+            call("graft_trust", json!({"from": "HEAD~1", "confirm": true})).unwrap(),
+            ["trust", "--json", "--from", "HEAD~1"]
+        );
+        let e = call("graft_trust", json!({})).unwrap_err();
+        assert!(e.contains("confirm: true"), "{e}");
+
+        assert_eq!(
+            call("graft_gc", json!({"dry_run": true})).unwrap(),
+            ["gc", "--json", "--dry-run"]
+        );
+        let e = call("graft_gc", json!({})).unwrap_err();
+        assert!(e.contains("confirm: true"), "{e}");
+        assert_eq!(
+            call("graft_gc", json!({"confirm": true})).unwrap(),
+            ["gc", "--json"]
         );
     }
 
