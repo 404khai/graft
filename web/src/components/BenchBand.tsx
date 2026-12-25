@@ -37,9 +37,9 @@ export function BenchBand() {
 
       <p className="band-note">
         Virtual grafts: {BAND.create.method}, which writes metadata instead of copying files. Medians
-        over three runs on a 4-vCPU VM with a dedicated XFS volume, four agents per fixture (one on
-        the largest). The reflink numbers, the workloads and where grafts lose are all on the
-        benchmarks page.
+        over two or three runs on a 4-vCPU VM with a dedicated XFS volume, four agents per fixture
+        (one on the largest). The reflink numbers, the workloads and where grafts lose are all on
+        the benchmarks page.
       </p>
     </section>
   );

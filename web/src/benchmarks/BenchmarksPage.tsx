@@ -24,9 +24,10 @@ export function Benchmarks() {
             <h1>Measured, not promised.</h1>
           </div>
           <p>
-            Four agents per fixture, each creating a workspace one after another on a 4-vCPU cloud
-            VM with a dedicated XFS volume (reflinks), then a command that shows the workspace is
-            usable. Medians over three runs; every spread is in the run directory each table links.
+            Four agents per fixture (one on the largest), each creating a workspace one after
+            another on a 4-vCPU cloud VM with a dedicated XFS volume (reflinks), then a command
+            that shows the workspace is usable. Medians over two or three runs; every spread is in
+            the run directory each table links.
           </p>
         </div>
 

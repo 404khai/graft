@@ -18,10 +18,10 @@ const results: Result[] = [
     icon: <><rect x="2" y="10" width="4" height="8" /><rect x="8" y="6" width="4" height="12" /><rect x="14" y="2" width="4" height="16" /></>,
     cards: [
       { label: "macOS · APFS · 200k files", text: "4 grafts add 302 MiB. 4 worktrees add 5.5 GiB." },
-      { label: "Linux · XFS · 1k files", text: "8 grafts add 6 MiB. 8 worktrees add 62 MiB." },
+      { label: "Linux · XFS · 1k files", text: "4 grafts add 2.5 MiB. 4 worktrees add 30.4 MiB." },
     ],
     statement: "A graft costs what the agent changes, not what the repo weighs. Unchanged files share disk blocks with Root.",
-    source: "linux-x86_64-xfs/ · macos-arm64-apfs-large/ · medians",
+    source: "linux-x86_64-xfs-2026-12-16/ · macos-arm64-apfs-large/ · medians",
   },
   {
     id: "create",
@@ -29,7 +29,7 @@ const results: Result[] = [
     icon: <path d="M11 2 4 11h5l-1 7 7-9h-5z" />,
     cards: [
       { label: "macOS · NFS backend · 200k files", text: "Create 4 grafts in 49 ms. 4 worktrees take 24 s." },
-      { label: "macOS · NFS backend · 200k files", text: "Prune a graft in 55 ms. A worktree takes 12 s." },
+      { label: "macOS · NFS backend · 200k files", text: "Prune a graft in 21 ms. A worktree takes 13 s." },
     ],
     statement: "Virtual grafts write metadata, not files. Creating and pruning one doesn't grow with the repo.",
     source: "macos-arm64-apfs-large/ · medians",
@@ -39,11 +39,11 @@ const results: Result[] = [
     label: "Shared layers",
     icon: <><rect x="3" y="3" width="6" height="6" /><rect x="11" y="3" width="6" height="6" /><rect x="3" y="11" width="6" height="6" /><rect x="11" y="11" width="6" height="6" /></>,
     cards: [
-      { label: "Linux · XFS · 1k files", text: "Later agents are ready to test in 187 ms. A worktree needs 424 ms." },
+      { label: "Linux · XFS · 1k files", text: "Later agents are ready to test in 253 ms. A worktree needs 658 ms." },
       { label: "Layer cache", text: "node_modules is built once per lockfile, then shared by every graft." },
     ],
     statement: "Install once. Every graft after the first starts with its dependencies already in place.",
-    source: "linux-x86_64-xfs/ · medians",
+    source: "linux-x86_64-xfs-2026-12-16/ · medians",
   },
   {
     id: "radar",

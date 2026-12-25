@@ -2,9 +2,9 @@ import { Icon } from "./Icon";
 import { DitherTree, type TreeSpec } from "./art/DitherTree";
 // Illustrative session. Replace with captured `graft` output before launch.
 const grafts = [
-  { name: "auth", time: "49 ms", disk: "7.7 MiB" },
-  { name: "api", time: "48 ms", disk: "7.6 MiB" },
-  { name: "billing", time: "51 ms", disk: "7.7 MiB" },
+  { name: "auth", time: "45 ms", disk: "44 KiB" },
+  { name: "api", time: "45 ms", disk: "44 KiB" },
+  { name: "billing", time: "45 ms", disk: "44 KiB" },
 ];
 
 const SHOT_TREES: TreeSpec[] = [
