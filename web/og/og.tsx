@@ -28,7 +28,7 @@ function Card() {
           <span>graft</span>
         </div>
         <h1>One root. Every agent its own <em>graft.</em></h1>
-        <p>Copy‑on‑write workspaces for parallel coding agents. A graft costs only what the agent changes.</p>
+        <p>Copy-on-write workspaces for parallel coding agents. Stop duplicating your repo for every agent.</p>
         <div className="og-row">
           <span className="og-pill"><i />Linux &amp; macOS</span>
           <code>$ brew install 404khai/graft/graft</code>
