@@ -400,7 +400,7 @@ pub fn cmd_bud(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
     }
     // The virtual backends and their daemon mount are other seams: refuse
     // honestly rather than fork a reflink tree the way the kernel would copy.
-    fail_code("not_ported", "budding a ${g.backend} graft needs the daemon mount seam; bloodgraft's daemon does not mount virtual grafts yet")
+    fail_code("not_ported", "budding a ${g.backend} graft needs a virtual graft; the daemon mounts grafts but grafting a bud from a reflink graft is not ported yet")
 }
 
 // ---- materialize / import (ADR 0020, ADR 0042) ----
@@ -1742,9 +1742,9 @@ pub fn cmd_ref(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
         if g.kind != "ref" {
             return fail_code("failed", "a graft named $name already exists and is not a read-only ref graft; prune it (`graft prune $name`) to let `graft ref` use that name")
         }
-        return fail_code("not_ported", "graft $name is a ref graft, but mounting a read-only virtual graft needs the daemon/FUSE seam, which bloodgraft has not ported yet")
+        return fail_code("not_ported", "graft $name is a ref graft, but mounting a read-only ref graft through the daemon is not wired yet")
     }
-    fail_code("not_ported", "creating a read-only ref graft needs a virtual filesystem (fuse on Linux, nfs on macOS) and the daemon mount seam, neither of which bloodgraft has ported yet")
+    fail_code("not_ported", "creating a read-only ref graft is not wired to the daemon mount yet")
 }
 
 pub fn cmd_compare(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
@@ -1759,7 +1759,7 @@ pub fn cmd_compare(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.S
         .Some(_) => (),
         .None => return fail_code("bad_revision", "$rev does not resolve to a commit: cannot resolve \"$rev\" to a commit"),
     }
-    fail_code("not_ported", "graft compare runs both sides under the gate's confinement and needs a ref graft; the daemon/FUSE and sandbox seams are not ported yet")
+    fail_code("not_ported", "graft compare runs both sides under the gate's confinement and needs a ref graft, which is not wired to the daemon mount yet")
 }
 
 // ---- reopen (ADR 0063; the integrate queue lands grafts) ----

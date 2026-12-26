@@ -318,7 +318,7 @@ fn json_after_subcommand(name: str) -> bool {
 // Is this command not yet ported in bloodgraft? Returns the refusal reason.
 pub fn unavailable_reason(name: str) -> Option<str> {
     if name == "graft_ref" || name == "graft_compare" {
-        return .Some("$name is not yet available in bloodgraft: ref grafts and the compare command need a virtual filesystem (fuse on Linux, nfs on macOS) and the daemon mount seam, neither ported yet".clone())
+        return .Some("$name is not yet available in bloodgraft: ref graft records and the compare command are not wired to the daemon mount yet".clone())
     }
     Option.None
 }
