@@ -28,7 +28,7 @@ Blood as it stands (no such item yet).
 | 2 | graft-store: SQLite schema v14, migrations 1..14, WAL | done — imports the exact 14 migrations; reads Rust DBs and Rust reads its DBs | cross-read test both directions (see below) | — |
 | 3 | graft-root: git object access (loose + pack, ofs/ref delta), refs, commit/tree | partial — read path done (loose + pack v2, delta chains, refs, packed-refs, `~`); writes loose objects + pin refs; no commit creation yet | packed commit/tree reads verified on `tree-10k` (`git_tests.blood`) | — |
 | 4 | graft-root: reflink backend, `new`, checkout, git index | done for `new` on ext4 copy fallback; FICLONE attempted via ioctl, falls back to copy with one warning; writes a valid `.git` + index (`git status` agrees with `graft status`) | `new` exit code, RootId, tree, `git status` in graft | table below |
-| 5 | graft-cli: `init`, `root`, `forget`, `new`, `ls`, `path`, `status`, `diff`, `prune`, `adopt`, `exec`, `log`, `doctor`, `radar` | partial — these 14 verbs exist; JSON shapes are a subset of Rust's; `ls` disk/saves columns not measured (printed `-`); `doctor` does not probe real fs type yet | `parity.sh`: 12/12 checks pass | table below |
+| 5 | graft-cli: `init`, `root`, `forget`, `new`, `ls`, `path`, `status`, `diff`, `prune`, `adopt`, `exec`, `log`, `doctor`, `radar`, `materialize --branch`, `claim`, `claims`, `queue`, `stats`, `telemetry`, `fsck`, `gc`, `env` | partial — these 23 verbs exist; JSON shapes are a subset of Rust's; `ls` disk/saves columns not measured (printed `-`); `doctor` does not probe real fs type; `materialize` has no `--dir`, `import`, `ref` integration, or author/trailer flags yet | `parity.sh`: 15/15 checks pass (includes materialize branch tree + subject, claim/claims) | table below |
 | 6 | graft-cli remaining verbs (`ref`, `compare`, `materialize`, `import`, `bud`, `ring`, `rewind`, `plan`, `claim`, `claims`, `ports`, `run`, `integrate`, `land`, `queue`, `rebase`, `reopen`, `trust`, `gc`, `daemon`, `mcp`, `stats`, `telemetry`, `fsck`, `env`, `blueprints`) | todo | — | — |
 | 7 | graft-radar: symbol scan (`rs`/`ts`/`tsx`/`py`/`go`) + overlaps | done for the scan/liblice slice (see REPORT.md, spike); `graft radar` CLI ported for path/symbol overlap with a simplified output (no hunks detail, no behaviour checks) | scan + overlaps outputs byte-identical to Rust; `radar` exit code + overlap set matched | table below + REPORT.md |
 | 8 | graft-fs virtual backends: FUSE (Linux), NFS (macOS), delta write path, op log | todo (delta store / op log tables exist in schema v14, no writer yet) | — | — |
@@ -54,7 +54,14 @@ the `written-by` sidecar (written by `init`; not yet compared), copy-warning
 `new [--from REF] [--backend reflink] [--json]`, `ls [--json] [--disk]`,
 `path`, `status [--json]`, `diff [--stat]`, `prune [--force|--discard] [--dry-run]`,
 `adopt [--name]`, `exec -- cmd...`, `log`, `radar [--json]`,
+`materialize <name> --branch <branch> [--append] [--parent REV] [-m MSG] [--push] [--dry-run] [--json]`,
+`claim <name> <path>... [--json]`, `claims [--json]`, `queue [--json]`, `stats [--json]`,
+`telemetry [status|on|off] [--json]`, `fsck`, `gc [--dry-run]`, `env <name>`,
 plus the scanner verbs used by the benchmark (`dump`, `scan`, `defslist`, `overlaps`).
+
+`prune` preserves work that is already on a Root branch (as `materialize --branch`
+leaves it), matching Rust: a graft whose changed files all match a branch is
+removed without `--force`; an unmaterialized edit still refuses (`work_would_be_lost`).
 
 ### Verified with the Rust binary (`./bloodgraft/parity.sh`)
 
@@ -69,6 +76,9 @@ Same fixture at the same path, Rust `graft 0.5.0` vs Blood `bloodgraft`:
 | `diff --stat` totals | identical |
 | `status --json`: name, state, base, changes[] | identical |
 | `prune` on a dirty graft | both refuse, exit 1 |
+| `prune` after `materialize --branch` | both do not refuse (work preserved on the branch) |
+| `materialize --branch`: commit tree sha and subject | identical |
+| `claim`/`claims --json` | identical claim set and exit codes |
 | cross-read: Blood CLI on a Rust-created Root/graft (`root`, `ls`, `diff`) | works |
 | cross-read: Rust CLI on a Blood-created Root/graft (`root`, `ls`, `status`, `diff`) | works |
 | `git status --short` inside a Blood-created graft | matches `graft status` |
@@ -142,6 +152,15 @@ this box and is recorded there as a non-result.
 - **`ls` disk/saves columns**: printed as `-`; Blood does not yet sum
   `st_blocks` for unshared bytes, so `--disk` and `saves_percent` are not
   computed.
+- **`materialize --push`**: runs `git push origin <branch>` from Root via
+  `Process`; no push-rejected/push-failed reconciliation logic beyond the
+  refusal code, and no `--message-file`/`--author`/`--trailer` options.
+- **`fsck`**: checks that each reflink graft's working tree exists and
+  reports op/blob counts from the schema; it does not re-hash blobs or
+  replay op logs yet (there are no delta writers yet).
+- **`gc`**: sweeps unreferenced blobs on disk by `delta`/`ring_delta`
+  references and counts unused layers; it does not delete layer directories
+  or hold layer locks yet.
 - **`doctor`**: prints a fixed platform report (no real filesystem-type
   probe or FUSE/NFS availability check yet).
 - **`diff` algorithm**: line LCS (prefix/suffix trimmed, whole-block fallback

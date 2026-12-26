@@ -55,5 +55,14 @@ fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
         return fail_code("backend_unsupported", "bud, ring and rewind need a virtual graft (reflink grafts hold no delta); the fuse/nfs backends are not ported yet")
     }
     if cmd == "radar" { return cmd_radar(ctx, rest) }
+    if cmd == "claim" { return cmd_claim(ctx, rest) }
+    if cmd == "claims" { return cmd_claims(ctx, rest) }
+    if cmd == "queue" { return cmd_queue(ctx, rest) }
+    if cmd == "stats" { return cmd_stats(ctx, rest) }
+    if cmd == "telemetry" { return cmd_telemetry(ctx, rest) }
+    if cmd == "fsck" { return cmd_fsck(ctx, rest) }
+    if cmd == "gc" { return cmd_gc(ctx, rest) }
+    if cmd == "env" { return cmd_env(ctx, rest) }
+    if cmd == "materialize" { return cmd_materialize(ctx, rest) }
     return fail_code("invalid_arguments", "unknown command \"$cmd\"")
 }

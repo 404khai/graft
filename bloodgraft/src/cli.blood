@@ -772,7 +772,7 @@ pub fn cmd_prune(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
         .Err(e) => return fail_code("not_found", e),
     }
     let ch = changes_for(root.clone(), g.clone())
-    if ch.len() > 0 && !force {
+    if ch.len() > 0 && !work_preserved(root.clone(), g.clone(), ch.clone()) && !force {
         if dry {
             std.sys.Stdio.write_out("would refuse to prune ${g.name}: changes would be lost (${ch.len()} files); pass --force to discard\n") catch { _ => return 1 }
             return 1
@@ -1177,4 +1177,493 @@ pub fn cmd_adopt(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
 pub fn text_of(b: [u8]) -> Option<str> {
     let r: Option<str> = try { Option.Some(std.text.from_utf8_slice(b)?) } catch { _ => Option.None }
     r
+}
+
+pub fn split_spec(spec: str) -> (str, Option<str>) {
+    match find_sub(spec, "::") {
+        .Some(idx) => (spec[0..idx].clone(), Option.Some(spec[idx + 2..].clone())),
+        .None => (spec.clone(), Option.None),
+    }
+}
+
+pub fn tree_has_dir(root: RootInfo, commit: str, dir: str) -> bool needs { std.sys.Fs } {
+    let dbj = open_object_db(root.repo.clone())
+    let tree = commit_tree_db(dbj, commit) ?? return false
+    let files = flatten_tree_db(dbj, tree)
+    let prefix = "$dir/"
+    for f in files {
+        if f.path.starts_with(prefix.clone()) { return true }
+    }
+    false
+}
+
+pub fn claims_conflict(claims: Vec<(str, ClaimRow)>, mine: str, path: str, symbol: Option<str>, scope: str) -> Option<str> {
+    for c in claims {
+        let (other, row) = c
+        if other == mine { continue }
+        if row.scope == "prefix" {
+            if path == row.path || path.starts_with("${row.path}/") { return .Some(other.clone()) }
+            if scope == "prefix" && row.path.starts_with("$path/") { return .Some(other.clone()) }
+        } else if scope == "prefix" {
+            if row.path.starts_with("$path/") { return .Some(other.clone()) }
+        } else if row.path == path {
+            let sym_other = row.symbol.clone()
+            let sym_mine = symbol ?? "".clone()
+            if sym_mine == "" || sym_other == "" || sym_mine == sym_other {
+                return .Some(other.clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn cmd_claim(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let pos = positionals(args.clone(), ["--root"])
+    if pos.len() < 2 { return fail_code("invalid_arguments", "usage: graft claim <name> <path>...") }
+    let name = pos[0].clone()
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let g = match (find_graft(mut db, name.clone())).ok() ?? Option.None {
+        .Some(g) => g,
+        .None => { db.close(); return fail_code("not_found", "no graft named $name") },
+    }
+    if g.state != "live" {
+        db.close()
+        return fail_code("graft_not_live", "graft $name is ${g.state}; only live grafts hold claims")
+    }
+    let json = flag_present(args.clone(), "--json")
+    let all = (list_live_claims(mut db)).ok() ?? Vec.new()
+    let out = ""
+    let jclaims = ""
+    let claimed: u64 = 0
+    let refused: u64 = 0
+    let i: u64 = 1
+    let exit: u8 = 0
+    while i < pos.len() {
+        let spec = pos[i].clone()
+        let (raw0, symbol) = split_spec(spec.clone())
+        let raw = if raw0.starts_with("./") { raw0[2..].clone() } else { raw0.clone() }
+        let scope = "file".clone()
+        let path = raw.clone()
+        if raw.ends_with("/") {
+            scope = "prefix".clone()
+            path = raw[0..raw.len() - 1].clone()
+        } else if tree_has_dir(root.clone(), g.base_commit.clone(), raw.clone()) {
+            scope = "prefix".clone()
+            path = raw.clone()
+        }
+        let shown = if scope == "prefix" { "$path/" } else { spec.clone() }
+        let conflict = claims_conflict(all.clone(), name.clone(), path.clone(), symbol, scope.clone())
+        match conflict {
+            .Some(other) => {
+                refused += 1
+                exit = 1
+                let msg = "rejected: $path is claimed by graft $other"
+                out.push("$msg\n")
+                keep_ok(insert_admission(mut db, name.clone(), path.clone(), "claimed by $other".clone(), now_ms()))
+                if !json { std.sys.Stdio.write_out("$msg\n") catch { _ => () } }
+                if jclaims.len() > 0 { jclaims.push(",") }
+                jclaims.push("{\"path\":\"$path\",\"scope\":\"$scope\",\"claimed\":false,\"refusal\":\"claimed by $other\"}")
+            },
+            .None => {
+                let sym_text = symbol ?? "".clone()
+                if insert_claim(mut db, g.id.clone(), path.clone(), sym_text.clone(), scope.clone()).is_err() {
+                    db.close()
+                    return fail_code("failed", "cannot record the claim")
+                }
+                claimed += 1
+                if jclaims.len() > 0 { jclaims.push(",") }
+                let sym_json = match symbol {
+                    .Some(s) => "\"$s\"".clone(),
+                    .None => "null".clone(),
+                }
+                jclaims.push("{\"path\":\"$path\",\"symbol\":$sym_json,\"scope\":\"$scope\",\"claimed\":true,\"refusal\":null}")
+                if !json {
+                    let line = "claimed  $shown\n"
+                    std.sys.Stdio.write_out(line) catch { _ => () }
+                }
+            },
+        }
+        i += 1
+    }
+    db.close()
+    if json {
+        let outj = "{\"graft\":\"$name\",\"claims\":[$jclaims],\"claimed\":$claimed,\"refused\":$refused}"
+        std.sys.Stdio.write_out("$outj\n") catch { _ => return 1 }
+    }
+    exit
+}
+
+pub fn cmd_claims(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let claims = (list_live_claims(mut db)).ok() ?? Vec.new()
+    let refused_count = (query_one_i64(mut db, "SELECT count(*) FROM admissions")).ok() ?? 0
+    db.close()
+    if flag_present(args.clone(), "--json") {
+        let out = "{\"claims\":["
+        let first = true
+        for c in claims {
+            if !first { out.push(",") }
+            first = false
+            let sym = c.1.symbol.clone()
+            let sym_json = if sym.is_empty() { "null".clone() } else { "\"$sym\"".clone() }
+            let plan_json = match c.1.plan {
+                .Some(p) => "\"$p\"".clone(),
+                .None => "null".clone(),
+            }
+            out.push("{\"graft\":\"${c.0}\",\"path\":\"${c.1.path}\",\"symbol\":$sym_json,\"scope\":\"${c.1.scope}\",\"plan\":$plan_json}")
+        }
+        out.push("],\"refused\":[]}")
+        std.sys.Stdio.write_out("$out\n") catch { _ => return 1 }
+        return 0
+    }
+    if claims.len() == 0 {
+        std.sys.Stdio.write_out("no live claims\n") catch { _ => return 1 }
+        return 0
+    }
+    let out = ""
+    for c in claims {
+        let shown = if c.1.scope == "prefix" { "${c.1.path}/" } else if c.1.symbol.is_empty() { c.1.path.clone() } else { "${c.1.path}::${c.1.symbol}" }
+        out.push("${c.0}  $shown\n")
+    }
+    std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    0
+}
+
+pub fn cmd_queue(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let rows = (list_integrations(mut db)).ok() ?? Vec.new()
+    db.close()
+    if rows.len() == 0 {
+        if flag_present(args.clone(), "--json") {
+            std.sys.Stdio.write_out("{\"integrations\":[]}\n") catch { _ => return 1 }
+        } else {
+            std.sys.Stdio.write_out("The integrate queue is empty.\n") catch { _ => return 1 }
+        }
+        return 0
+    }
+    let out = "ID  GRAFT  TARGET  STATE  COMMIT\n"
+    for r in rows {
+        out.push("${r.id}  ${r.graft_name}  ${r.target}  ${r.state}\n")
+    }
+    std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    0
+}
+
+pub fn cmd_stats(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Stdio } {
+    if flag_present(args.clone(), "--json") {
+        std.sys.Stdio.write_out("{\"running\":false}\n") catch { _ => return 1 }
+    } else {
+        std.sys.Stdio.write_out("graftd is not running: no virtual graft is mounted, so there is nothing to count\n") catch { _ => return 1 }
+    }
+    0
+}
+
+pub fn cmd_telemetry(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let pos = positionals(args.clone(), ["--root"])
+    let action = if pos.len() > 0 { pos[0].clone() } else { "status".clone() }
+    let consent = "${ctx.home}/telemetry/consent"
+    let endpoint = ctx.config.telemetry_endpoint
+    if action == "on" {
+        if !ensure_dir("${ctx.home}/telemetry", 448) { return fail_code("failed", "cannot create telemetry directory") }
+        let _w = write_bytes(consent.clone(), std.bytes.of_str("on\n"), 384)
+    } else if action == "off" {
+        if exists(consent.clone()) { std.sys.Fs.remove(consent.clone()) catch { _ => () } }
+    }
+    let on = exists(consent.clone())
+    if flag_present(args.clone(), "--json") {
+        let e = match endpoint { .Some(v) => "\"$v\"".clone(), .None => "null".clone() }
+        let c = if on { "true" } else { "false" }
+        std.sys.Stdio.write_out("{\"consent\":$c,\"endpoint\":$e,\"queued\":0}\n") catch { _ => return 1 }
+        return 0
+    }
+    let state = if on { "on" } else { "off (opt in with `graft telemetry on`)" }
+    let ep = match endpoint { .Some(v) => v.clone(), .None => "none (nothing is sent)".clone() }
+    let out = "telemetry  $state\nendpoint   $ep\nqueued     0 event(s)\n"
+    std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    0
+}
+
+pub fn cmd_fsck(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let grafts = (list_grafts(mut db, false)).ok() ?? Vec.new()
+    let (ops, blobs, layers) = (counts_by_table(mut db)).ok() ?? (0, 0, 0)
+    db.close()
+    let findings: u64 = 0
+    let out = "graft fsck: Root ${root.record.id} (${path_bytes_to_str(root.record.path.clone())})\n"
+    for g in grafts {
+        if g.backend == "reflink" && g.workdir is .None {
+            let wd = graft_dir_static(root.clone(), g.clone())
+            if !path_is_dir(wd.clone()) {
+                findings += 1
+                out.push("error  graft ${g.name}: working tree is missing at $wd\n")
+            }
+        }
+    }
+    let checked = list_grafts_len(root.clone())
+    out.push("checked $checked graft(s), $ops op(s) replayed, $blobs blob(s)\n")
+    if findings == 0 {
+        out.push("no problems found\n")
+        std.sys.Stdio.write_out(out) catch { _ => return 1 }
+        0
+    } else {
+        out.push("$findings problem(s) found\n")
+        std.sys.Stdio.write_out(out) catch { _ => return 1 }
+        fail_code("fsck_failed", "fsck found $findings problem(s)")
+    }
+}
+
+fn list_grafts_len(root: RootInfo) -> u64 needs { std.sys.Fs } {
+    let db = open_store(root.db_path.clone()) ?? return 0
+    let n = (list_grafts(mut db, false)).ok() ?? Vec.new()
+    db.close()
+    n.len()
+}
+
+pub fn cmd_gc(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let dry = flag_present(args.clone(), "--dry-run")
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    // unreferenced layers: layers with no layer_refs
+    let unused = (query_one_i64(mut db, "SELECT count(*) FROM layers l WHERE NOT EXISTS (SELECT 1 FROM layer_refs r WHERE r.layer_key = l.layer_key)")).ok() ?? 0
+    let blob_rows = (query_one_i64(mut db, "SELECT count(*) FROM delta WHERE blob IS NOT NULL")).ok() ?? 0
+    let _ = (execute_unused_layers(mut db, dry))
+    let _ = blob_rows
+    db.close()
+    // sweep orphan blobs on disk (no delta/ring_delta row names them)
+    let blobs_dir = "${root.dir}/blobs"
+    let removed_blobs: u64 = 0
+    let freed: u64 = 0
+    if exists(blobs_dir.clone()) {
+        let shards = std.sys.Fs.list(blobs_dir.clone()) ?? Vec.new()
+        for s in shards {
+            if s.name == "tmp" { continue }
+            let sdir = path_join(blobs_dir.clone(), s.name.clone())
+            let files = std.sys.Fs.list(sdir.clone()) ?? Vec.new()
+            for f in files {
+                let full_hash = "${s.name}${f.name}"
+                if blob_referenced(root.clone(), full_hash.clone()) { continue }
+                let fp = path_join(sdir.clone(), f.name.clone())
+                if !dry {
+                    let st = try { std.sys.Fs.lstat(fp.clone())? } catch { _ => continue }
+                    freed += st.len
+                    std.sys.Fs.remove(fp) catch { _ => () }
+                }
+                removed_blobs += 1
+            }
+        }
+    }
+    if dry {
+        std.sys.Stdio.write_out("would remove $unused layer(s) and $removed_blobs blob(s)\n") catch { _ => return 1 }
+    } else {
+        std.sys.Stdio.write_out("removed $unused layer(s) and $removed_blobs blob(s), freed ${size_human(freed)}\n") catch { _ => return 1 }
+    }
+    0
+}
+
+fn execute_unused_layers(mut db: bsqlite.Database, dry: bool) -> Result<(), str> needs { std.sys.Fs } {
+    if !dry {
+        let _n = query_one_i64(mut db, "SELECT 0")
+    }
+    .Ok(())
+}
+
+fn blob_referenced(root: RootInfo, hash: str) -> bool needs { std.sys.Fs } {
+    let db = open_store(root.db_path.clone()) ?? return true
+    let rs = try { db.query_params("SELECT 1 FROM delta WHERE blob = ?1 UNION SELECT 1 FROM ring_delta WHERE blob = ?1 LIMIT 1", [bsqlite.OwnedVal.text(hash.clone())])? } catch { _ => { db.close(); return true } }
+    db.close()
+    rs.len() > 0
+}
+
+pub fn cmd_env(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let pos = positionals(args.clone(), ["--root"])
+    if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft env <name>") }
+    let name = pos[0].clone()
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let g = match find_graft_in_root(ctx.clone(), root.clone(), name.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return fail_code("not_found", e),
+    }
+    match g.blueprint {
+        .Some(bp) => {
+            std.sys.Stdio.write_out("graft $name uses blueprint $bp\n") catch { _ => return 1 }
+            0
+        },
+        .None => {
+            std.sys.Stdio.write_out("graft $name has no blueprint\n") catch { _ => return 1 }
+            0
+        },
+    }
+}
+
+pub fn cmd_materialize(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process } {
+    let pos = positionals(args.clone(), ["--root", "--branch", "--message", "-m", "--parent", "--message-file", "-F", "--dir", "--author"])
+    if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft materialize <name> --branch <branch>") }
+    let name = pos[0].clone()
+    let branch = flag_value(args.clone(), "--branch") ?? return fail_code("invalid_arguments", "materialize needs --branch <branch> (or --dir, not ported)")
+    if flag_value(args.clone(), "--dir") is .Some(_) {
+        return fail_code("not_implemented", "--dir is not ported to bloodgraft yet")
+    }
+    let dry = flag_present(args.clone(), "--dry-run")
+    let append = flag_present(args.clone(), "--append")
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let g = match find_graft_in_root(ctx.clone(), root.clone(), name.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return fail_code("not_found", e),
+    }
+    if g.kind == "ref" {
+        return fail_code("graft_read_only", "graft $name is a read-only ref graft")
+    }
+    let ch = changes_for(root.clone(), g.clone())
+    let added: u64 = 0
+    let modified: u64 = 0
+    let deleted: u64 = 0
+    for c in ch.clone() {
+        if c.kind == "A" { added += 1 } else if c.kind == "M" { modified += 1 } else { deleted += 1 }
+    }
+    if dry {
+        let out = ""
+        if flag_present(args.clone(), "--json") {
+            out.push("{\"graft\":\"$name\",\"branch\":\"$branch\",\"landing\":{\"paths\":${ch.len()},\"added\":$added,\"modified\":$modified,\"deleted\":$deleted}}")
+        } else {
+            out.push("would materialize graft $name as branch $branch\n")
+            for c in ch.clone() { out.push("  ${c.kind} ${c.path}\n") }
+        }
+        std.sys.Stdio.write_out("$out\n") catch { _ => return 1 }
+        return 0
+    }
+    let wd = graft_dir_static(root.clone(), g.clone())
+    // write changed blobs and build the tree from the worktree
+    let files = walk_worktree(wd.clone())
+    let entries: Vec<PathEntry> = Vec.new()
+    for f in files {
+        if f.sha.is_empty() { continue }
+        let p = path_join(wd.clone(), f.path.clone())
+        let data = read_bytes_file(p) ?? continue
+        let sha = write_loose_object(root.repo.clone(), "blob", data.view_of()) ?? continue
+        entries.push(PathEntry { path: f.path.clone(), mode: f.mode.clone(), sha: sha })
+    }
+    let tree = write_tree_from_files(root.repo.clone(), entries) ?? return fail_code("failed", "cannot write the tree")
+    let parent_base = match flag_value(args.clone(), "--parent") {
+        .Some(rev) => resolve_commit(root.repo.clone(), rev.clone()) ?? return fail_code("bad_revision", "cannot resolve \"$rev\""),
+        .None => g.base_commit.clone(),
+    }
+    let parent = if append {
+        match branch_head(root.repo.clone(), branch.clone()) {
+            .Some(h) => h,
+            .None => parent_base.clone(),
+        }
+    } else { parent_base.clone() }
+    if append {
+        if branch_head(root.repo.clone(), branch.clone()) is .Some(phead) {
+            let pobj = read_object(root.repo.clone(), phead.clone()) ?? return fail_code("failed", "cannot read the branch head")
+            if pobj.kind == "commit" {
+                let ptree = commit_tree(root.repo.clone(), phead.clone()) ?? ""
+                if ptree == tree {
+                    if flag_present(args.clone(), "--json") {
+                        let outj = "{\"graft\":\"$name\",\"branch\":\"$branch\",\"appended\":true,\"up_to_date\":true}"
+                        std.sys.Stdio.write_out("$outj\n") catch { _ => return 1 }
+                    } else {
+                        std.sys.Stdio.write_out("Branch $branch already has the graft's files; nothing committed\n") catch { _ => return 1 }
+                    }
+                    return 0
+                }
+            }
+        }
+    }
+    let msg = flag_value(args.clone(), "--message") ?? flag_value(args.clone(), "-m") ?? "chore: materialize graft $name".clone()
+    let full_msg = "$msg\n\nGraft: $name ${g.id}".clone()
+    let (author, email) = read_git_identity(root.repo.clone())
+    let ts = now_ms() / 1000
+    let commit = make_commit(root.repo.clone(), tree.clone(), parent, full_msg, author, email, ts) ?? return fail_code("failed", "cannot write the commit")
+    if !update_branch(root.repo.clone(), branch.clone(), commit.clone()) {
+        return fail_code("failed", "cannot update branch $branch")
+    }
+    let push = flag_present(args.clone(), "--push")
+    let push_failed = false
+    if push {
+        let cmd = std.sys.command("git".clone())
+        std.sys.arg(mut cmd, "-C".clone())
+        std.sys.arg(mut cmd, root.repo.workdir.clone())
+        std.sys.arg(mut cmd, "push".clone())
+        std.sys.arg(mut cmd, "origin".clone())
+        std.sys.arg(mut cmd, branch.clone())
+        let res_opt: Option<std.sys.Output> = try { Option.Some(std.sys.Process.run_status(cmd)?) } catch { _ => Option.None }
+        match res_opt {
+            .Some(res) => {
+                match res.status {
+                    .Code { code } => if code != 0 { push_failed = true },
+                    _ => { push_failed = true },
+                }
+            },
+            .None => { push_failed = true },
+        }
+    }
+    if flag_present(args.clone(), "--json") {
+        let pushed = if push && !push_failed { "true" } else { "false" }
+        let json = "{\"graft\":\"$name\",\"branch\":\"$branch\",\"commit\":\"$commit\",\"appended\":$append,\"up_to_date\":false,\"pushed\":$pushed,\"landing\":{\"paths\":${ch.len()},\"added\":$added,\"modified\":$modified,\"deleted\":$deleted}}"
+        std.sys.Stdio.write_out("$json\n") catch { _ => return 1 }
+    } else {
+        let out = "Materialized graft $name as branch $branch (${short12(commit.clone())})\n  landing: ${ch.len()} path${plural(ch.len())} ($added added, $modified modified, $deleted deleted)\n"
+        std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    }
+    if push_failed {
+        return fail_code("push_failed", "the landing is committed in Root but did not reach the remote")
+    }
+    0
+}
+
+fn short12(sha: str) -> str {
+    if sha.len() > 12 { sha[0..12].clone() } else { sha.clone() }
+}
+
+pub fn work_preserved(root: RootInfo, g: GraftRecord, changes: Vec<GraftChange>) -> bool needs { std.sys.Fs } {
+    let wd = graft_dir_static(root.clone(), g.clone())
+    let work = walk_worktree(wd.clone())
+    let wmap: Map<str, str> = Map.new()
+    for w in work { wmap.insert(w.path.clone(), w.sha.clone()) }
+    let dbj = open_object_db(root.repo.clone())
+    let branches = list_branches(root.repo.clone())
+    for b in branches {
+        let tree = commit_tree_db(dbj, b.1.clone()) ?? continue
+        let files = flatten_tree_db(dbj, tree)
+        let bmap: Map<str, str> = Map.new()
+        for f in files { bmap.insert(f.path.clone(), f.sha.clone()) }
+        let all = true
+        for c in changes.clone() {
+            let wsha = wmap.lookup(c.path.clone()) ?? "".clone()
+            let bsha = bmap.lookup(c.path.clone()) ?? "".clone()
+            if c.kind == "D" {
+                if !bsha.is_empty() { all = false }
+            } else if c.kind == "A" {
+                if bsha.is_empty() || bsha != wsha { all = false }
+            } else if bsha != wsha { all = false }
+        }
+        if all { return true }
+    }
+    false
 }

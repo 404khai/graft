@@ -49,7 +49,14 @@ run_side() {
   $G diff auth > "$out/diff.txt" 2>/dev/null; echo $? > "$out/diff.code"
   $G diff auth --stat > "$out/diffstat.txt" 2>/dev/null
   $G radar > "$out/radar.txt" 2>/dev/null; echo $? > "$out/radar.code"
+  $G materialize auth --branch feat/parity > "$out/materialize.txt" 2>/dev/null; echo $? > "$out/materialize.code"
+  git rev-parse feat/parity^{tree} > "$out/mat.tree" 2>/dev/null
+  git log -1 --format=%s feat/parity > "$out/mat.subject" 2>/dev/null
+  $G claim auth src/lib.rs > "$out/claim.txt" 2>/dev/null; echo $? > "$out/claim.code"
+  $G claims --json > "$out/claims.json" 2>/dev/null
+  printf 'unlanded\n' > "$P/unlanded.txt"
   $G prune auth > "$out/prune.txt" 2> "$out/prune.err"; echo $? > "$out/prune.code"
+  rm -f "$P/unlanded.txt"
   $G prune auth --force > "$out/pruneforce.txt" 2>/dev/null; echo $? > "$out/pruneforce.code"
   $G ls > "$out/ls-after.txt" 2>/dev/null; echo $? > "$out/ls-after.code"
   # diff of a graft against its base, plus git's own view of the working tree
@@ -67,7 +74,7 @@ check_code() {
   if [ "$(cat "$WORK/rust/$f")" = "$(cat "$WORK/blood/$f")" ]; then ok "exit code $f ($(cat "$WORK/rust/$f"))"
   else bad "exit code $f: rust=$(cat "$WORK/rust/$f") blood=$(cat "$WORK/blood/$f")"; fi
 }
-for f in init.code new.code status.code diff.code radar.code prune.code pruneforce.code ls-after.code; do check_code "$f"; done
+for f in init.code new.code status.code diff.code radar.code prune.code pruneforce.code ls-after.code materialize.code claim.code; do check_code "$f"; done
 
 if [ "$(cat "$WORK/rust/new.code")" = "0" ] && [ "$(cat "$WORK/blood/new.code")" = "0" ]; then
   rr=$(python3 -c "import json;print(json.load(open('$WORK/rust/root.json'))['root'])")
@@ -89,6 +96,12 @@ if grep -q "would lose" "$WORK/rust/prune.err" && grep -q "would lose" "$WORK/bl
   ok "prune refusal on a dirty graft on both"
 else
   bad "prune refusal: rust=[$(cat "$WORK/rust/prune.err")] blood=[$(cat "$WORK/blood/prune.err")]"
+fi
+
+if [ "$(cat "$WORK/rust/mat.tree")" = "$(cat "$WORK/blood/mat.tree")" ] && [ "$(cat "$WORK/rust/mat.subject")" = "$(cat "$WORK/blood/mat.subject")" ]; then
+  ok "materialize: branch tree and commit subject identical"
+else
+  bad "materialize differs: rust=[$(cat "$WORK/rust/mat.tree")|$(cat "$WORK/rust/mat.subject")] blood=[$(cat "$WORK/blood/mat.tree")|$(cat "$WORK/blood/mat.subject")]"
 fi
 
 python3 - "$WORK/rust/status.json" "$WORK/blood/status.json" <<'PY'

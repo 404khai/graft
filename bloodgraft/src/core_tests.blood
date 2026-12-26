@@ -1,0 +1,31 @@
+namespace bloodgraft
+
+test "validates graft names like graft-core" {
+    assert validate_name("auth".clone()) is .Ok(_)
+    assert validate_name("a-1".clone()) is .Ok(_)
+    assert validate_name("".clone()) is .Err(_)
+    assert validate_name("Auth".clone()) is .Err(_)
+    assert validate_name("-a".clone()) is .Err(_)
+    assert validate_name("a-".clone()) is .Err(_)
+    assert validate_name("a_b".clone()) is .Err(_)
+    assert validate_name("a1234567890123456789012345678901234567890".clone()) is .Err(_)
+}
+
+test "slug_of turns an arbitrary string into a valid name" {
+    assert slug_of("release-v0.1.0".clone()) == Option.Some("release-v0-1-0".clone())
+    assert slug_of("My Feature".clone()) == Option.Some("my-feature".clone())
+    assert slug_of("---".clone()) == Option.None
+}
+
+test "blake3 matches the graft root-id derivation on a fixed vector" {
+    let id = derive_root_id("/tmp/example/repo".clone(), "0123456789abcdef0123456789abcdef01234567".clone())
+    assert id.len() == 32
+    assert valid_id(id.clone(), 32)
+}
+
+test "diff produces standard hunks" {
+    let d = unified_diff("a.txt".clone(), Option.Some("one\ntwo\n".clone()), Option.Some("one\nthree\n".clone()))
+    assert d.contains("@@")
+    assert d.contains("-two")
+    assert d.contains("+three")
+}

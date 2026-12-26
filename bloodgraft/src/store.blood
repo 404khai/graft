@@ -254,3 +254,84 @@ pub fn delete_graft_row(mut db: bsqlite.Database, id: str) -> Result<(), str> ne
 pub fn count_live_grafts(mut db: bsqlite.Database) -> Result<i64, str> needs { std.sys.Fs } {
     query_one_i64(mut db, "SELECT count(*) FROM grafts WHERE state <> 'pruned'")
 }
+
+pub struct ClaimRow {
+    pub graft_id: str,
+    pub path: str,
+    pub symbol: str,
+    pub scope: str,
+    pub plan: Option<str>,
+}
+
+pub fn list_live_claims(mut db: bsqlite.Database) -> Result<Vec<(str, ClaimRow)>, str> needs { std.sys.Fs } {
+    let rs = try { db.query("SELECT c.graft_id, COALESCE(g.name, ''), c.path, c.symbol, c.scope, c.plan FROM claims c JOIN grafts g ON g.graft_id = c.graft_id WHERE g.state = 'live' ORDER BY c.path, g.name")? } catch { _ => return .Err("cannot list claims") }
+    let out: Vec<(str, ClaimRow)> = Vec.new()
+    for i in 0..rs.len() {
+        let gid = ((rs.cell(i, 0) ?? continue).as_str() ?? "").clone()
+        let name = ((rs.cell(i, 1) ?? continue).as_str() ?? "").clone()
+        let path = ((rs.cell(i, 2) ?? continue).as_str() ?? "").clone()
+        let symbol = ((rs.cell(i, 3) ?? continue).as_str() ?? "").clone()
+        let scope = ((rs.cell(i, 4) ?? continue).as_str() ?? "file").clone()
+        let plan = opt_str(rs.cell(i, 5))
+        out.push((name, ClaimRow { graft_id: gid, path: path, symbol: symbol, scope: scope, plan: plan }))
+    }
+    .Ok(out)
+}
+
+pub fn insert_claim(mut db: bsqlite.Database, graft_id: str, path: str, symbol: str, scope: str) -> Result<(), str> needs { std.sys.Fs } {
+    exec_params(mut db, "INSERT OR REPLACE INTO claims (graft_id, path, symbol, scope) VALUES (?1, ?2, ?3, ?4)", [
+        bsqlite.OwnedVal.text(graft_id),
+        bsqlite.OwnedVal.text(path),
+        bsqlite.OwnedVal.text(symbol),
+        bsqlite.OwnedVal.text(scope),
+    ])?
+    .Ok(())
+}
+
+pub fn insert_admission(mut db: bsqlite.Database, graft_name: str, path: str, verdict: str, ts: i64) -> Result<(), str> needs { std.sys.Fs } {
+    exec_params(mut db, "INSERT INTO admissions (graft_name, path, verdict, at) VALUES (?1, ?2, ?3, ?4)", [
+        bsqlite.OwnedVal.text(graft_name),
+        bsqlite.OwnedVal.text(path),
+        bsqlite.OwnedVal.text(verdict),
+        bsqlite.OwnedVal.Int(ts),
+    ])?
+    .Ok(())
+}
+
+pub fn delete_claims_of(mut db: bsqlite.Database, graft_id: str) -> Result<(), str> needs { std.sys.Fs } {
+    exec_params(mut db, "DELETE FROM claims WHERE graft_id = ?1", [bsqlite.OwnedVal.text(graft_id)])?
+    .Ok(())
+}
+
+pub fn integration_count(mut db: bsqlite.Database) -> Result<i64, str> needs { std.sys.Fs } {
+    query_one_i64(mut db, "SELECT count(*) FROM integrations")
+}
+
+pub struct IntegrationRow {
+    pub id: i64,
+    pub graft_name: str,
+    pub target: str,
+    pub state: str,
+    pub commit_id: Option<str>,
+}
+
+pub fn list_integrations(mut db: bsqlite.Database) -> Result<Vec<IntegrationRow>, str> needs { std.sys.Fs } {
+    let rs = try { db.query("SELECT id, graft_name, target, state, commit_id FROM integrations ORDER BY id")? } catch { _ => return .Err("cannot list integrations") }
+    let out: Vec<IntegrationRow> = Vec.new()
+    for i in 0..rs.len() {
+        let id = (rs.cell(i, 0) ?? continue).as_i64() ?? 0
+        let name = ((rs.cell(i, 1) ?? continue).as_str() ?? "").clone()
+        let target = ((rs.cell(i, 2) ?? continue).as_str() ?? "").clone()
+        let state = ((rs.cell(i, 3) ?? continue).as_str() ?? "").clone()
+        let commit = opt_str(rs.cell(i, 4))
+        out.push(IntegrationRow { id: id, graft_name: name, target: target, state: state, commit_id: commit })
+    }
+    .Ok(out)
+}
+
+pub fn counts_by_table(mut db: bsqlite.Database) -> Result<(i64, i64, i64), str> needs { std.sys.Fs } {
+    let ops = query_one_i64(mut db, "SELECT count(*) FROM op_log")?
+    let blobs = query_one_i64(mut db, "SELECT count(*) FROM delta WHERE blob IS NOT NULL")?
+    let layers = query_one_i64(mut db, "SELECT count(*) FROM layers")?
+    .Ok((ops, blobs, layers))
+}

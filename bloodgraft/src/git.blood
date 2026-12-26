@@ -649,3 +649,147 @@ pub fn commit_tree_db(db: ObjectDb, sha: str) -> Option<str> needs { std.sys.Fs 
     }
     .None
 }
+
+pub struct PathEntry {
+    pub path: str,
+    pub mode: str,
+    pub sha: str,
+}
+
+pub fn write_tree_from_files(repo: Repo, entries: Vec<PathEntry>) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    write_tree_level(repo, entries.clone(), 0)
+}
+
+fn write_tree_level(repo: Repo, entries: Vec<PathEntry>, depth: u64) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    // each entry has path relative to this level
+    let dir_names: Vec<str> = Vec.new()
+    let dir_prefixes: Vec<str> = Vec.new()
+    let flat_names: Vec<str> = Vec.new()
+    for e in entries.clone() {
+        match find_sub(e.path.clone(), "/") {
+            .Some(slash) => {
+                let dir = e.path[0..slash].clone()
+                if !dir_names.contains(dir.clone()) {
+                    dir_names.push(dir.clone())
+                    dir_prefixes.push("$dir/".clone())
+                }
+            },
+            .None => {
+                if !flat_names.contains(e.path.clone()) { flat_names.push(e.path.clone()) }
+            },
+        }
+    }
+    let out_entries: Vec<PathEntry> = Vec.new()
+    for e in entries.clone() {
+        if find_sub(e.path.clone(), "/") is .None {
+            out_entries.push(PathEntry { path: e.path.clone(), mode: e.mode.clone(), sha: e.sha.clone() })
+        }
+    }
+    let di: u64 = 0
+    while di < dir_names.len() {
+        let dir = dir_names[di].clone()
+        let prefix = "$dir/"
+        let children: Vec<PathEntry> = Vec.new()
+        for e in entries.clone() {
+            if e.path.starts_with(prefix.clone()) {
+                children.push(PathEntry { path: e.path[prefix.len()..].clone(), mode: e.mode.clone(), sha: e.sha.clone() })
+            }
+        }
+        let sub = write_tree_level(repo, children, depth + 1) ?? return .None
+        out_entries.push(PathEntry { path: dir.clone(), mode: "40000".clone(), sha: sub })
+        di += 1
+    }
+    // git sorts tree entries by name, with directories compared as name + "/"
+    out_entries.sort_by { a, b => {
+        let an = if a.mode == "40000" { "${a.path}/".clone() } else { a.path.clone() }
+        let bn = if b.mode == "40000" { "${b.path}/".clone() } else { b.path.clone() }
+        if an < bn { .Less } else if an > bn { .Greater } else { .Equal }
+    } }
+    let data: Vec<u8> = Vec.new()
+    for e in out_entries {
+        data.push_bytes(std.bytes.of_str("${e.mode} ${e.path}").view_of())
+        data.push(0)
+        let sha_bytes = to_hex_bytes(e.sha.clone()) ?? return .None
+        data.push_bytes(sha_bytes.view_of())
+    }
+    write_loose_object(repo, "tree", data.view_of())
+}
+
+pub fn make_commit(repo: Repo, tree: str, parent: str, message: str, author: str, email: str, ts: i64) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let body = "tree $tree\nparent $parent\nauthor $author <$email> $ts +0000\ncommitter $author <$email> $ts +0000\n\n$message\n"
+    write_loose_object(repo, "commit", std.bytes.of_str(body).view_of())
+}
+
+pub fn read_git_identity(repo: Repo) -> (str, str) needs { std.sys.Fs, std.sys.Env } {
+    let name = "Graft".clone()
+    let email = "graft@localhost".clone()
+    let cfg = read_text_file(path_join(repo.commondir.clone(), "config"))
+    if cfg is .Some(c) {
+        let in_user = false
+        for line in c.lines() {
+            let t = line.trim()
+            if t.starts_with("[") {
+                in_user = t == "[user]"
+                continue
+            }
+            if in_user {
+                if t.starts_with("name = ") { name = t[7..].trim().clone() }
+                else if t.starts_with("email = ") { email = t[8..].trim().clone() }
+            }
+        }
+    }
+    if std.sys.Env.var("GIT_AUTHOR_NAME") is .Some(n) { name = n.clone() }
+    if std.sys.Env.var("GIT_AUTHOR_EMAIL") is .Some(e) { email = e.clone() }
+    (name, email)
+}
+
+pub fn update_branch(repo: Repo, branch: str, commit: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let ref_path = path_join(repo.commondir.clone(), "refs/heads/$branch")
+    let parent = std.path.parent(ref_path.clone()) ?? return false
+    std.sys.Fs.make_dir_all(parent) catch { _ => return false }
+    let w = write_bytes(ref_path, std.bytes.of_str("$commit\n"), 420)
+    if w.is_err() { return false }
+    true
+}
+
+pub fn branch_head(repo: Repo, branch: str) -> Option<str> needs { std.sys.Fs } {
+    read_ref_raw(repo, "refs/heads/$branch")
+}
+
+pub fn list_branches(repo: Repo) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = Vec.new()
+    let dir = path_join(repo.commondir.clone(), "refs/heads")
+    collect_refs(dir, "", mut out)
+    // packed-refs may hold branches without loose files
+    if read_text_file(path_join(repo.commondir.clone(), "packed-refs")) is .Some(ptxt) {
+        for line in ptxt.lines() {
+            if line.is_empty() || line.byte(0) == 35 || line.byte(0) == 94 { continue }
+            let sp = find_sub(line, " ") ?? continue
+            let sha = line[0..sp].clone()
+            let name = line[sp + 1..].trim().clone()
+            if name.starts_with("refs/heads/") {
+                let short = name[11..].clone()
+                let seen = false
+                for e in out.clone() { if e.0 == short { seen = true } }
+                if !seen { out.push((short, sha)) }
+            }
+        }
+    }
+    out
+}
+
+fn collect_refs(dir: str, prefix: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    if !path_is_dir(dir.clone()) { return }
+    let entries = std.sys.Fs.list(dir.clone()) ?? return
+    for e in entries {
+        let full = path_join(dir.clone(), e.name.clone())
+        let name = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if path_is_dir(full.clone()) {
+            collect_refs(full, name, mut out)
+        } else {
+            let t = read_text_file(full) ?? continue
+            let sha = t.trim().clone()
+            if valid_commit_id(sha.clone()) { out.push((name, sha)) }
+        }
+    }
+}
