@@ -239,15 +239,13 @@ echo "pub fn b() -> u8 { 2 }" >> "$(bloodgraft path auth)/src/lib.rs"
 2. `graft-fs` virtual backends: FUSE on Linux (and NFSv3 on macOS), write
    path with copy-up, then `bud` / `ring` / `rewind` against the delta.
 3. `graft-sched`: dependency graph, `plan`, `claim`/`claims`, admissions.
-4. `graft-blueprint`: `[[layer]]` parsing, layer cache, lock held twice
-   (ADR 0092), `trust`, `gc`, `env`.
-5. `graft-cli` remaining verbs and full JSON shapes (`ls --disk`,
+4. `graft-cli` remaining verbs and full JSON shapes (`ls --disk`,
    `root.second_roots`, `status` split counts).
-6. `graft-integrate`: queue, landing bay, test gate, `integrate`/`land`/`rebase`/`reopen`.
-7. `graft-daemon`: `graftd`, JSON-RPC over the Unix socket, `stats`, mount lifecycle.
-8. `graft-mcp`: all 37 tools + resources (ADR 0088), error codes per `docs/mcp.md`.
-9. `graft-sandbox`: Landlock (Linux) / Seatbelt (macOS), `run`.
-10. `ref`/`compare`, `ports`, `materialize`/`import`, telemetry, `fsck`,
+5. `graft-integrate`: queue, landing bay, test gate, `integrate`/`land`/`rebase`/`reopen`.
+6. `graft-daemon`: `graftd`, JSON-RPC over the Unix socket, `stats`, mount lifecycle.
+7. `graft-mcp`: the 22 tools that still refuse for unported seams, full error codes per `docs/mcp.md`.
+8. `graft-sandbox`: Landlock (Linux) / Seatbelt (macOS), `run`.
+9. `ref`/`compare`, `ports`, `materialize`/`import`, telemetry, `fsck`,
     property tests (op-log replay) and the shared backend conformance suite.
 
 Nothing is blocked on Blood at the moment. The two places Blood forced a
