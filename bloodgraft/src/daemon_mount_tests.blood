@@ -1,0 +1,94 @@
+namespace bloodgraft
+
+// Daemon mount lifecycle: refusal parity for the wrong backend or platform,
+// and pruning a virtual graft's mount point, staging dir and delta.
+
+fn dm_rmrf(path: str) needs { std.sys.Fs } {
+    if exists(path.clone()) {
+        std.sys.Fs.remove_tree(path) catch { _ => () }
+    }
+}
+
+fn dm_fixture(tag: str) -> (str, str, str) needs { std.sys.Fs, std.sys.Clock } {
+    let tmp = "/tmp/bgdm-${tag}-${std.os.current_pid()}".clone()
+    dm_rmrf(tmp.clone())
+    let root_id = "0123456789abcdef0123456789abcdef".clone()
+    let root_dir = path_join(path_join(tmp.clone(), "roots".clone()), root_id.clone())
+    std.sys.Fs.make_dir_all(root_dir.clone()) catch { _ => () }
+    let dbp = path_join(root_dir.clone(), "graft.db")
+    let db = match open_db(dbp) { .Ok(d) => d, .Err(_) => return (tmp.clone(), root_id.clone(), root_dir.clone()) }
+    let _ = migrate(mut db)
+    let _ = init_root(mut db, root_id.clone(), std.bytes.of_str(tmp.clone()), "0000000000000000000000000000000000000000".clone(), 1000)
+    db.close()
+    (tmp, root_id, root_dir)
+}
+
+test "mount refuses a non-virtual graft and nfs on linux with the rust messages" {
+    provide { std.sys.Host } {
+        let fx = dm_fixture("refuse".clone())
+        let tmp = fx.0
+        let root_id = fx.1
+        let root_dir = fx.2
+        let dbp = path_join(root_dir.clone(), "graft.db")
+        let db = match open_db(dbp) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        let _ = insert_graft(mut db, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(), "r".clone(), "0000000000000000000000000000000000000000".clone(), Option.None, "reflink".clone(), 1000, Option.None)
+        let _ = insert_graft(mut db, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(), "n".clone(), "0000000000000000000000000000000000000000".clone(), Option.None, "nfs".clone(), 1000, Option.None)
+        let _ = insert_graft(mut db, "cccccccccccccccccccccccccccccccc".clone(), "f".clone(), "0000000000000000000000000000000000000000".clone(), Option.None, "fuse".clone(), 1000, Option.None)
+        db.close()
+        let state = DaemonState { home: tmp.clone(), started_ms: now_ms(), mounts: Vec.new(), stopping: false }
+        let (r1, _) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"mount\",\"params\":{\"root\":\"$root_id\",\"graft\":\"r\"}}")
+        assert r1.contains("\"code\":1")
+        assert r1.contains("graft r uses the reflink backend; graftd only mounts virtual (fuse or nfs) grafts")
+        if !host_is_macos() {
+            let (r2, _) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"mount\",\"params\":{\"root\":\"$root_id\",\"graft\":\"n\"}}")
+            assert r2.contains("\"code\":1")
+            assert r2.contains("graft n uses the nfs backend, which this platform cannot mount (fuse needs Linux, nfs needs macOS)")
+            let (r3, _) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"mount\",\"params\":{\"root\":\"$root_id\",\"graft\":\"missing\"}}")
+            assert r3.contains("\"code\":1")
+            assert r3.contains("no graft named missing")
+            let (r4, _) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"mount\",\"params\":{\"root\":\"ffffffffffffffffffffffffffffffff\",\"graft\":\"f\"}}")
+            assert r4.contains("\"code\":1")
+            assert r4.contains("no Root ffffffffffffffffffffffffffffffff in $tmp")
+        }
+        let (m, _) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"mounts\",\"params\":{}}")
+        assert m == "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":[]}"
+        dm_rmrf(tmp)
+    }
+}
+
+test "prune removes a virtual graft's mount point, staging dir and delta" {
+    provide { std.sys.Host } {
+        let fx = dm_fixture("prune".clone())
+        let tmp = fx.0
+        let root_id = fx.1
+        let root_dir = fx.2
+        let gid = "dddddddddddddddddddddddddddddddd".clone()
+        let dbp = path_join(root_dir.clone(), "graft.db")
+        let db = match open_db(dbp.clone()) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        let _ = insert_graft(mut db, gid.clone(), "n".clone(), "0000000000000000000000000000000000000000".clone(), Option.None, "nfs".clone(), 1000, Option.None)
+        let _ = exec_params(mut db, "INSERT INTO delta (graft_id, path, kind, blob, lower, target, mode, mtime, opaque) VALUES (?1, ?2, 'file', ?3, NULL, NULL, 420, 1000, 0)", [
+            bsqlite.OwnedVal.text(gid.clone()),
+            bsqlite.OwnedVal.blob(std.bytes.of_str("x.txt".clone()).view_of()),
+            bsqlite.OwnedVal.text("0000000000000000000000000000000000000000000000000000000000000000".clone()),
+        ])
+        db.close()
+        let mp = path_join(path_join(root_dir.clone(), "mounts".clone()), "n".clone())
+        std.sys.Fs.make_dir_all(mp.clone()) catch { _ => () }
+        let gdir = path_join(path_join(root_dir.clone(), "grafts".clone()), gid.clone())
+        std.sys.Fs.make_dir_all(gdir.clone()) catch { _ => () }
+        std.sys.write_text(path_join(gdir.clone(), "work".clone()), "x".clone()) catch { _ => () }
+        let state = DaemonState { home: tmp.clone(), started_ms: now_ms(), mounts: Vec.new(), stopping: false }
+        let (r, _) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prune\",\"params\":{\"root\":\"$root_id\",\"graft\":\"n\"}}")
+        assert r == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"lazy\":false,\"was_mounted\":true}}"
+        assert !path_is_dir(mp.clone())
+        assert !path_is_dir(gdir.clone())
+        let db2 = match open_db(dbp) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        let left = query_one_i64(mut db2, "SELECT count(*) FROM delta WHERE graft_id = '${gid}'").ok() ?? -1
+        db2.close()
+        assert left == 0
+        let (r2, _) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"prune\",\"params\":{\"root\":\"$root_id\",\"graft\":\"nope\"}}")
+        assert r2.contains("\"code\":1")
+        assert r2.contains("no graft named nope")
+        dm_rmrf(tmp)
+    }
+}

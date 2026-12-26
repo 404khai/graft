@@ -147,6 +147,8 @@ pub struct MountEntry {
     root: str,
     graft: str,
     path: str,
+    backend: str,
+    gid: str,
 }
 
 pub struct DaemonState {
@@ -156,21 +158,240 @@ pub struct DaemonState {
     stopping: bool,
 }
 
-// The virtual backend seam: FUSE on Linux, NFS on macOS. Until the backend
-// seam lands a virtual mount is refused with a clear message instead of
-// pretending to have mounted it.
+// The virtual backends: FUSE on Linux, NFS on macOS. The daemon drives the
+// same `bloodgraft` CLI servers the user runs directly (`graft fuse`,
+// `graft nfs`), so there is one mount implementation per backend.
 
-fn mount_virtual(state: DaemonState, root_id: str, root_dir: str, graft: GraftRecord, repo_path: str) -> Result<str, str> needs { std.sys.Fs } {
-    let backend = graft.backend.clone()
-    let mount_point = "$root_dir/mounts/${graft.name}"
-    .Err("the $backend backend is not available in this build; graft ${graft.name} was not mounted at $mount_point")
+fn host_is_macos() -> bool needs { std.sys.Fs } {
+    exists("/sbin/mount_nfs")
 }
 
-fn unmount_virtual(root_id: str, root_dir: str, name: str, mounts: Vec<MountEntry>) -> Option<bool> {
-    for m in mounts {
-        if m.root == root_id && m.graft == name { return .Some(false) }
+fn cli_bin_path() -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
+    let self_p = std.sys.Process.self_path() catch { _ => "".clone() }
+    if self_p.len() > 0 {
+        let dir = std.path.parent(self_p.clone()) ?? ""
+        if dir.len() > 0 {
+            let b1 = path_join(dir.clone(), "bloodgraft".clone())
+            if exists(b1.clone()) { return .Some(b1) }
+            let b2 = path_join(dir.clone(), "graft".clone())
+            if exists(b2.clone()) { return .Some(b2) }
+        }
+    }
+    match std.sys.Env.var("GRAFT_BIN".clone()) {
+        .Some(v) => if exists(v.clone()) { return .Some(v) },
+        .None => (),
+    }
+    match std.sys.which("bloodgraft".clone(), std.sys.WhichMode.BinaryOnly) {
+        .Some(v) => return .Some(v),
+        .None => (),
+    }
+    match std.sys.which("graft".clone(), std.sys.WhichMode.BinaryOnly) {
+        .Some(v) => return .Some(v),
+        .None => (),
     }
     .None
+}
+
+fn cli_command(home: str, bin: str, args: Vec<str>, cwd: str) -> std.sys.Command needs { std.sys.Env } {
+    let cmd = std.sys.command("/usr/bin/env".clone())
+    std.sys.arg(mut cmd, "GRAFT_HOME=$home".clone())
+    std.sys.arg(mut cmd, bin)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    if cwd.len() > 0 { std.sys.in_dir(mut cmd, cwd) }
+    cmd
+}
+
+fn daemon_run_cli(home: str, bin: str, args: Vec<str>, cwd: str) -> Option<std.sys.Output> needs { std.sys.Process, std.sys.Env } {
+    let cmd = cli_command(home, bin, args, cwd)
+    .Some(std.sys.Process.run_status(cmd) catch { _ => return .None })
+}
+
+fn output_ok(out: std.sys.Output) -> bool {
+    match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+}
+
+fn cli_error_text(out: std.sys.Output) -> str {
+    let text = if out.stderr.len() > 0 { out.stderr.clone() } else { out.stdout.clone() }
+    let last = ""
+    for line in text.lines() {
+        let t = line.trim()
+        if t.len() > 0 { last = t }
+    }
+    if last.starts_with("graft: error: [") {
+        let found: Option<u64> = try { Option.Some<u64>(last.find("] ".clone())?) } catch { _ => Option.None }
+        match found {
+            .Some(k) => return last[k + 2..].clone(),
+            .None => (),
+        }
+    }
+    if last.len() == 0 { "the bloodgraft command failed".clone() } else { last.clone() }
+}
+
+fn run_prog(program: str, args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    .Some(std.sys.Process.run_status(cmd) catch { _ => return .None })
+}
+
+fn fuse_unmount_at(path: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process } {
+    let progs: Vec<str> = ["fusermount3".clone(), "fusermount".clone()]
+    let ran = false
+    for prog in progs {
+        let args0: Vec<str> = ["-u".clone(), "--".clone(), path.clone()]
+        let out_opt = run_prog(prog.clone(), args0)
+        let out = match out_opt {
+            .Some(o) => o,
+            .None => continue,
+        }
+        ran = true
+        if output_ok(out.clone()) { return .Ok(false) }
+        let args1: Vec<str> = ["-u".clone(), "-z".clone(), "--".clone(), path.clone()]
+        match run_prog(prog.clone(), args1) {
+            .Some(o) => {
+                if output_ok(o) { return .Ok(true) }
+                return .Err("$path is busy and could not be detached".clone())
+            },
+            .None => return .Err("cannot unmount $path".clone()),
+        }
+    }
+    if !ran { return .Err("cannot unmount $path: no fusermount helper found".clone()) }
+    .Err("cannot unmount $path".clone())
+}
+
+fn nfs_unmount_at(root_dir: str, gid: str, path: str) -> Result<bool, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let out = do_umount(path.clone())
+    if !out_ok(out) { return .Err("cannot unmount $path".clone()) }
+    nfs_spin_ms(50)
+    let pidp = "$root_dir/grafts/$gid/nfs.pid"
+    if exists(pidp.clone()) {
+        let txt = read_text_file(pidp.clone()) ?? ""
+        let pid = std.num.parse_u64(txt.trim().clone()) ?? 0
+        if pid > 0 { std.sys.Process.kill(pid, 15) catch { _ => () } }
+        std.sys.Fs.remove(pidp) catch { _ => () }
+    }
+    .Ok(false)
+}
+
+fn mount_virtual(mut state: DaemonState, root_id: str, root_dir: str, graft: GraftRecord, repo_path: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let backend = graft.backend.clone()
+    let name = graft.name.clone()
+    let mount_point = match graft.workdir {
+        .Some(w) => path_bytes_to_str(w),
+        .None => "$root_dir/mounts/$name",
+    }
+    let mac = host_is_macos()
+    if backend == "fuse" && mac {
+        return .Err("graft $name uses the fuse backend, which this platform cannot mount (fuse needs Linux, nfs needs macOS)")
+    }
+    if backend == "nfs" && !mac {
+        return .Err("graft $name uses the nfs backend, which this platform cannot mount (fuse needs Linux, nfs needs macOS)")
+    }
+    if backend != "fuse" && backend != "nfs" {
+        return .Err("graft $name uses the $backend backend, which this platform cannot mount (fuse needs Linux, nfs needs macOS)")
+    }
+    if is_mounted_p(mount_point.clone()) {
+        keep_mount(mut state, root_id, name.clone(), mount_point.clone(), backend.clone(), graft.id.clone())
+        return .Ok(mount_point)
+    }
+    let bin = match cli_bin_path() {
+        .Some(b) => b,
+        .None => return .Err("cannot find the bloodgraft command to start the $backend server"),
+    }
+    if backend == "fuse" {
+        let args: Vec<str> = ["fuse".clone(), "mount".clone(), name.clone(), "--root".clone(), repo_path.clone()]
+        let out = match daemon_run_cli(state.home.clone(), bin, args, repo_path.clone()) {
+            .Some(o) => o,
+            .None => return .Err("cannot start the fuse server".clone()),
+        }
+        if !output_ok(out.clone()) {
+            return .Err(cli_error_text(out))
+        }
+        if !is_mounted_p(mount_point.clone()) {
+            return .Err("the fuse server did not mount $mount_point")
+        }
+        keep_mount(mut state, root_id, name.clone(), mount_point.clone(), backend.clone(), graft.id.clone())
+        return .Ok(mount_point)
+    }
+    if !exists("/sbin/mount_nfs".clone()) {
+        return .Err("graft $name uses the nfs backend, which this platform cannot mount (fuse needs Linux, nfs needs macOS)")
+    }
+    let args: Vec<str> = ["nfs".clone(), name.clone(), "--root".clone(), repo_path.clone()]
+    let cmd = cli_command(state.home.clone(), bin, args, repo_path.clone())
+    let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: false, detached: true }
+    let child_opt: Option<std.sys.IoChild> = try { Option.Some(std.sys.spawn_io(cmd, opts)?) } catch { _ => Option.None }
+    match child_opt {
+        .Some(child) => {
+            match std.sys.IoChild.detach(move child) {
+                .Ok(_) => (),
+                std.Result.Err { error: std.sys.IoDetachError { child, error: _ } } => {
+                    std.sys.IoChild.abort(move child)
+                    return .Err("cannot start the nfs server".clone())
+                },
+            }
+        },
+        .None => return .Err("cannot start the nfs server".clone()),
+    }
+    let deadline = now_ms() + 5000
+    while now_ms() < deadline {
+        if is_mounted_p(mount_point.clone()) {
+            keep_mount(mut state, root_id, name.clone(), mount_point.clone(), backend.clone(), graft.id.clone())
+            return .Ok(mount_point)
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    let errp = "$root_dir/grafts/${graft.id}/mount.err"
+    let detail = read_text_file(errp) ?? ""
+    if detail.trim().len() > 0 {
+        return .Err("cannot mount graft $name at $mount_point: ${detail.trim()}")
+    }
+    .Err("the nfs server did not mount $mount_point")
+}
+
+fn find_mount_index(state: DaemonState, root_id: str, name: str) -> Option<u64> {
+    let i: u64 = 0
+    while i < state.mounts.len() {
+        let m = state.mounts[i]
+        if m.root == root_id && m.graft == name { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn unmount_virtual(mut state: DaemonState, root_id: str, root_dir: str, name: str) -> Result<Option<bool>, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    match find_mount_index(state, root_id.clone(), name.clone()) {
+        .Some(k) => {
+            let backend = state.mounts[k].backend.clone()
+            let path = state.mounts[k].path.clone()
+            let gid = state.mounts[k].gid.clone()
+            let lazy = if backend == "nfs" {
+                match nfs_unmount_at(root_dir.clone(), gid.clone(), path.clone()) {
+                    .Ok(l) => l,
+                    .Err(e) => return .Err(e),
+                }
+            } else {
+                match fuse_unmount_at(path.clone()) {
+                    .Ok(l) => l,
+                    .Err(e) => return .Err(e),
+                }
+            }
+            let _ = try { state.mounts.remove(k)?; () } catch { _ => () }
+            .Ok(.Some(lazy))
+        },
+        .None => {
+            let p = "$root_dir/mounts/$name"
+            if is_mounted_p(p.clone()) {
+                let _ = fuse_unmount_at(p);
+            }
+            .Ok(.None)
+        },
+    }
 }
 
 fn mounts_json(mounts: Vec<MountEntry>) -> str {
@@ -224,16 +445,30 @@ fn stats_json(state: DaemonState) -> str needs { std.sys.Clock, std.sys.Fs } {
     "{\"cache_hits\":0,\"cache_misses\":0,\"mounts\":${state.mounts.len()},\"ops\":[],\"pid\":$pid,\"rss_bytes\":$rss,\"uptime_ms\":$up,\"version\":\"$VERSION\"}"
 }
 
-fn keep_mount(mut state: DaemonState, root_id: str, graft: str, path: str) {
-    state.mounts.push(MountEntry { root: root_id.clone(), graft: graft.clone(), path: path.clone() })
+fn open_store_wait(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0
+    while i < 40 {
+        match open_store(path.clone()) {
+            .Some(d) => return .Some(d),
+            .None => {
+                std.sys.Clock.sleep(std.time.millis(10))
+                i += 1
+            },
+        }
+    }
+    .None
 }
 
-fn mount_graft(mut state: DaemonState, root_id: str, name: str) -> Result<str, Failure> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+fn keep_mount(mut state: DaemonState, root_id: str, graft: str, path: str, backend: str, gid: str) {
+    state.mounts.push(MountEntry { root: root_id.clone(), graft: graft.clone(), path: path.clone(), backend: backend.clone(), gid: gid.clone() })
+}
+
+fn mount_graft(mut state: DaemonState, root_id: str, name: str) -> Result<str, Failure> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process } {
     let root_dir = "${state.home}/roots/$root_id"
     if !exists("$root_dir/graft.db") {
         return .Err(failed("no Root $root_id in ${state.home}"))
     }
-    let db = match open_store("$root_dir/graft.db") {
+    let db = match open_store_wait("$root_dir/graft.db") {
         .Some(d) => d,
         .None => return .Err(failed("cannot open the Root's database")),
     }
@@ -260,15 +495,54 @@ fn mount_graft(mut state: DaemonState, root_id: str, name: str) -> Result<str, F
         if m.root == root_id && m.graft == name { return .Ok(m.path.clone()) }
     }
     let repo_path = path_bytes_to_str(rec.path)
-    match mount_virtual(state, root_id, root_dir.clone(), g, repo_path) {
-        .Ok(p) => { keep_mount(mut state, root_id, name, p.clone()); .Ok(p) },
+    match mount_virtual(mut state, root_id, root_dir.clone(), g, repo_path) {
+        .Ok(p) => .Ok(p),
         .Err(e) => .Err(failed(e)),
     }
 }
 
-fn prune_graft(state: DaemonState, root_id: str, name: str) -> Result<bool, Failure> needs { std.sys.Fs, std.sys.Clock } {
-    let root_dir = "${state.home}/roots/$root_id"
+fn sweep_blobs(root_dir: str) -> (u64, u64) needs { std.sys.Fs } {
+    let cnt: u64 = 0
+    let bytes: u64 = 0
     let db = match open_store("$root_dir/graft.db") {
+        .Some(d) => d,
+        .None => return (cnt, bytes),
+    }
+    let keep: Set<str> = Set.new()
+    let rs = try { db.query("SELECT blob FROM delta WHERE blob IS NOT NULL UNION SELECT blob FROM ring_delta WHERE blob IS NOT NULL")? } catch { _ => { db.close(); return (cnt, bytes) } }
+    let i: u64 = 0
+    while i < rs.len() {
+        let h = val_str(rs.cell(i, 0)) ?? ""
+        if h.len() == 64 { keep.insert(h.clone()) }
+        i += 1
+    }
+    db.close()
+    let base = "$root_dir/blobs"
+    let shards = std.sys.Fs.list(base.clone()) ?? return (cnt, bytes)
+    for sh in shards {
+        if sh.kind != std.sys.FileKind.Dir { continue }
+        if sh.name.len() != 2 { continue }
+        let sdir = path_join(base.clone(), sh.name.clone())
+        let files = std.sys.Fs.list(sdir.clone()) ?? continue
+        for f in files {
+            if f.kind != std.sys.FileKind.File { continue }
+            let hash = "${sh.name}${f.name}"
+            if hash.len() != 64 { continue }
+            if keep.contains(hash.clone()) { continue }
+            let p = path_join(sdir.clone(), f.name.clone())
+            let st = std.sys.Fs.stat(p.clone()) catch { _ => continue }
+            let sz = st.len
+            std.sys.Fs.remove(p) catch { _ => continue }
+            cnt += 1
+            bytes += sz
+        }
+    }
+    (cnt, bytes)
+}
+
+fn prune_graft(mut state: DaemonState, root_id: str, name: str) -> Result<bool, Failure> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let root_dir = "${state.home}/roots/$root_id"
+    let db = match open_store_wait("$root_dir/graft.db") {
         .Some(d) => d,
         .None => return .Err(failed("cannot open the Root's database")),
     }
@@ -284,10 +558,41 @@ fn prune_graft(state: DaemonState, root_id: str, name: str) -> Result<bool, Fail
     if g.backend != "fuse" && g.backend != "nfs" {
         return .Err(failed("graft $name uses the ${g.backend} backend"))
     }
-    .Err(failed("the ${g.backend} backend is not available in this build; graft $name was not pruned"))
+    let mount_point = match g.workdir {
+        .Some(w) => path_bytes_to_str(w),
+        .None => "$root_dir/mounts/$name",
+    }
+    let lazy = match unmount_virtual(mut state, root_id.clone(), root_dir.clone(), name.clone()) {
+        .Ok(.Some(l)) => l,
+        .Ok(.None) => {
+            if is_mounted_p(mount_point.clone()) {
+                match fuse_unmount_at(mount_point.clone()) {
+                    .Ok(l) => l,
+                    .Err(e) => return .Err(failed(e)),
+                }
+            } else { false }
+        },
+        .Err(e) => return .Err(failed(e)),
+    }
+    std.sys.Fs.remove(mount_point.clone()) catch { _ => () }
+    let gdir = path_join(path_join(root_dir.clone(), "grafts".clone()), g.id.clone())
+    if exists(gdir.clone()) {
+        std.sys.Fs.remove_tree(gdir.clone()) catch { _ => () }
+    }
+    match open_store("$root_dir/graft.db") {
+        .Some(d) => {
+            let gid = g.id.clone()
+            let _ = exec_params(mut d, "DELETE FROM delta WHERE graft_id = ?1", [bsqlite.OwnedVal.text(gid.clone())])
+            let _ = exec_params(mut d, "DELETE FROM staged WHERE graft_id = ?1", [bsqlite.OwnedVal.text(gid.clone())])
+            d.close()
+        },
+        .None => (),
+    }
+    let _ = sweep_blobs(root_dir.clone())
+    .Ok(lazy)
 }
 
-fn handle(mut state: DaemonState, method: str, params: Option<std.json.Cursor>) -> Result<str, Failure> needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+fn handle(mut state: DaemonState, method: str, params: Option<std.json.Cursor>) -> Result<str, Failure> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
     if method == "ping" {
         let pid = process_pid()
         return .Ok("{\"pid\":$pid,\"version\":\"$VERSION\"}")
@@ -342,7 +647,7 @@ fn handle(mut state: DaemonState, method: str, params: Option<std.json.Cursor>) 
             }
         }
         if method == "prune" {
-            match prune_graft(state, p.root.clone(), p.graft.clone()) {
+            match prune_graft(mut state, p.root.clone(), p.graft.clone()) {
                 .Ok(lazy) => {
                     let lz = if lazy { "true" } else { "false" }
                     return .Ok("{\"lazy\":$lz,\"was_mounted\":true}")
@@ -351,7 +656,10 @@ fn handle(mut state: DaemonState, method: str, params: Option<std.json.Cursor>) 
             }
         }
         let root_dir = "${state.home}/roots/${p.root}"
-        let how = unmount_virtual(p.root.clone(), root_dir, p.graft.clone(), state.mounts)
+        let how = match unmount_virtual(mut state, p.root.clone(), root_dir, p.graft.clone()) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(failed(e)),
+        }
         let was = if how.is_some() { "true" } else { "false" }
         let lazy = if how == .Some(true) { "true" } else { "false" }
         return .Ok("{\"lazy\":$lazy,\"was_mounted\":$was}")
@@ -359,7 +667,7 @@ fn handle(mut state: DaemonState, method: str, params: Option<std.json.Cursor>) 
     .Err(Failure { code: METHOD_NOT_FOUND, message: "no method \"${json_escape(method)}\"" })
 }
 
-fn dispatch(mut state: DaemonState, line: str) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+fn dispatch(mut state: DaemonState, line: str) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
     let trimmed = line.trim()
     let bytes = std.bytes.of_str(trimmed)
     let c = std.json.Cursor.new(bytes.view_of())
@@ -432,7 +740,46 @@ fn fd_write_all(fd_raw: i32, bytes: Vec<u8>) -> bool needs { std.sys.Net } {
     ok
 }
 
-pub fn serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc } {
+fn remount_all(mut state: DaemonState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } {
+    let base = "${state.home}/roots"
+    let dirs = std.sys.Fs.list(base.clone()) ?? return
+    for d in dirs {
+        if d.name.len() != 32 { continue }
+        let rdir = path_join(base.clone(), d.name.clone())
+        let dbp = path_join(rdir.clone(), "graft.db")
+        if !exists(dbp.clone()) { continue }
+        let db = match open_store(dbp.clone()) { .Some(x) => x, .None => continue }
+        let grafts = match list_grafts(mut db, false) { .Ok(g) => g, .Err(_) => { db.close(); continue } }
+        db.close()
+        for g in grafts {
+            if (g.backend == "fuse" || g.backend == "nfs") && g.state == "live" {
+                match mount_graft(mut state, d.name.clone(), g.name.clone()) {
+                    .Ok(p) => std.sys.Stdio.eprintln("graftd: remounted ${g.name} at $p"),
+                    .Err(e) => std.sys.Stdio.eprintln("graftd: could not remount ${g.name}: ${e.message}"),
+                }
+            }
+        }
+    }
+}
+
+fn unmount_all_quiet(mut state: DaemonState) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let i: u64 = 0
+    while i < state.mounts.len() {
+        let m = state.mounts[i]
+        let root_dir = "${state.home}/roots/${m.root}"
+        if m.backend == "nfs" {
+            let _ = nfs_unmount_at(root_dir, m.gid.clone(), m.path.clone())
+        } else {
+            let _ = fuse_unmount_at(m.path.clone())
+        }
+        i += 1
+    }
+    while state.mounts.len() > 0 {
+        let _ = try { state.mounts.remove(0)?; () } catch { _ => break }
+    }
+}
+
+pub fn serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Process } {
     let run = run_dir(home)
     if !ensure_run_dir(run.clone()) {
         std.sys.Stdio.eprintln("graftd: cannot prepare $run (must be a private 0700 directory)")
@@ -460,6 +807,7 @@ pub fn serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
     } }
     let listener = listen_res
     let state = DaemonState { home: home.clone(), started_ms: now_ms(), mounts: Vec.new(), stopping: false }
+    remount_all(mut state)
     std.sys.Stdio.eprintln("graftd ready socket=$sock")
     let stopping = loop (done: bool = false) {
         let accepted = try { std.sys.Unix.accept(listener)? } catch { _ => {
@@ -489,6 +837,7 @@ pub fn serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, st
         continue(false)
     }
     std.sys.Stdio.eprintln("graftd stopping; unmounting grafts")
+    unmount_all_quiet(mut state)
     std.sys.Fs.remove(sock.clone()) catch { _ => () }
     std.sys.Fs.close_quiet(listener)
     let _ = stopping

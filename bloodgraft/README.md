@@ -36,7 +36,7 @@ Blood as it stands (no such item yet).
 | 10 | graft-sandbox: Landlock / Seatbelt | done for Linux: `graft run` with Landlock (5.13+, refuse when absent) and `graft __confine`; Seatbelt profile + `sandbox-exec` wrapper written for macOS but not exercised here (see below) | `parity_sandbox.sh`: same run confinement, exit codes and Landlock refusal text | `results/sandbox.csv` |
 | 11 | graft-blueprint: layers (`[[layer]]`, layer cache, trust) | done for layers — `[[layer]]` parsing/validation, content-keyed cache, build once and reuse, reflink-or-copy sharing, `.git/info/exclude`, `[shell] program`, `graft trust`, `graft gc` (never removes referenced layers); lock held by in-process registry + OS flock (ADR 0092) | layer key and 242-file layer tree byte-identical to Rust on the `rust` fixture; build-once/reuse, unsafe-path, tracked-path, failing-build and gc parity checked | table below |
 | 12 | graft-mcp: 36 tools + radar resources (ADR 0019/0088/0089) | partial — stdio JSON-RPC server with the exact tools/list snapshot and `graft://radar` resources; 14 tools run the Blood CLI, 22 return a clear refusal naming the unported seam | initialize/tools/list/resources and list/path/status/diff/init/new/prune match Rust on the same fixture; JSON bodies are subsets | `results/mcp.csv` (`mcp_bench.py`) |
-| 13 | graft-daemon: graftd IPC, stats, mount lifecycle, `graft doctor` real probes | partial — graftd (`build/graftd`), JSON-RPC socket, `graft daemon status/stop`, `graft stats`, version ping, log path (`run/graftd.log`), real doctor probes (fs type, reflink, FUSE/NFS, sandbox, schema, space, deps); virtual mount (`mount_virtual`) still refuses both backends — the FUSE and NFS views exist as CLI commands (`graft fuse`, `graft nfs`) but the daemon is not wired to them yet | daemon/doctor parity vs Rust 0.5.0 on the `rust` fixture (see below) | `results/daemon.csv` |
+| 13 | graft-daemon: graftd IPC, stats, mount lifecycle, `graft doctor` real probes | partial — graftd (`build/graftd`), JSON-RPC socket, `graft daemon status/stop`, `graft stats`, version ping, log path (`run/graftd.log`), real doctor probes (fs type, reflink, FUSE/NFS, sandbox, schema, space, deps); IPC `mount`/`unmount`/`prune` drive the FUSE server on Linux (NFS wired for macOS via the `graft nfs` server, not exercised on macOS), remount live grafts on start and unmount them on shutdown; wrong-platform and non-virtual mounts refused with Rust 0.5.0's exact messages | daemon/doctor parity vs Rust 0.5.0 on the `rust` fixture (see below); mount/unmount/prune/mounts responses identical to Rust across 13 requests | `results/daemon.csv` |
 | 14 | graft-integrate: queue, rebase, merge, test gate, land, landing bay | partial — `integrate`, `queue`, `rebase`, `land`, landing bay at `integrate/landing-bay`, Mergiraf/resolver/conflict verdicts, delete/modify, push rejection; gate from graft.toml runs (trust from the layers seam exists); gaps: `gh pr create` not invoked, radar overlap warnings missing, staging without the ctime sweep, `reopen` not ported | Rust-vs-Blood runs: different files land, same hunk conflicts, failing gate keeps graft live, dry-run, delete/modify, history+gate-edit landing match | integrate 4 grafts: tree-10k Rust 2.86 s / Blood 5.12 s; tree-100k Rust 11.04 s / Blood 29.51 s (`results/integrate.csv`) |
 | 15 | telemetry (opt-in), crash reports, doctor `--report` | partial — telemetry consent/queue/show/send (HTTP loopback + HTTPS via curl), event recording after public commands, config endpoint, env overrides; `doctor --report`/`--report-to` redacted JSON bundle (ADR 0030); crash files are listed when present but no panic hook writes them | `parity_sandbox.sh`: telemetry text/JSON byte-identical, event payload match, bundle key set identical | — |
 | 16 | Property tests (op-log replay) + backend conformance suite | todo | — | — |
@@ -80,6 +80,22 @@ ms, daemon status 1.32 ms vs 4.46 ms, stats 1.32 ms vs 2.43 ms, daemon stop
 21.79 ms vs 24.62 ms. The only known JSON text difference is the parse-error
 message for malformed JSON (`invalid JSON` vs serde's location text; same
 code -32700).
+
+### Daemon mounts (branch `bloodgraft-daemon-mount`)
+
+`graftd` now serves the virtual mount lifecycle instead of refusing it. An IPC
+`mount` starts the FUSE server on Linux (the same `graft fuse mount` path the
+CLI uses), records it in `mounts` and `stats`, and `unmount`/`prune` detach it
+(lazily if busy); `prune` also removes the mount point, `grafts/<id>` staging
+directory, delta rows and unreferenced blobs. Live virtual grafts are
+remounted when the daemon starts and unmounted when it stops. An NFS graft is
+started through the `graft nfs` server on a host with `mount_nfs`; on Linux
+both daemon and Rust refuse it with the same message, as does a non-virtual
+backend. Parity on the same fixture (Rust 0.5.0 vs Blood, 13 requests:
+`mount`, `mounts`, `unmount`, `prune`, missing graft/root, reflink refusal):
+all 13 responses byte-identical after normalising the Root ID.
+Reproduce: `./bloodgraft/daemon_mount_e2e.sh` (start -> IPC mount -> write ->
+status -> unmount -> remount -> prune -> restart remount -> shutdown unmount).
 
 ### Sandbox, telemetry and doctor `--report` (branch `bloodgraft/sandbox`)
 

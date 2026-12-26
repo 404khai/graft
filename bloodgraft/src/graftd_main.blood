@@ -1,6 +1,6 @@
 namespace bloodgraft.graftd
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Process } {
     let args = std.os.args()
     let home = find_home_arg(args)
     match home {
