@@ -4,7 +4,7 @@ Package {
     entry: "bloodgraft.main"
     ffi: Ffi {
         symbols: [
-            "ioctl",
+            "ioctl", "syscall",
             "graft_fuse_mount", "graft_fuse_unmount",
             "graft_pread", "graft_pwrite", "graft_ftruncate", "graft_fsync",
             "graft_open_rw", "graft_close", "graft_pread_path", "graft_readlink",

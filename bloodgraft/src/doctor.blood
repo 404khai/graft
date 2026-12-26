@@ -824,10 +824,10 @@ fn list_root_dirs(home: str) -> Vec<RootInfoDoc> needs { std.sys.Fs } {
     out
 }
 
-pub fn doctor_cmd(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, RawFs, std.sys.Random } {
+pub fn doctor_cmd(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, RawFs, std.sys.Random, std.sys.Unix, std.sys.Net } {
     let as_json = flag_present(args.clone(), "--json")
     let no_space = flag_present(args.clone(), "--no-space")
-    let pos = positionals(args.clone(), [])
+    let pos = positionals(args.clone(), ["--report-to"])
     let start = if pos.len() > 0 { pos[0].clone() } else { ".".clone() }
     let r = doc_new()
     let healthy = true
@@ -970,6 +970,19 @@ pub fn doctor_cmd(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.St
     doc_add_str(mut r, "sandbox", "sandbox", sb.1.clone())
     doc_set(mut r, "version", "\"${VERSION}\"")
     if healthy { doc_set(mut r, "healthy", "true") } else { doc_set(mut r, "healthy", "false") }
+
+    let report_dest = flag_value(args.clone(), "--report-to")
+    let want_report = flag_present(args.clone(), "--report") || report_dest.is_some()
+    if want_report {
+        let dj = doc_fields_json(r)
+        match write_bundle(report_dest.clone(), ctx.home.clone(), dj) {
+            .Ok(p) => {
+                r.text.push("\nreport written to $p\nread it before sharing it: it names paths on this machine\n")
+                doc_set(mut r, "report", "\"${json_escape(p)}\"")
+            },
+            .Err(e) => return fail_code("failed", e),
+        }
+    }
 
     if as_json {
         let text = "${doc_fields_json(r)}\n"

@@ -1,0 +1,480 @@
+namespace bloodgraft
+
+// Opt-in usage telemetry (ADR 0034).
+//
+// Off unless the user runs `graft telemetry on`, and even then nothing leaves
+// the machine until config.toml names a `[telemetry] endpoint`. An event is
+// one finished command: its name, whether it succeeded, the error code
+// (never the message), a coarse duration bucket, the day, the version, OS
+// and architecture, and whether it came through MCP. Nothing identifying is
+// recorded.
+
+const TELEMETRY_ENV: str = "GRAFT_TELEMETRY"
+const DO_NOT_TRACK_ENV: str = "DO_NOT_TRACK"
+pub const MAX_QUEUED: u64 = 1000
+const SCHEMA: u64 = 1
+
+pub const TELEMETRY_COLLECTS: str = "Each finished command records: its name, success or failure, the error code (not the message), a duration bucket, the day, graft's version, OS and architecture, and whether it came through MCP. Never arguments, graft names, paths, file contents, environment or any user or machine identifier."
+
+fn tdir(home: str) -> str { "$home/telemetry" }
+fn consent_file(home: str) -> str { "$home/telemetry/consent" }
+fn queue_file(home: str) -> str { "$home/telemetry/queue.jsonl" }
+fn sent_file(home: str) -> str { "$home/telemetry/last-sent" }
+
+fn env_is_off(v: str) -> bool {
+    let low = v.trim()
+    low == "0" || low == "off" || low == "false" || low == "no" || low == "OFF" || low == "FALSE" || low == "NO" || low == "False" || low == "Off"
+}
+
+pub fn telemetry_overridden() -> Option<str> needs { std.sys.Env } {
+    match std.sys.Env.var(TELEMETRY_ENV) {
+        .Some(v) => if env_is_off(v.clone()) { return .Some("GRAFT_TELEMETRY is off".clone()) },
+        .None => (),
+    }
+    match std.sys.Env.var(DO_NOT_TRACK_ENV) {
+        .Some(v) => {
+            let t = v.trim()
+            if t.len() > 0 && t != "0" { return .Some("DO_NOT_TRACK is set".clone()) }
+        },
+        .None => (),
+    }
+    .None
+}
+
+fn recording(home: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    exists(consent_file(home.clone())) && telemetry_overridden().is_none()
+}
+
+fn queued_count(home: str) -> u64 needs { std.sys.Fs } {
+    let text = read_text_file(queue_file(home)) ?? return 0
+    let n: u64 = 0
+    for line in text.lines() {
+        if line.trim().len() > 0 { n += 1 }
+    }
+    n
+}
+
+fn bucket(ms: i64) -> str {
+    if ms < 100 { "<100ms" }
+    else if ms < 1000 { "<1s" }
+    else if ms < 10000 { "<10s" }
+    else if ms < 60000 { "<1m" }
+    else { ">=1m" }
+}
+
+fn day_of(ms: i64) -> str {
+    let t = rfc3339(ms)
+    if t.len() >= 10 { t[0..10].clone() } else { "1970-01-01".clone() }
+}
+
+fn event_json(command: str, ok: bool, code: Option<str>, ms: i64) -> str needs { std.sys.Env, std.sys.Clock } {
+    let day = day_of(now_ms())
+    let ms_j = if ok { "true" } else { "false" }
+    let code_j = match code {
+        .Some(c) => "\"${json_escape(c)}\"".clone(),
+        .None => "null".clone(),
+    }
+    let via = match std.sys.Env.var("GRAFT_MCP") {
+        .Some(v) => if v == "1" { "mcp" } else { "cli" },
+        .None => "cli",
+    }
+    let arch = match std.os.host_arch() {
+        .Some(a) => if a == std.os.CpuArch.Aarch64 { "aarch64" } else { "x86_64" },
+        .None => "x86_64",
+    }
+    "{\"arch\":\"$arch\",\"code\":$code_j,\"command\":\"${json_escape(command)}\",\"day\":\"$day\",\"duration\":\"${bucket(ms)}\",\"ok\":$ms_j,\"os\":\"${telemetry_os_name()}\",\"v\":$SCHEMA,\"version\":\"$VERSION\",\"via\":\"$via\"}"
+}
+
+fn telemetry_os_name() -> str {
+    if std.os.linux() { "linux" } else if std.os.macos() { "macos" } else { "unknown" }
+}
+
+fn append_event(home: str, event: str) needs { std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let _ = ensure_dir(tdir(home.clone()).clone(), 448)
+    let path = queue_file(home.clone())
+    let existing = read_text_file(path.clone()) ?? ""
+    let lines: Vec<str> = Vec.new()
+    for l in existing.lines() {
+        if l.trim().len() > 0 { lines.push(l.trim().clone()) }
+    }
+    lines.push(event.clone())
+    let start: u64 = if lines.len() > MAX_QUEUED { lines.len() - MAX_QUEUED } else { 0 }
+    let out = ""
+    let i = start
+    while i < lines.len() {
+        out.push(lines[i].clone())
+        out.push("\n")
+        i += 1
+    }
+    let _ = write_bytes(path, std.bytes.of_str(out), 384)
+}
+
+fn touch(path: str) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc, std.sys.Fs } {
+    let _ = write_bytes(path, std.bytes.of_str(rfc3339(now_ms())), 384)
+}
+
+fn due(home: str) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(sent_file(home))?) } catch { _ => .None }
+    match st_opt {
+        .Some(st) => {
+            let age_s = (now_ms() - (st.modified.ns / 1000000)).to_u64()
+            age_s >= 86400
+        },
+        .None => true,
+    }
+}
+
+fn endpoint_of(ctx: Ctx) -> Option<str> {
+    match ctx.config.telemetry_endpoint {
+        .Some(e) => .Some(e.clone()),
+        .None => .None,
+    }
+}
+
+fn known_command(cmd: str) -> bool {
+    for k in ["init", "root", "forget", "new", "adopt", "ls", "list", "path", "env", "status", "diff", "log", "prune", "materialize", "claim", "claims", "radar", "run", "integrate", "land", "queue", "rebase", "trust", "gc", "daemon", "doctor", "stats", "fsck"] {
+        if k == cmd { return true }
+    }
+    false
+}
+
+/// Runs after one public command; records an event when the user opted in.
+/// Never changes the command's result.
+pub fn telemetry_after_main(cmd: str, code: u8, elapsed_ms: i64) needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Process, std.sys.FsSys, std.os.Libc } {
+    if !known_command(cmd.clone()) { return }
+    let home = match resolve_home() {
+        .Ok(h) => h.path.clone(),
+        .Err(_) => return,
+    }
+    if !recording(home.clone()) { return }
+    let ok = code == 0
+    let err_code: Option<str> = if ok { .None } else {
+        match take_last_code() {
+            .Some(c) => .Some(c),
+            .None => .Some("failed".clone()),
+        }
+    }
+    let ev = event_json(cmd.clone(), ok, err_code, elapsed_ms)
+    append_event(home.clone(), ev)
+    let cfg = match load_config(home.clone()) {
+        .Ok(c) => c,
+        .Err(_) => default_config(),
+    }
+    match cfg.telemetry_endpoint {
+        .Some(_) => if due(home.clone()) { spawn_sender(home.clone()) },
+        .None => (),
+    }
+}
+
+fn spawn_sender(home: str) needs { std.sys.Process, std.sys.Env } {
+    let exe: str = try { std.sys.Process.self_path()? } catch { _ => return }
+    let sb = exe.replace("'", "'\\''")
+    let sh = home.replace("'", "'\\''")
+    let script = "setsid '$sb' __telemetry-send >/dev/null 2>&1 </dev/null &"
+    let cmd = std.sys.command("/bin/sh".clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    std.sys.arg(mut cmd, script)
+    let ok: bool = try {
+        std.sys.Process.run_status(cmd)?
+        true
+    } catch { _ => false }
+    let _ = ok
+}
+
+pub fn telemetry_background_send(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.os.Libc } {
+    if !recording(ctx.home.clone()) { return 0 }
+    match endpoint_of(ctx.clone()) {
+        .Some(url) => match send_queue(ctx.home.clone(), url) {
+            .Ok(_) => 0,
+            .Err(_) => 1,
+        },
+        .None => 0,
+    }
+}
+
+fn telemetry_lower(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 65 && c <= 90 { out.push(ascii_str(c + 32)) } else { out.push(s[i..i + 1].clone()) }
+    }
+    out
+}
+
+fn find_idx(s: str, sub: str) -> Option<u64> {
+    let r: Option<u64> = try { .Some(s.find(sub)?) } catch { _ => .None }
+    r
+}
+
+fn check_endpoint(url: str) -> Result<(), str> {
+    let lower = telemetry_lower(url.clone())
+    if lower.starts_with("https://") { return .Ok(()) }
+    if lower.starts_with("http://") {
+        let rest = url[7..].clone()
+        let hostport = rest.split("/")[0].split("?")[0].split("#")[0]
+        let at_opt: Option<u64> = try { .Some(hostport.rfind("@")?) } catch { _ => .None }
+        let host = match at_opt {
+            .Some(i) => hostport[i + 1..].clone(),
+            .None => hostport.clone(),
+        }
+        let h = if host.starts_with("[") {
+            match find_idx(host.clone(), "]".clone()) {
+                .Some(close) => host[1..close].clone(),
+                .None => host.clone(),
+            }
+        } else {
+            host.split(":")[0].clone()
+        }
+        if h == "localhost" || h == "127.0.0.1" || h == "::1" { return .Ok(()) }
+    }
+    .Err("telemetry endpoint \"${url}\" must use https (http is allowed only to localhost)")
+}
+
+fn post_http(url: str, body: str) -> Result<(), str> needs { std.sys.Net, std.sys.Unix, std.os.Libc } {
+    // http://host:port/path
+    let rest = url[7..].clone()
+    let slash = match find_idx(rest.clone(), "/".clone()) {
+        .Some(i) => i,
+        .None => rest.len(),
+    }
+    let hostport = rest[0..slash].clone()
+    let path = if slash < rest.len() { rest[slash..].clone() } else { "/".clone() }
+    let host = if hostport.starts_with("[") {
+        match find_idx(hostport.clone(), "]".clone()) {
+            .Some(close) => hostport[1..close].clone(),
+            .None => hostport.clone(),
+        }
+    } else {
+        hostport.split(":")[0].clone()
+    }
+    let port_s = if hostport.starts_with("[") {
+        match find_idx(hostport.clone(), "]:".clone()) {
+            .Some(i) => hostport[i + 2..].clone(),
+            .None => "80".clone(),
+        }
+    } else if hostport.contains(":") {
+        hostport.split(":")[1].clone()
+    } else {
+        "80".clone()
+    }
+    let pu: u64 = std.num.parse_u64(port_s.clone()) ?? 80u64
+    let port: u16 = pu.to_u16()
+    let bind_host = if host == "localhost" { "127.0.0.1" } else { host.clone() }
+    let addr = std.sys.SocketAddr.parse_ip(bind_host.clone(), port) catch { _ => return .Err("cannot resolve ${bind_host}") }
+    let fd = std.sys.Net.connect(addr, std.Option.None) catch { _ => return .Err("cannot connect to ${hostport}") }
+    let req = "POST ${path} HTTP/1.1\r\nHost: ${hostport}\r\nContent-Type: application/json\r\nUser-Agent: graft/${VERSION}\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+    let sent = try { std.sys.Net.send(fd, std.bytes.of_str(req).view_of())? } catch { _ => {
+        std.sys.Net.close_quiet(fd)
+        return .Err("cannot send to ${hostport}")
+    } }
+    let _ = sent
+    let response: Vec<u8> = Vec.with_capacity<u8>(4096)
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let reading = true
+    while reading {
+        let n = std.sys.Net.recv(fd, mut buf) catch { _ => 0 }
+        if n == 0 { break }
+        response.push_bytes(buf.view_of())
+    }
+    std.sys.Net.close_quiet(fd)
+    let text = std.text.from_utf8_slice(response.view_of()) ?? ""
+    let first = text.split("\n")[0].trim()
+    if first.starts_with("HTTP/1.1 2") || first.starts_with("HTTP/1.0 2") { return .Ok(()) }
+    .Err("server answered ${first}")
+}
+
+fn post_curl(url: str, body: str, home: str) -> Result<(), str> needs { std.sys.Process, std.sys.Fs, std.os.Libc } {
+    let tmp = "$home/telemetry/send-body.json"
+    let _ = write_bytes(tmp.clone(), std.bytes.of_str(body), 384)
+    let cmd = std.sys.command("curl".clone())
+    std.sys.arg(mut cmd, "-sS".clone())
+    std.sys.arg(mut cmd, "-m".clone())
+    std.sys.arg(mut cmd, "10".clone())
+    std.sys.arg(mut cmd, "-X".clone())
+    std.sys.arg(mut cmd, "POST".clone())
+    std.sys.arg(mut cmd, "-H".clone())
+    std.sys.arg(mut cmd, "content-type: application/json".clone())
+    std.sys.arg(mut cmd, "-H".clone())
+    std.sys.arg(mut cmd, "user-agent: graft/${VERSION}".clone())
+    std.sys.arg(mut cmd, "--data-binary".clone())
+    std.sys.arg(mut cmd, "@$tmp".clone())
+    std.sys.arg(mut cmd, url.clone())
+    let out = std.sys.Process.run_status(cmd) catch { _ => {
+        std.sys.Fs.remove(tmp.clone()) catch { _ => () }
+        return .Err("cannot run curl")
+    } }
+    std.sys.Fs.remove(tmp.clone()) catch { _ => () }
+    match out.status {
+        .Code { code } => if code == 0 { return .Ok(()) },
+        _ => (),
+    }
+    let detail = if out.stderr.len() > 0 { out.stderr.trim().clone() } else { "request failed".clone() }
+    .Err(detail)
+}
+
+fn post_json(url: str, body: str, home: str) -> Result<(), str> needs { std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Process, std.sys.Fs } {
+    if telemetry_lower(url.clone()).starts_with("http://") {
+        return post_http(url, body)
+    }
+    post_curl(url, body, home)
+}
+
+fn take_lock(home: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let path = "$home/telemetry/send.lock"
+    let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(path.clone())?) } catch { _ => .None }
+    match st_opt {
+        .Some(st) => {
+            let age = now_ms() - (st.modified.ns / 1000000)
+            if age > 600000 { std.sys.Fs.remove(path.clone()) catch { _ => () } }
+        },
+        .None => (),
+    }
+    let f = std.sys.Fs.open(path.clone(), .CreateNew) catch { _ => return false }
+    std.sys.Fs.close_quiet(f)
+    true
+}
+
+fn send_queue(home: str, url: str) -> Result<u64, str> needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Unix, std.os.Libc, std.sys.Process } {
+    match check_endpoint(url.clone()) {
+        .Ok(_) => (),
+        .Err(e) => return .Err(e),
+    }
+    if !take_lock(home.clone()) {
+        return .Err("another graft process is sending telemetry")
+    }
+    let lock = "$home/telemetry/send.lock"
+    let queue = queue_file(home.clone())
+    let sending = "$home/telemetry/sending.jsonl"
+    let renamed: bool = try {
+        std.sys.Fs.rename(queue.clone(), sending.clone())?
+        true
+    } catch { _ => false }
+    if !renamed {
+        if !exists(queue.clone()) && !exists(sending.clone()) {
+            touch(sent_file(home.clone()))
+            std.sys.Fs.remove(lock.clone()) catch { _ => () }
+            return .Ok(0)
+        }
+        if !exists(sending.clone()) {
+            std.sys.Fs.remove(lock.clone()) catch { _ => () }
+            return .Err("taking the telemetry queue")
+        }
+    }
+    let raw = read_text_file(sending.clone()) ?? ""
+    let events: Vec<str> = Vec.new()
+    for line in raw.lines() {
+        if line.trim().len() > 0 { events.push(line.trim().clone()) }
+    }
+    let body = "{\"schema\":$SCHEMA,\"events\":[${std.text.join(events.clone(), ",")}]}"
+    let res = post_json(url.clone(), body, home.clone())
+    std.sys.Fs.remove(lock.clone()) catch { _ => () }
+    match res {
+        .Ok(_) => {
+            std.sys.Fs.remove(sending.clone()) catch { _ => () }
+            touch(sent_file(home.clone()))
+            .Ok(events.len())
+        },
+        .Err(e) => {
+            let newer = read_text_file(queue.clone()) ?? ""
+            let older = read_text_file(sending.clone()) ?? ""
+            let _ = write_bytes(queue.clone(), std.bytes.of_str("${older}${newer}"), 384)
+            std.sys.Fs.remove(sending.clone()) catch { _ => () }
+            touch(sent_file(home.clone()))
+            .Err("sending telemetry to ${url}: ${e}")
+        },
+    }
+}
+
+fn state_json(home: str, url: Option<str>) -> str needs { std.sys.Fs, std.sys.Env } {
+    let consent = if exists(consent_file(home.clone())) { "true" } else { "false" }
+    let rec = if recording(home.clone()) { "true" } else { "false" }
+    let over = match telemetry_overridden() {
+        .Some(w) => "\"${json_escape(w)}\"".clone(),
+        .None => "null".clone(),
+    }
+    let ep = match url {
+        .Some(u) => "\"${json_escape(u)}\"".clone(),
+        .None => "null".clone(),
+    }
+    let q = queued_count(home.clone())
+    "{\"collects\":\"${json_escape(TELEMETRY_COLLECTS)}\",\"consent\":$consent,\"endpoint\":$ep,\"overridden_by\":$over,\"queued\":$q,\"recording\":$rec}"
+}
+
+pub fn cmd_telemetry(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Net, std.sys.Unix, std.os.Libc } {
+    let as_json = flag_present(args.clone(), "--json")
+    let pos = positionals(args.clone(), ["--root"])
+    let action = if pos.len() > 0 { pos[0].clone() } else { "status".clone() }
+    let home = ctx.home.clone()
+    let url = endpoint_of(ctx.clone())
+    let out = ""
+    let do_json = false
+    if action == "on" {
+        if !ensure_dir(tdir(home.clone()), 448) { return fail_code("failed", "cannot create the telemetry directory") }
+        let _ = write_bytes(consent_file(home.clone()), std.bytes.of_str(rfc3339(now_ms())), 384)
+        out.push("Telemetry is on.\n${TELEMETRY_COLLECTS}\n")
+        out.push("See what is queued with `graft telemetry show`; turn it off with `graft telemetry off`.\n")
+        match url.clone() {
+            .Some(u) => {
+                match check_endpoint(u.clone()) {
+                    .Ok(_) => out.push("Events go to $u, at most once a day.\n"),
+                    .Err(e) => return fail_code("failed", e),
+                }
+            },
+            .None => out.push("No [telemetry] endpoint is set in config.toml, so events stay on this machine.\n"),
+        }
+        do_json = as_json
+    } else if action == "off" {
+        for f in [consent_file(home.clone()), queue_file(home.clone()), "$home/telemetry/sending.jsonl".clone(), "$home/telemetry/send.lock".clone()] {
+            if exists(f.clone()) { std.sys.Fs.remove(f.clone()) catch { _ => () } }
+        }
+        out.push("Telemetry is off; queued events were deleted.\n")
+        do_json = as_json
+    } else if action == "status" {
+        let consent = exists(consent_file(home.clone()))
+        let over = telemetry_overridden()
+        let state = if !consent { "off (opt in with `graft telemetry on`)".clone() }
+            else {
+                match over {
+                    .Some(why) => "on, but off for this process ($why)".clone(),
+                    .None => "on".clone(),
+                }
+            }
+        out.push("telemetry  $state\n")
+        let ep = match url.clone() {
+            .Some(u) => u.clone(),
+            .None => "none (nothing is sent)".clone(),
+        }
+        out.push("endpoint   $ep\n")
+        out.push("queued     ${queued_count(home.clone())} event(s)\n")
+        do_json = as_json
+    } else if action == "show" {
+        let text = read_text_file(queue_file(home.clone())) ?? ""
+        let events: Vec<str> = Vec.new()
+        for l in text.lines() {
+            if l.trim().len() > 0 { events.push(l.trim().clone()) }
+        }
+        if events.len() == 0 { out.push("no events queued\n") }
+        for e in events { out.push("$e\n") }
+    } else if action == "send" {
+        let u = match url.clone() {
+            .Some(v) => v.clone(),
+            .None => return fail_code("failed", "no [telemetry] endpoint is set in config.toml, so there is nowhere to send to"),
+        }
+        if !exists(consent_file(home.clone())) {
+            return fail_code("failed", "telemetry is off; opt in with `graft telemetry on` first")
+        }
+        match send_queue(home.clone(), u.clone()) {
+            .Ok(n) => out.push("sent $n event(s) to $u\n"),
+            .Err(e) => return fail_code("failed", e),
+        }
+    } else {
+        return fail_code("invalid_arguments", "unrecognized telemetry action \"${action}\"")
+    }
+    if do_json {
+        let j = "${state_json(home.clone(), url.clone())}\n"
+        std.sys.Stdio.write_out(j) catch { _ => return 1 }
+    } else {
+        std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    }
+    0
+}

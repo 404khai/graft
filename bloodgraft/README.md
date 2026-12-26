@@ -33,12 +33,12 @@ Blood as it stands (no such item yet).
 | 7 | graft-radar: symbol scan (`rs`/`ts`/`tsx`/`py`/`go`) + overlaps | done for the scan/liblice slice (see REPORT.md, spike); `graft radar` CLI ported for path/symbol overlap with a simplified output (no hunks detail, no behaviour checks) | scan + overlaps outputs byte-identical to Rust; `radar` exit code + overlap set matched | table below + REPORT.md |
 | 8 | graft-fs virtual backends: FUSE (Linux), NFS (macOS), delta write path, op log | partial — Linux FUSE backend (`src/fuse.blood`, `src/fuse_helper.c`): /dev/fuse protocol server (`fuse new/mount/status/unmount/serve`), git-object + layer overlay reads, per-graft delta with fsync op-log journaling, `.git` materialisation, xattr refusal (ENOTSUP), EROFS, `graft_in_use`, lazy unmount, staged-write crash recovery. NFSv3 backend (`nfs.blood`, `nfs_view.blood`): XDR, MOUNT/portmap on TCP 127.0.0.1, 500 ms idle journal, `load_delta` on remount, background `.git` with JUKEBOX, AppleDouble refusal; `graft nfs`/`nfs-unmount`, `new --backend nfs`. NFS tested on Linux over the kernel client (real git commit inside the mount); macOS `mount_nfs` and JUKEBOX under a real macOS client NOT exercised | FUSE: 21/21 Blood tests incl. a real mount read/write/rename/unlink/statfs; NFS: 16 tests + `nfs_loopback_check.sh` | `results/fuse.csv`, `results/nfs.csv` (see loss below) |
 | 9 | graft-sched: plan/claims/admissions | todo (claims/admissions tables exist in schema v14) | — | — |
-| 10 | graft-sandbox: Landlock / Seatbelt | todo | — | — |
+| 10 | graft-sandbox: Landlock / Seatbelt | done for Linux: `graft run` with Landlock (5.13+, refuse when absent) and `graft __confine`; Seatbelt profile + `sandbox-exec` wrapper written for macOS but not exercised here (see below) | `parity_sandbox.sh`: same run confinement, exit codes and Landlock refusal text | `results/sandbox.csv` |
 | 11 | graft-blueprint: layers (`[[layer]]`, layer cache, trust) | done for layers — `[[layer]]` parsing/validation, content-keyed cache, build once and reuse, reflink-or-copy sharing, `.git/info/exclude`, `[shell] program`, `graft trust`, `graft gc` (never removes referenced layers); lock held by in-process registry + OS flock (ADR 0092) | layer key and 242-file layer tree byte-identical to Rust on the `rust` fixture; build-once/reuse, unsafe-path, tracked-path, failing-build and gc parity checked | table below |
 | 12 | graft-mcp: 36 tools + radar resources (ADR 0019/0088/0089) | partial — stdio JSON-RPC server with the exact tools/list snapshot and `graft://radar` resources; 14 tools run the Blood CLI, 22 return a clear refusal naming the unported seam | initialize/tools/list/resources and list/path/status/diff/init/new/prune match Rust on the same fixture; JSON bodies are subsets | `results/mcp.csv` (`mcp_bench.py`) |
 | 13 | graft-daemon: graftd IPC, stats, mount lifecycle, `graft doctor` real probes | partial — graftd (`build/graftd`), JSON-RPC socket, `graft daemon status/stop`, `graft stats`, version ping, log path (`run/graftd.log`), real doctor probes (fs type, reflink, FUSE/NFS, sandbox, schema, space, deps); virtual mount (`mount_virtual`) still refuses both backends — the FUSE and NFS views exist as CLI commands (`graft fuse`, `graft nfs`) but the daemon is not wired to them yet | daemon/doctor parity vs Rust 0.5.0 on the `rust` fixture (see below) | `results/daemon.csv` |
 | 14 | graft-integrate: queue, rebase, merge, test gate, land, landing bay | partial — `integrate`, `queue`, `rebase`, `land`, landing bay at `integrate/landing-bay`, Mergiraf/resolver/conflict verdicts, delete/modify, push rejection; gate from graft.toml runs (trust from the layers seam exists); gaps: `gh pr create` not invoked, radar overlap warnings missing, staging without the ctime sweep, `reopen` not ported | Rust-vs-Blood runs: different files land, same hunk conflicts, failing gate keeps graft live, dry-run, delete/modify, history+gate-edit landing match | integrate 4 grafts: tree-10k Rust 2.86 s / Blood 5.12 s; tree-100k Rust 11.04 s / Blood 29.51 s (`results/integrate.csv`) |
-| 15 | telemetry (opt-in), crash reports, doctor `--report` | todo | — | — |
+| 15 | telemetry (opt-in), crash reports, doctor `--report` | partial — telemetry consent/queue/show/send (HTTP loopback + HTTPS via curl), event recording after public commands, config endpoint, env overrides; `doctor --report`/`--report-to` redacted JSON bundle (ADR 0030); crash files are listed when present but no panic hook writes them | `parity_sandbox.sh`: telemetry text/JSON byte-identical, event payload match, bundle key set identical | — |
 | 16 | Property tests (op-log replay) + backend conformance suite | todo | — | — |
 
 Not in this table yet but required for 1:1: `graft env`, `graft shell`,
@@ -53,13 +53,13 @@ the `written-by` sidecar (written by `init`; not yet compared), copy-warning
 `--version`, `--help`, `doctor`, `init`, `root [--json]`, `forget`,
 `new [--from REF] [--backend reflink] [--json]`, `ls [--json] [--disk]`,
 `path`, `status [--json]`, `diff [--stat]`, `prune [--force|--discard] [--dry-run]`,
-`adopt [--name]`, `exec -- cmd...`, `log`, `radar [--json]`,
+`adopt [--name]`, `exec -- cmd...`, `run <name> [--cwd DIR] [--write PATH]... [--dev-caches] [-- cmd...]`, `log`, `radar [--json]`,
 `materialize <name> --branch <branch> [--append] [--parent REV] [-m MSG] [--push] [--dry-run] [--json]`,
 `claim <name> <path>... [--json]`, `claims [--json]`, `queue [--json]`, `stats [--json]`,
-`telemetry [status|on|off] [--json]`, `fsck`, `gc [--dry-run]`, `env <name>`,
+`telemetry [status|on|off|show|send] [--json]`, `doctor [--json] [--report] [--report-to FILE] [--no-space]`, `fsck`, `gc [--dry-run]`, `env <name>`,
 `daemon status|stop`, `integrate`, `land`, `queue`, `rebase`, `trust`,
 `nfs <name>`, `nfs-unmount <name>`, `fuse new|mount|status|unmount|serve`,
-`mcp`,
+`run <name> -- cmd...`, `__confine`, `doctor --report`, `mcp`,
 plus the scanner verbs used by the benchmark (`dump`, `scan`, `defslist`, `overlaps`).
 
 `prune` preserves work that is already on a Root branch (as `materialize --branch`
@@ -80,6 +80,38 @@ ms, daemon status 1.32 ms vs 4.46 ms, stats 1.32 ms vs 2.43 ms, daemon stop
 21.79 ms vs 24.62 ms. The only known JSON text difference is the parse-error
 message for malformed JSON (`invalid JSON` vs serde's location text; same
 code -32700).
+
+### Sandbox, telemetry and doctor `--report` (branch `bloodgraft/sandbox`)
+
+`graft run` applies Landlock (ABI probed from the kernel; write rights
+trimmed to the running ABI, partial-ABI warning like Rust) through the hidden
+`__confine` helper, starting the command with the graft, its temp dir and
+any `--write`/`--dev-caches` paths writable. When Landlock is absent or
+disabled the same refusal text as Rust is printed and the exit code is 1.
+Seatbelt (`sandbox-exec` profile generation) is ported for macOS and built
+on Linux, but a macOS run was not exercised on this machine.
+
+Opt-in telemetry records one event per finished public command (never
+`telemetry`, `mcp` or `exec`): `arch`, `code`, `command`, `day`, `duration`,
+`ok`, `os`, `v`, `version`, `via`. `[telemetry] endpoint`, `GRAFT_TELEMETRY`
+and `DO_NOT_TRACK` behave as in Rust; queue, consent, `show`, `send` and the
+detached sender follow `crates/graft-cli/telemetry.rs`. `graft doctor
+--report` writes the ADR 0030 bundle (build, doctor fields, GRAFT_*
+variables, redacted config, roots with schema/integrity/graft counts,
+graftd status/stats/log tail, crash files) to
+`$GRAFT_HOME/reports/report-<ms>.json` or `--report-to`.
+
+Parity (`./bloodgraft/parity_sandbox.sh`, 17/17): telemetry `status`/`on`/
+`off`/`--json` text byte-identical; the recorded event payload matches
+(modulo day/time); the doctor JSON and bundle key sets are identical
+(38 paths); `graft run` denies outside writes with the same exit code,
+allows `--write`, and refuses an outside `--cwd`; the Landlock refusal text
+matches the Rust source.
+
+Benchmark (`./bloodgraft/bench_sandbox.sh`, `results/sandbox.csv`, small
+fixture, `graft run <graft> -- true`, 15 runs): Rust median 10.14 ms
+(spread 39.3%) vs Blood median 15.52 ms (spread 60.0%) — Blood pays ~5 ms
+for the extra `env` wrapper around the confined helper.
 
 ### Verified with the Rust binary (`./bloodgraft/parity.sh`)
 
@@ -285,7 +317,7 @@ echo "pub fn b() -> u8 { 2 }" >> "$(bloodgraft path auth)/src/lib.rs"
 5. `graft-integrate` remaining gaps: `gh pr create`, radar overlap warnings, staging ctime sweep, `reopen`.
 6. `graft-daemon`: `graftd`, JSON-RPC over the Unix socket, `stats`, mount lifecycle.
 7. `graft-mcp`: the 22 tools that still refuse for unported seams, full error codes per `docs/mcp.md`.
-8. `graft-sandbox`: Landlock (Linux) / Seatbelt (macOS), `run`.
+8. crash files written by a panic hook (telemetry + doctor --report are in).
 9. `ref`/`compare`, `ports`, `materialize`/`import`, telemetry, `fsck`,
     property tests (op-log replay) and the shared backend conformance suite.
 

@@ -322,17 +322,11 @@ fn json_after_subcommand(name: str) -> bool {
 
 // Is this command not yet ported in bloodgraft? Returns the refusal reason.
 pub fn unavailable_reason(name: str) -> Option<str> {
-    if name == "graft_run" {
-        return .Some("graft_run is not yet available in bloodgraft: the sandboxed run command (graft run, ADR 0014) and the sandbox are not ported".clone())
-    }
     if name == "graft_fsck" || name == "graft_stats" {
         return .Some("$name is not yet available in bloodgraft: the daemon/state probes (graftd, stats, fsck) are not ported".clone())
     }
     if name == "graft_ports" {
         return .Some("graft_ports is not yet available in bloodgraft: the port reader is not ported".clone())
-    }
-    if name == "graft_telemetry" {
-        return .Some("graft_telemetry is not yet available in bloodgraft: telemetry is not ported".clone())
     }
     if name == "graft_ref" || name == "graft_compare" {
         return .Some("$name is not yet available in bloodgraft: ref grafts and the compare command need a virtual filesystem (the fuse/nfs backends are not ported)".clone())
@@ -807,7 +801,9 @@ struct Ran {
 
 fn run_cli(args: Vec<str>, cwd: str) -> Result<Ran, str> needs { std.sys.Process } {
     let bin = std.sys.Process.self_path() catch { _ => return .Err("cannot locate the bloodgraft binary".clone()) }
-    let cmd = std.sys.command(bin)
+    let cmd = std.sys.command("/usr/bin/env".clone())
+    std.sys.arg(mut cmd, "GRAFT_MCP=1".clone())
+    std.sys.arg(mut cmd, bin)
     for a in args.clone() {
         std.sys.arg(mut cmd, a)
     }

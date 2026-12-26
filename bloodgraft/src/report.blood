@@ -1,0 +1,415 @@
+namespace bloodgraft
+
+// `graft doctor --report`: one redacted JSON file to attach to a bug report
+// (ADR 0030). Holds doctor's findings, the build, GRAFT_* variables,
+// config.toml, each Root's schema version, integrity and graft counts,
+// whether graftd answers, the end of its log and the newest crash files.
+// Secret-looking values (`*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASSWORD*`) are
+// redacted wherever they appear as `NAME=value` or `NAME = value`.
+
+const BUNDLE_VERSION: u64 = 1
+const LOG_LINES: u64 = 200
+const CRASHES: u64 = 5
+
+fn is_secret(name: str) -> bool {
+    let n = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 97 && c <= 122 { n.push(ascii_str(c - 32)) } else { n.push(name[i..i + 1].clone()) }
+    }
+    n.contains("KEY") || n.contains("TOKEN") || n.contains("SECRET") || n.contains("PASSWORD")
+}
+
+fn value_end(v: str) -> u64 {
+    if v.len() == 0 { return 0 }
+    let q = v.byte(0)
+    if q == 34 || q == 39 {
+        let i: u64 = 1
+        while i < v.len() {
+            if v.byte(i) == q { return i + 1 }
+            i += 1
+        }
+        return v.len()
+    }
+    let i: u64 = 0
+    while i < v.len() {
+        let c = v.byte(i)
+        if c == 32 || c == 9 || c == 44 { return i }
+        i += 1
+    }
+    v.len()
+}
+
+fn is_name_char(c: u8) -> bool {
+    (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46
+}
+
+fn redact_line(line: str) -> str {
+    let out = ""
+    let rest = line.clone()
+    let active = true
+    while active {
+        let eq = match find_idx(rest.clone(), "=".clone()) {
+            .Some(i) => i,
+            .None => break,
+        }
+        let before = rest[0..eq].clone()
+        let after = rest[eq + 1..].clone()
+        let trimmed = before.trim_end()
+        let name_start = {
+            let ns = trimmed.len()
+            let k: u64 = 0
+            let found = true
+            while found && k < trimmed.len() {
+                let idx = trimmed.len() - 1 - k
+                if is_name_char(trimmed.byte(idx)) {
+                    k += 1
+                } else {
+                    found = false
+                }
+            }
+            trimmed.len() - k
+        }
+        let name = trimmed[name_start..trimmed.len()].clone()
+        out.push(before.clone())
+        out.push("=")
+        if name.len() > 0 && is_secret(name.clone()) {
+            let mut_after = after.clone()
+            let ws = mut_after.len() - mut_after.trim_start().len()
+            let val = mut_after[ws..mut_after.len()].clone()
+            let vlen = value_end(val.clone())
+            out.push(mut_after[0..ws].clone())
+            out.push("<redacted>")
+            rest = mut_after[ws + vlen..mut_after.len()].clone()
+        } else {
+            rest = after.clone()
+        }
+    }
+    out.push(rest)
+    out
+}
+
+fn redact(text: str) -> str {
+    let out = ""
+    let lines = text.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        if i > 0 { out.push("\n") }
+        out.push(redact_line(lines[i].clone()))
+        i += 1
+    }
+    out
+}
+
+fn json_escape_full(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 92 { out.push("\\\\") }
+        else if c == 34 { out.push("\\\"") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else if c == 9 { out.push("\\t") }
+        else { out.push(s[i..i + 1].clone()) }
+    }
+    out
+}
+
+fn json_str_or_null(v: Option<str>) -> str {
+    match v {
+        .Some(s) => "\"${json_escape(s)}\"".clone(),
+        .None => "null".clone(),
+    }
+}
+
+fn report_tail_lines(text: str, n: u64) -> str {
+    let lines = text.lines()
+    let start: u64 = if lines.len() > n { lines.len() - n } else { 0 }
+    let out = ""
+    let i = start
+    while i < lines.len() {
+        if i > start { out.push("\n") }
+        out.push(lines[i].clone())
+        i += 1
+    }
+    out
+}
+
+fn graft_env_json() -> str needs { std.sys.Fs, std.sys.Env } {
+    let pairs: Vec<(str, str)> = Vec.new()
+    // Linux exposes the whole environment; elsewhere probe the Graft names.
+    let raw = read_bytes_file("/proc/self/environ".clone()) ?? Vec.new()
+    let text = std.text.from_utf8_slice(raw.view_of()) ?? ""
+    if text.len() > 0 {
+        let parts = text.split("\u{0}")
+        for p in parts {
+            if p.starts_with("GRAFT_") {
+                let eq = match find_idx(p.clone(), "=".clone()) { .Some(i) => i, .None => continue }
+                let k = p[0..eq].clone()
+                let v = p[eq + 1..].clone()
+                let val = if is_secret(k.clone()) { "<redacted>".clone() } else { v }
+                pairs.push((k, val))
+            }
+        }
+    } else {
+        for k in ["GRAFT_HOME", "GRAFT_LOG", "GRAFT_FS", "GRAFT_FS_BACKING", "GRAFT_MCP", "GRAFT_TELEMETRY", "GRAFT_SANDBOX_HOME", "GRAFT_REQUEST_ID"] {
+            match std.sys.Env.var(k.clone()) {
+                .Some(v) => {
+                    let val = if is_secret(k.clone()) { "<redacted>".clone() } else { v.clone() }
+                    pairs.push((k.clone(), val))
+                },
+                .None => (),
+            }
+        }
+    }
+    // insertion sort by key so the map matches serde_json's ordering
+    let idx: Vec<u64> = Vec.new()
+    for i in 0..pairs.len() { idx.push(i) }
+    idx.sort_by { a, b => if pairs[a].0 < pairs[b].0 { .Less } else if pairs[a].0 > pairs[b].0 { .Greater } else { .Equal } }
+    let out = "{"
+    let first = true
+    for i in idx {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"${json_escape(pairs[i].0)}\":\"${json_escape(pairs[i].1)}\"")
+    }
+    out.push("}")
+    out
+}
+
+fn config_json(home: str) -> str needs { std.sys.Fs } {
+    let path = "$home/config.toml"
+    if !exists(path.clone()) { return "null".clone() }
+    match read_text_file(path) {
+        .Some(t) => "\"${json_escape_full(redact(t))}\"".clone(),
+        .None => "\"unreadable: cannot read config.toml\"".clone(),
+    }
+}
+
+fn map_counts_json(counts: Vec<(str, u64)>) -> str {
+    let idx: Vec<u64> = Vec.new()
+    for i in 0..counts.len() { idx.push(i) }
+    idx.sort_by { a, b => if counts[a].0 < counts[b].0 { .Less } else if counts[a].0 > counts[b].0 { .Greater } else { .Equal } }
+    let out = "{"
+    let first = true
+    for i in idx {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"${json_escape(counts[i].0.clone())}\":${counts[i].1}")
+    }
+    out.push("}")
+    out
+}
+
+fn bump(mut counts: Vec<(str, u64)>, key: str) {
+    let i: u64 = 0
+    while i < counts.len() {
+        if counts[i].0 == key {
+            let n = counts[i].1 + 1
+            counts[i] = (counts[i].0.clone(), n)
+            return
+        }
+        i += 1
+    }
+    counts.push((key.clone(), 1))
+}
+
+fn count_grafts(mut db: bsqlite.Database) -> (Vec<(str, u64)>, Vec<(str, u64)>) needs { std.sys.Fs } {
+    let states: Vec<(str, u64)> = Vec.new()
+    let backends: Vec<(str, u64)> = Vec.new()
+    match (list_grafts(mut db, false)) {
+        .Ok(gs) => {
+            for g in gs {
+                bump(mut states, g.state.clone())
+                bump(mut backends, g.backend.clone())
+            }
+        },
+        .Err(_) => (),
+    }
+    (states, backends)
+}
+
+fn integrity_json(mut db: bsqlite.Database) -> str needs { std.sys.Fs } {
+    let problems: Vec<str> = Vec.new()
+    let ok = true
+    let q_opt: Option<bsqlite.RowSet> = try { .Some(db.query("PRAGMA integrity_check")?) } catch { _ => .None }
+    match q_opt {
+        .Some(rs) => {
+            for i in 0..rs.len() {
+                let cell = rs.cell(i, 0) ?? continue
+                let v = (cell.as_str() ?? "").clone()
+                if v != "ok" { problems.push(v) }
+            }
+        },
+        .None => {
+            return "\"error: integrity_check failed\"".clone()
+        },
+    }
+    let _ = ok
+    if problems.len() == 0 { return "\"ok\"".clone() }
+    let out = "["
+    let first = true
+    for p in problems {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"${json_escape(p)}\"")
+    }
+    out.push("]")
+    out
+}
+
+fn root_bundle_entry(dir: str, name: str) -> str needs { std.sys.Fs } {
+    let dbp = path_join(dir.clone(), "graft.db".clone())
+    let (wb, wa) = written_by_of(dir.clone())
+    let db_opt = open_store(dbp.clone())
+    match db_opt {
+        .None => {
+            return "{\"database\":\"${json_escape(dbp)}\",\"error\":\"cannot open the database\",\"id\":\"${json_escape(name)}\",\"path\":null,\"schema_version\":null,\"standing\":\"unreadable\",\"supported_schema_version\":14,\"written_at\":${json_str_or_null(wa.clone())},\"written_by\":${json_str_or_null(wb.clone())}}"
+        },
+        .Some(db) => {
+            let rec = root_record(mut db)
+            let rec_ok = rec
+            let r = match rec_ok {
+                .Ok(v) => v,
+                .Err(e) => {
+                    db.close()
+                    return "{\"database\":\"${json_escape(dbp)}\",\"error\":\"${json_escape(e)}\",\"id\":\"${json_escape(name)}\",\"path\":null,\"schema_version\":null,\"standing\":\"unreadable\",\"supported_schema_version\":14,\"written_at\":${json_str_or_null(wa.clone())},\"written_by\":${json_str_or_null(wb.clone())}}"
+                },
+            }
+            let schema_v = match query_one_i64(mut db, "PRAGMA user_version") { .Ok(v) => v, .Err(_) => -1 }
+            let standing = if schema_v == 14 { "current" } else if schema_v < 14 && schema_v >= 0 { "older" } else if schema_v > 14 { "newer" } else { "unreadable" }
+            let integ = integrity_json(mut db)
+            let (states, backends) = count_grafts(mut db)
+            db.close()
+            let sv = if schema_v >= 0 { "$schema_v" } else { "null".clone() }
+            let path_json = json_escape(path_bytes_to_str(r.path))
+            "{\"grafts\":{\"by_backend\":${map_counts_json(backends)},\"by_state\":${map_counts_json(states)}},\"id\":\"${json_escape(name)}\",\"integrity\":$integ,\"path\":\"$path_json\",\"schema_version\":$sv,\"standing\":\"$standing\",\"supported_schema_version\":14,\"written_by\":${json_str_or_null(wb.clone())}}"
+        },
+    }
+}
+
+fn roots_json(home: str) -> str needs { std.sys.Fs } {
+    let base = "$home/roots"
+    let entries: Vec<(str, str)> = Vec.new()
+    if !path_is_dir(base.clone()) { return "[]".clone() }
+    let list = std.sys.Fs.list(base.clone()) catch { _ => return "[]".clone() }
+    for e in list {
+        if e.name.len() == 32 {
+            let dir = path_join(base.clone(), e.name.clone())
+            if exists(path_join(dir.clone(), "graft.db".clone())) {
+                entries.push((dir, e.name.clone()))
+            }
+        }
+    }
+    entries.sort_by { a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+    let out = "["
+    let first = true
+    for e in entries {
+        if !first { out.push(",") }
+        first = false
+        out.push(root_bundle_entry(e.0.clone(), e.1.clone()))
+    }
+    out.push("]")
+    out
+}
+
+fn daemon_json(home: str) -> str needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let status = ""
+    let sock = socket_path(home.clone())
+    match connect(home.clone()) {
+        .Some(client) => {
+            let mut_c = client
+            let ping = Client.ping(mut mut_c)
+            match ping {
+                .Ok(p) => {
+                    let stats_j = "null".clone()
+                    match Client.stats(mut mut_c) {
+                        .Ok(s) => {
+                            let rss = match s.rss_bytes { .Some(v) => "$v", .None => "null".clone() }
+                            stats_j = "{\"cache_hits\":${s.cache_hits},\"cache_misses\":${s.cache_misses},\"mounts\":${s.mounts},\"ops\":[],\"pid\":${s.pid},\"rss_bytes\":$rss,\"uptime_ms\":${s.uptime_ms},\"version\":\"${json_escape(s.version)}\"}".clone()
+                        },
+                        .Err(_) => (),
+                    }
+                    status = "{\"pid\":${p.pid},\"running\":true,\"stats\":$stats_j,\"version\":\"${json_escape(p.version)}\"}".clone()
+                },
+                .Err(e) => {
+                    status = "{\"detail\":\"${json_escape(e)}\",\"running\":false}".clone()
+                },
+            }
+            Client.close(mut_c)
+        },
+        .None => {
+            status = "{\"detail\":\"talking to graftd at ${json_escape(sock)}: No such file or directory (os error 2)\",\"running\":false}".clone()
+        },
+    }
+    let log_path = log_file(home.clone())
+    let log_tail = match read_text_file(log_path.clone()) {
+        .Some(t) => "\"${json_escape_full(redact(report_tail_lines(t, LOG_LINES)))}\"".clone(),
+        .None => "null".clone(),
+    }
+    "{\"log_file\":\"${json_escape(log_path)}\",\"log_tail\":$log_tail,\"status\":$status}"
+}
+
+fn crashes_json(home: str) -> str needs { std.sys.Fs } {
+    let dir = "$home/crashes"
+    let files: Vec<(str, i64)> = Vec.new()
+    if path_is_dir(dir.clone()) {
+        let list = std.sys.Fs.list(dir.clone()) catch { _ => Vec.new() }
+        for e in list {
+            if e.name.ends_with(".txt") || e.name.ends_with(".log") || e.name.ends_with(".crash") {
+                let p = path_join(dir.clone(), e.name.clone())
+                let st_opt: Option<std.sys.Stat> = try { .Some(std.sys.Fs.stat(p.clone())?) } catch { _ => .None }
+                match st_opt {
+                    .Some(st) => files.push((p, st.modified.ns)),
+                    .None => (),
+                }
+            }
+        }
+    }
+    files.sort_by { a, b => if a.1 > b.1 { .Less } else if a.1 < b.1 { .Greater } else { .Equal } }
+    let out = "["
+    let n: u64 = 0
+    for f in files {
+        if n >= CRASHES { break }
+        let text = redact(read_text_file(f.0.clone()) ?? "")
+        if n > 0 { out.push(",") }
+        out.push("{\"file\":\"${json_escape(f.0.clone())}\",\"text\":\"${json_escape_full(text)}\"}")
+        n += 1
+    }
+    out.push("]")
+    out
+}
+
+/// Writes the bundle and returns its path. `dest` None writes
+/// `$GRAFT_HOME/reports/report-<ms>.json`; a directory gets that file name.
+pub fn write_bundle(dest: Option<str>, home: str, doctor_json: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let now = now_ms()
+    let name = "report-${now}.json"
+    let path = match dest {
+        .Some(d) => if path_is_dir(d.clone()) { path_join(d.clone(), name.clone()) } else { d.clone() },
+        .None => {
+            let dir = "$home/reports"
+            if !ensure_dir(dir.clone(), 448) { return .Err("creating $dir failed") }
+            path_join(dir, name.clone())
+        },
+    }
+    let arch = match std.os.host_arch() {
+        .Some(a) => if a == std.os.CpuArch.Aarch64 { "aarch64" } else { "x86_64" },
+        .None => "x86_64",
+    }
+    let os = if std.os.linux() { "linux" } else if std.os.macos() { "macos" } else { "unknown" }
+    let build = "{\"arch\":\"$arch\",\"debug\":false,\"os\":\"$os\",\"version\":\"$VERSION\"}"
+    let env_j = graft_env_json()
+    let cfg_j = config_json(home.clone())
+    let roots_j = roots_json(home.clone())
+    let daemon_j = daemon_json(home.clone())
+    let crashes_j = crashes_json(home.clone())
+    let created = rfc3339(now)
+    let compact = "{\"build\":$build,\"bundle_version\":$BUNDLE_VERSION,\"config\":$cfg_j,\"crashes\":$crashes_j,\"created_at\":\"$created\",\"daemon\":$daemon_j,\"doctor\":$doctor_json,\"environment\":$env_j,\"roots\":$roots_j}"
+    let pretty: str = try { std.json.format_pretty(compact.clone())? } catch { _ => compact.clone() }
+    let text = if pretty.ends_with("\n") { pretty.clone() } else { "${pretty}\n" }
+    match write_bytes(path.clone(), std.bytes.of_str(text), 384) {
+        .Ok(_) => .Ok(path),
+        .Err(e) => .Err(e),
+    }
+}

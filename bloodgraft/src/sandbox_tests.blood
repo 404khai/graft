@@ -1,0 +1,75 @@
+namespace bloodgraft
+
+test "policies are canonical, deduplicated and absolute" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = "/tmp/bg-sb-policy-${std.os.current_pid()}"
+        std.sys.Fs.make_dir_all(base.clone()) catch { _ => assert false }
+        let pol = policy_new([base.clone(), base.clone()]).ok() ?? {
+            assert false
+            SbPolicy { writable: Vec.new(), create_only: Vec.new(), tag: .None }
+        }
+        assert pol.writable.len() == 1
+        assert policy_new(["relative".clone()]).is_err()
+        assert policy_new([path_join(base.clone(), "missing".clone())]).is_err()
+        std.sys.Fs.remove_tree(base.clone()) catch { _ => () }
+    }
+}
+
+test "seatbelt profiles escape paths and tag denials" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = "/tmp/bg-sb-seat-${std.os.current_pid()}"
+        std.sys.Fs.make_dir_all(base.clone()) catch { _ => assert false }
+        let odd = path_join(base.clone(), "a \"b\\c".clone())
+        std.sys.Fs.make_dir_all(odd.clone()) catch { _ => assert false }
+        let pol = policy_new([odd.clone()]).ok() ?? {
+            assert false
+            SbPolicy { writable: Vec.new(), create_only: Vec.new(), tag: .None }
+        }
+        let profile = seatbelt_profile(policy_tagged(move pol, "graft-run-ab\"c)12".clone()))
+        assert profile.starts_with("(version 1)\n(allow default)\n")
+        assert profile.contains("(deny file-write* (with message \"graft-run-abc12\"))\n")
+        assert profile.contains("a \\\"b\\\\c")
+        assert profile.contains("(subpath ")
+        std.sys.Fs.remove_tree(base.clone()) catch { _ => () }
+    }
+}
+
+test "landlock rights are trimmed to the running ABI" {
+    assert write_rights_for(1) == 8178
+    assert write_rights_for(2) == 16370
+    assert write_rights_for(3) == 32754
+    assert write_rights_for(5) == 65522
+    assert file_write_for(2) == 2
+    assert partial_warning(2).contains("Truncate")
+    assert partial_warning(3) == ""
+}
+
+test "telemetry event holds exactly the non-identifying keys in order" {
+    provide { std.sys.Host, std.os.Libc } {
+        let ev = event_json("new".clone(), false, .Some("not_found".clone()), 20)
+        assert ev.starts_with("{\"arch\":\"x86_64\",\"code\":\"not_found\",\"command\":\"new\",\"day\":\"")
+        assert ev.contains("\"duration\":\"<100ms\",\"ok\":false,\"os\":\"linux\",\"v\":1,\"version\":\"0.5.0\",\"via\":\"")
+    }
+}
+
+test "telemetry buckets are coarse and endpoints must be https or loopback" {
+    assert bucket(5) == "<100ms"
+    assert bucket(1500) == "<10s"
+    assert bucket(600000) == ">=1m"
+    assert check_endpoint("https://t.example.com/v1".clone()).is_ok()
+    assert check_endpoint("http://localhost:8080/x".clone()).is_ok()
+    assert check_endpoint("http://127.0.0.1:9/x".clone()).is_ok()
+    assert check_endpoint("http://t.example.com/".clone()).is_err()
+    assert check_endpoint("http://localhost.evil.com/".clone()).is_err()
+    assert check_endpoint("ftp://x".clone()).is_err()
+}
+
+test "report redacts only secret-looking assignments" {
+    assert redact_line("API_KEY=abc123 user=me".clone()) == "API_KEY=<redacted> user=me"
+    assert redact_line("token = \"s e c r e t\" # note".clone()) == "token = <redacted> # note"
+    assert redact_line("db_password='x', port=5432".clone()) == "db_password=<redacted>, port=5432"
+    assert redact_line("filter = \"info\"".clone()) == "filter = \"info\""
+    assert redact_line("no assignments here".clone()) == "no assignments here"
+    assert is_secret("GRAFT_API_TOKEN".clone())
+    assert !is_secret("GRAFT_HOME".clone())
+}
