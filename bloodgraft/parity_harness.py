@@ -136,7 +136,9 @@ def git_refs(repo):
         subj = subprocess.run(
             ["git", "log", "-1", "--format=%s", ref], cwd=repo,
             capture_output=True, text=True).stdout.strip()
-        out[ref] = [tree, subj]
+        # Graft ids are random per side; compare the pin by what it points at.
+        key = re.sub(r"^refs/graft/[0-9a-f]{32}$", "refs/graft/<id>", ref)
+        out[key] = [tree, subj]
     return out
 
 
