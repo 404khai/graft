@@ -1,0 +1,256 @@
+namespace bloodgraft
+
+pub fn open_db(path: str) -> Result<bsqlite.Database, str> needs { std.sys.Fs } {
+    let db = try { bsqlite.Database.open_rw(path)? } catch { _ => return .Err("cannot open $path") }
+    try {
+        db.exec("PRAGMA journal_mode=WAL")?
+        db.exec("PRAGMA synchronous=NORMAL")?
+        db.exec("PRAGMA foreign_keys=ON")?
+        db.exec("PRAGMA busy_timeout=30000")?
+    } catch { _ => {
+        db.close()
+        return .Err("cannot configure $path")
+    } }
+    .Ok(db)
+}
+
+pub fn exec_db(mut db: bsqlite.Database, sql: str) -> Result<(), str> needs { std.sys.Fs } {
+    try { db.exec(sql)? } catch { _ => return .Err("database error: $sql") }
+    .Ok(())
+}
+
+
+pub fn bytes_to_vec(b: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(b.len())
+    v.push_bytes(b)
+    v
+}
+
+
+pub fn ignore_exec(mut db: bsqlite.Database, sql: str) -> () needs { std.sys.Fs } {
+    try {
+        db.exec(sql)?
+        ()
+    } catch { _ => () }
+}
+
+pub fn rollback_quiet(mut db: bsqlite.Database) -> () needs { std.sys.Fs } {
+    ignore_exec(mut db, "ROLLBACK")
+}
+
+
+pub fn exec_params(mut db: bsqlite.Database, sql: str, params: [bsqlite.OwnedVal]) -> Result<i64, str> needs { std.sys.Fs } {
+    let n = try { db.exec_params(sql, params)? } catch { _ => return .Err("database error") }
+    .Ok(n)
+}
+
+pub fn query_one_i64(mut db: bsqlite.Database, sql: str) -> Result<i64, str> needs { std.sys.Fs } {
+    let rs = try { db.query(sql)? } catch { _ => return .Err("database query failed: $sql") }
+    if rs.len() == 0 { return .Ok(-1) }
+    let c = rs.cell(0, 0) ?? return .Ok(-1)
+    .Ok(c.as_i64() ?? -1)
+}
+
+pub fn migrate(mut db: bsqlite.Database) -> Result<(), str> needs { std.sys.Fs } {
+    let v = query_one_i64(mut db, "PRAGMA user_version")? 
+    if v > 14 { return .Err("database schema version $v is newer than this graft (14)") }
+    if v == 14 { return .Ok(()) }
+    exec_db(mut db, "PRAGMA foreign_keys=OFF")?
+    exec_db(mut db, "BEGIN IMMEDIATE")?
+    let from = query_one_i64(mut db, "PRAGMA user_version")?
+    if from > 14 {
+        exec_db(mut db, "ROLLBACK")?
+        return .Err("database schema version $from is newer than this graft (14)")
+    }
+    let i = from
+    while i < 14 {
+        let sql = MIGRATIONS[i.to_u64()]
+        let step = try { db.exec(sql)? } catch { _ => {
+            rollback_quiet(mut db)
+            ignore_exec(mut db, "PRAGMA foreign_keys=ON")
+            return .Err("migration ${i + 1} failed")
+        } }
+        let nv = i + 1
+        let setv_sql = "PRAGMA user_version=${nv.to_u64()}"
+        let setv = try { db.exec(setv_sql)? } catch { _ => {
+            rollback_quiet(mut db)
+            return .Err("migration ${i + 1} user_version failed")
+        } }
+        i += 1
+    }
+    let fkrows = try { db.query("PRAGMA foreign_key_check")? } catch { _ => return .Err("foreign key check failed") }
+    let violations = fkrows.len()
+    if violations > 0 {
+        rollback_quiet(mut db)
+        return .Err("migration left $violations foreign key violation(s)")
+    }
+    exec_db(mut db, "COMMIT")?
+    exec_db(mut db, "PRAGMA foreign_keys=ON")?
+    .Ok(())
+}
+
+pub fn init_root(mut db: bsqlite.Database, root_id: str, path: Vec<u8>, first_commit: str, ts: i64) -> Result<(), str> needs { std.sys.Fs } {
+    let existing = query_one_i64(mut db, "SELECT count(*) FROM roots")?
+    if existing > 0 { return .Ok(()) }
+    exec_params(mut db, "INSERT INTO roots (singleton, root_id, path, first_commit, registered_at) VALUES (1, ?1, ?2, ?3, ?4)", [
+        bsqlite.OwnedVal.text(root_id),
+        bsqlite.OwnedVal.blob(path.view_of()),
+        bsqlite.OwnedVal.text(first_commit),
+        bsqlite.OwnedVal.Int(ts),
+    ])?
+    .Ok(())
+}
+
+pub struct RootRecord {
+    pub id: str,
+    pub path: Vec<u8>,
+    pub first_commit: str,
+    pub registered_at: i64,
+}
+
+pub fn root_record(mut db: bsqlite.Database) -> Result<RootRecord, str> needs { std.sys.Fs } {
+    let rs = try { db.query("SELECT root_id, path, first_commit, registered_at FROM roots WHERE singleton = 1")? } catch { _ => return .Err("cannot read roots") }
+    if rs.len() == 0 { return .Err("no root row") }
+    let id_cell = rs.cell(0, 0) ?? return .Err("no root row")
+    let p_cell = rs.cell(0, 1) ?? return .Err("no root row")
+    let f_cell = rs.cell(0, 2) ?? return .Err("no root row")
+    let r_cell = rs.cell(0, 3) ?? return .Err("no root row")
+    let id = (id_cell.as_str() ?? "").clone()
+    let path = bytes_to_vec(p_cell.as_blob() ?? [])
+    let fc = (f_cell.as_str() ?? "").clone()
+    let at = r_cell.as_i64() ?? 0
+    .Ok(RootRecord { id: id, path: path, first_commit: fc, registered_at: at })
+}
+
+pub struct GraftRecord {
+    pub id: str,
+    pub name: str,
+    pub base_commit: str,
+    pub state: str,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub backend: str,
+    pub budded_from: Option<str>,
+    pub blueprint: Option<str>,
+    pub workdir: Option<Vec<u8>>,
+    pub base_ref: Option<str>,
+    pub kind: str,
+    pub refname: Option<str>,
+    pub overlays: Option<Vec<u8>>,
+}
+
+fn opt_str(c: Option<view bsqlite.OwnedVal>) -> Option<str> {
+    match c {
+        .Some(v) => {
+            if v.is_null() { .None } else { .Some((v.as_str() ?? "").clone()) }
+        },
+        .None => .None,
+    }
+}
+
+fn opt_blob(c: Option<view bsqlite.OwnedVal>) -> Option<Vec<u8>> {
+    match c {
+        .Some(v) => {
+            if v.is_null() { .None } else { .Some(bytes_to_vec(v.as_blob() ?? [])) }
+        },
+        .None => .None,
+    }
+}
+
+fn graft_from_row(rs: bsqlite.RowSet, i: u64) -> Option<GraftRecord> {
+    let c0 = rs.cell(i, 0) ?? return .None
+    let c1 = rs.cell(i, 1) ?? return .None
+    let c2 = rs.cell(i, 2) ?? return .None
+    let c3 = rs.cell(i, 3) ?? return .None
+    let c4 = rs.cell(i, 4) ?? return .None
+    let c5 = rs.cell(i, 5) ?? return .None
+    let c6 = rs.cell(i, 6) ?? return .None
+    .Some(GraftRecord {
+        id: (c0.as_str() ?? "").clone(),
+        name: (c1.as_str() ?? "").clone(),
+        base_commit: (c2.as_str() ?? "").clone(),
+        state: (c3.as_str() ?? "").clone(),
+        created_at: c4.as_i64() ?? 0,
+        updated_at: c5.as_i64() ?? 0,
+        backend: (c6.as_str() ?? "reflink").clone(),
+        budded_from: opt_str(rs.cell(i, 7)),
+        blueprint: opt_str(rs.cell(i, 8)),
+        workdir: opt_blob(rs.cell(i, 9)),
+        base_ref: opt_str(rs.cell(i, 10)),
+        kind: (opt_str(rs.cell(i, 11)) ?? "graft".clone()),
+        refname: opt_str(rs.cell(i, 12)),
+        overlays: opt_blob(rs.cell(i, 13)),
+    })
+}
+
+const GRAFT_COLS: str = "graft_id, name, base_commit, state, created_at, updated_at, backend, budded_from, blueprint, workdir, base_ref, kind, ref, overlays"
+
+pub fn list_grafts(mut db: bsqlite.Database, include_pruned: bool) -> Result<Vec<GraftRecord>, str> needs { std.sys.Fs } {
+    let sql = if include_pruned { "SELECT $GRAFT_COLS FROM grafts ORDER BY created_at, name" }
+        else { "SELECT $GRAFT_COLS FROM grafts WHERE state <> 'pruned' AND kind = 'graft' ORDER BY created_at, name" }
+    let rs = try { db.query(sql)? } catch { _ => return .Err("cannot list grafts") }
+    let out: Vec<GraftRecord> = Vec.new()
+    for i in 0..rs.len() {
+        let g = graft_from_row(rs, i) ?? continue
+        out.push(g)
+    }
+    .Ok(out)
+}
+
+pub fn find_graft(mut db: bsqlite.Database, name: str) -> Result<Option<GraftRecord>, str> needs { std.sys.Fs } {
+    let rs = try { db.query_params("SELECT $GRAFT_COLS FROM grafts WHERE name = ?1 AND state <> 'pruned'", [bsqlite.OwnedVal.text(name)])? } catch { _ => return .Err("cannot find graft") }
+    if rs.len() == 0 { return .Ok(.None) }
+    .Ok(graft_from_row(rs, 0))
+}
+
+pub fn find_graft_by_id(mut db: bsqlite.Database, id: str) -> Result<Option<GraftRecord>, str> needs { std.sys.Fs } {
+    let rs = try { db.query_params("SELECT $GRAFT_COLS FROM grafts WHERE graft_id = ?1", [bsqlite.OwnedVal.text(id)])? } catch { _ => return .Err("cannot find graft") }
+    if rs.len() == 0 { return .Ok(.None) }
+    .Ok(graft_from_row(rs, 0))
+}
+
+pub fn name_taken(mut db: bsqlite.Database, name: str) -> Result<bool, str> needs { std.sys.Fs } {
+    let n = try { db.query_params("SELECT count(*) FROM grafts WHERE name = ?1 AND state <> 'pruned'", [bsqlite.OwnedVal.text(name)])? } catch { _ => return .Err("name check failed") }
+    if n.len() == 0 { return .Ok(false) }
+    let c = n.cell(0, 0) ?? return .Ok(false)
+    .Ok((c.as_i64() ?? 0) > 0)
+}
+
+pub fn insert_graft(mut db: bsqlite.Database, id: str, name: str, base: str, base_ref: Option<str>, backend: str, ts: i64, workdir: Option<Vec<u8>>) -> Result<(), str> needs { std.sys.Fs } {
+    let wd = match workdir {
+        .Some(w) => bsqlite.OwnedVal.blob(w.view_of()),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let bref = match base_ref {
+        .Some(r) => bsqlite.OwnedVal.text(r),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    exec_params(mut db, "INSERT INTO grafts (graft_id, name, base_commit, state, created_at, updated_at, backend, workdir, base_ref, kind) VALUES (?1, ?2, ?3, 'created', ?4, ?4, ?5, ?6, ?7, 'graft')", [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text(base),
+        bsqlite.OwnedVal.Int(ts),
+        bsqlite.OwnedVal.text(backend),
+        wd,
+        bref,
+    ])?
+    .Ok(())
+}
+
+pub fn set_graft_state(mut db: bsqlite.Database, id: str, state: str, ts: i64) -> Result<(), str> needs { std.sys.Fs } {
+    exec_params(mut db, "UPDATE grafts SET state = ?1, updated_at = ?2 WHERE graft_id = ?3", [
+        bsqlite.OwnedVal.text(state),
+        bsqlite.OwnedVal.Int(ts),
+        bsqlite.OwnedVal.text(id),
+    ])?
+    .Ok(())
+}
+
+pub fn delete_graft_row(mut db: bsqlite.Database, id: str) -> Result<(), str> needs { std.sys.Fs } {
+    exec_params(mut db, "DELETE FROM grafts WHERE graft_id = ?1", [bsqlite.OwnedVal.text(id)])?
+    .Ok(())
+}
+
+pub fn count_live_grafts(mut db: bsqlite.Database) -> Result<i64, str> needs { std.sys.Fs } {
+    query_one_i64(mut db, "SELECT count(*) FROM grafts WHERE state <> 'pruned'")
+}

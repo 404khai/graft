@@ -1,0 +1,651 @@
+namespace bloodgraft
+
+pub struct Repo {
+    pub workdir: str,
+    pub gitdir: str,
+    pub commondir: str,
+}
+
+pub struct GitObject {
+    pub kind: str,
+    pub data: Vec<u8>,
+}
+
+pub struct TreeEntry {
+    pub mode: str,
+    pub name: str,
+    pub sha: str,
+}
+
+fn dir_exists(p: str) -> bool needs { std.sys.Fs } {
+    if !exists(p) { return false }
+    let st = try { std.sys.Fs.lstat(p)? } catch { _ => return false }
+    st.kind == std.sys.FileKind.Dir
+}
+
+fn is_dir(p: str) -> bool needs { std.sys.Fs } {
+    dir_exists(p)
+}
+
+pub fn discover(start: str) -> Option<Repo> needs { std.sys.Fs, std.sys.Env } {
+    let base = if start.is_empty() { "." } else { start }
+    let abs = absolute_path(base)
+    let cur = abs
+    loop {
+        let dotgit = path_join(cur, ".git")
+        if exists(dotgit) {
+            if is_dir(dotgit) {
+                let common = common_dir(dotgit)
+                return .Some(Repo { workdir: cur, gitdir: dotgit, commondir: common })
+            }
+            let txt = read_text_file(dotgit) ?? return .None
+            let trimmed = txt.trim()
+            if trimmed.starts_with("gitdir:") {
+                let target = trimmed[8..].trim().clone()
+                let gd = if target.byte(0) == 47 { target.clone() } else { path_join(cur, target) }
+                let common = common_dir(gd)
+                return .Some(Repo { workdir: cur, gitdir: gd, commondir: common })
+            }
+            return .None
+        }
+        let p = std.path.parent(cur) ?? return .None
+        if p == cur { return .None }
+        cur = p.clone()
+    }
+}
+
+fn to_str_owned(s: str) -> str {
+    s.clone()
+}
+
+fn common_dir(gitdir: str) -> str needs { std.sys.Fs } {
+    let f = path_join(gitdir, "commondir")
+    let txt = read_text_file(f)
+    match txt {
+        .Some(t) => {
+            let rel = t.trim()
+            if rel.is_empty() { gitdir.clone() }
+            else if rel.byte(0) == 47 { rel.clone() }
+            else { std.path.normalize(path_join(gitdir, rel)) }
+        },
+        .None => gitdir.clone(),
+    }
+}
+
+pub fn absolute_path(p: str) -> str needs { std.sys.Env } {
+    if p.len() > 0 && p.byte(0) == 47 { std.path.normalize(p) }
+    else {
+        let cwd = std.sys.Env.var("PWD") ?? "."
+        std.path.normalize(path_join(cwd, p))
+    }
+}
+
+pub fn read_ref_raw(repo: Repo, name: str) -> Option<str> needs { std.sys.Fs } {
+    let loose = path_join(repo.commondir, name)
+    if read_text_file(loose) is .Some(t) {
+        let s = t.trim()
+        if s.len() >= 40 { return .Some(s.clone()) }
+        if s.starts_with("ref: ") { return read_ref_raw(repo, s[5..].trim().clone()) }
+    }
+    let packed = path_join(repo.commondir, "packed-refs")
+    let ptxt = read_text_file(packed) ?? return .None
+    for line in ptxt.lines() {
+        if line.is_empty() { continue }
+        if line.byte(0) == 35 { continue }
+        if line.byte(0) == 94 { continue }
+        let sp = line.find(" ") ?? continue
+        let sha = line[0..sp]
+        let rn = line[sp + 1..].trim()
+        if rn == name { return .Some(sha.clone()) }
+    }
+    .None
+}
+
+pub fn current_branch(repo: Repo) -> Option<str> needs { std.sys.Fs } {
+    let head = read_text_file(path_join(repo.gitdir, "HEAD")) ?? return .None
+    let t = head.trim()
+    if t.starts_with("ref: refs/heads/") { return .Some(t[16..].clone()) }
+    .None
+}
+
+pub fn resolve_head(repo: Repo) -> Option<str> needs { std.sys.Fs } {
+    let head = read_text_file(path_join(repo.gitdir, "HEAD")) ?? return .None
+    let t = head.trim()
+    if t.starts_with("ref: ") { return resolve_ref(repo, t[5..].trim().clone()) }
+    if valid_commit_id(t) { return .Some(t.clone()) }
+    .None
+}
+
+pub fn resolve_ref(repo: Repo, name: str) -> Option<str> needs { std.sys.Fs } {
+    if name == "HEAD" { return resolve_head(repo) }
+    if name.len() >= 40 && valid_commit_id(name) { return .Some(name.clone()) }
+    if name.starts_with("refs/") {
+        return read_ref_raw(repo, name.clone())
+    }
+    if read_ref_raw(repo, "refs/heads/$name") is .Some(s) { return .Some(s) }
+    if read_ref_raw(repo, "refs/tags/$name") is .Some(s) { return .Some(s) }
+    if read_ref_raw(repo, "refs/remotes/$name") is .Some(s) { return .Some(s) }
+    .None
+}
+
+pub fn resolve_commit(repo: Repo, rev: str) -> Option<str> needs { std.sys.Fs } {
+    let base = rev.clone()
+    let tilde = find_sub(base, "~")
+    let caret = find_sub(base, "^")
+    let cut = base.len()
+    if tilde is .Some(t) && t < cut { cut = t }
+    if caret is .Some(c) && c < cut { cut = c }
+    let head_name = base[0..cut].clone()
+    let sha = resolve_ref(repo, head_name) ?? return .None
+    // peel tags
+    let guard_it: u64 = 0
+    while guard_it < 8u64 {
+        let obj = read_object(repo, sha) ?? return .None
+        if obj.kind == "tag" {
+            sha = tag_target(obj.data) ?? return .None
+            guard_it += 1
+        } else { break }
+    }
+    if cut < base.len() {
+        let rest = base[cut..]
+        if rest.byte(0) == 126 {
+            // ~n
+            let n_text = rest[1..]
+            let n = if n_text.is_empty() { 1 } else { std.num.parse_u64(n_text) ?? return .None }
+            let k = 0
+            while k < n {
+                sha = first_parent(repo, sha) ?? return .None
+                k += 1
+            }
+        } else {
+            let n_text = rest[1..]
+            let n = if n_text.is_empty() { 1 } else { std.num.parse_u64(n_text) ?? return .None }
+            let sha2 = first_parent(repo, sha) ?? return .None
+            sha = sha2
+        }
+    }
+    .Some(sha)
+}
+
+fn tag_target(data: Vec<u8>) -> Option<str> needs { std.sys.Fs } {
+    let text = std.text.from_utf8_slice(data.view_of()) ?? return .None
+    for line in text.lines() {
+        if line.starts_with("object ") {
+            let s = line[7..].trim()
+            if valid_commit_id(s) { return .Some(s.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn first_parent(repo: Repo, sha: str) -> Option<str> needs { std.sys.Fs } {
+    let obj = read_object(repo, sha) ?? return .None
+    if obj.kind != "commit" { return .None }
+    let text = std.text.from_utf8_slice(obj.data.view_of()) ?? return .None
+    for line in text.lines() {
+        if line.is_empty() { break }
+        if line.starts_with("parent ") {
+            let s = line[7..].trim()
+            if valid_commit_id(s) { return .Some(s.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn commit_tree(repo: Repo, sha: str) -> Option<str> needs { std.sys.Fs } {
+    let obj = read_object(repo, sha) ?? return .None
+    if obj.kind != "commit" { return .None }
+    let text = std.text.from_utf8_slice(obj.data.view_of()) ?? return .None
+    for line in text.lines() {
+        if line.is_empty() { break }
+        if line.starts_with("tree ") {
+            let s = line[5..].trim()
+            if valid_commit_id(s) { return .Some(s.clone()) }
+        }
+    }
+    .None
+}
+
+pub fn first_commit(repo: Repo, head: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = head.clone()
+    let guard_it: u64 = 0
+    let guard_it: u64 = 0
+    while guard_it < 1000000u64 {
+        match first_parent(repo, cur) {
+            .Some(p) => {
+                cur = p
+                guard_it += 1
+            },
+            .None => return .Some(cur.clone()),
+        }
+    }
+    .Some(cur.clone())
+}
+
+pub fn derive_root_id(canonical_path: str, first_commit_hex: str) -> str {
+    let h = std.hash.Blake3.derive_key("graft root-id v1")
+    let path_bytes = std.bytes.of_str(canonical_path)
+    h.update(path_bytes.view_of())
+    let nul: Vec<u8> = Vec.with_capacity<u8>(1)
+    nul.push(0)
+    h.update(nul.view_of())
+    let cb = std.bytes.of_str(first_commit_hex)
+    h.update(cb.view_of())
+    let digest = h.finish()
+    hex_lower(digest[0..16])
+}
+
+fn object_path(repo: Repo, sha: str) -> str {
+    let dir = path_join(repo.commondir, "objects")
+    "$dir/${sha[0..2]}/${sha[2..]}"
+}
+
+fn inflate_buf(buf: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = Vec.new()
+    let r = try {
+        std.compress.deflate.inflate_zlib_consumed_into(buf, std.compress.deflate.Options.default(), mut out)?
+    } catch { _ => return .None }
+    .Some(out)
+}
+
+pub fn read_object(repo: Repo, sha: str) -> Option<GitObject> needs { std.sys.Fs } {
+    let p = object_path(repo, sha)
+    if exists(p) {
+        let raw = read_bytes_file(p) ?? return .None
+        let inflated = inflate_buf(raw.view_of()) ?? return .None
+        return parse_loose(inflated.view_of())
+    }
+    read_packed(repo, sha)
+}
+
+fn parse_loose(raw: [u8]) -> Option<GitObject> {
+    let nul = 0
+    while nul < raw.len() && raw[nul] != 0 { nul += 1 }
+    if nul >= raw.len() { return .None }
+    let header = std.text.from_utf8_slice(raw[0..nul]) ?? return .None
+    let sp = header.find(" ") ?? return .None
+    let kind = header[0..sp].clone()
+    let data: Vec<u8> = Vec.with_capacity<u8>(raw.len() - nul - 1)
+    data.push_bytes(raw[nul + 1..])
+    .Some(GitObject { kind: kind, data: data })
+}
+
+pub fn pack_dir(repo: Repo) -> str {
+    path_join(repo.commondir, "objects/pack")
+}
+
+fn be_u32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32()
+}
+
+fn be_u64(b: [u8], at: u64) -> u64 {
+    (b[at].to_u64() << 56) | (b[at + 1].to_u64() << 48) | (b[at + 2].to_u64() << 40) | (b[at + 3].to_u64() << 32) | (b[at + 4].to_u64() << 24) | (b[at + 5].to_u64() << 16) | (b[at + 6].to_u64() << 8) | b[at + 7].to_u64()
+}
+
+fn read_packed(repo: Repo, sha: str) -> Option<GitObject> needs { std.sys.Fs } {
+    let dir = pack_dir(repo)
+    if !exists(dir) { return .None }
+    let entries = std.sys.Fs.list(dir) ?? return .None
+    let want = to_hex_bytes(sha) ?? return .None
+    for e in entries {
+        if !e.name.ends_with(".idx") { continue }
+        let base = e.name[0..e.name.len() - 4].clone()
+        let idx_path = path_join(dir, e.name.clone())
+        let pack_path = path_join(dir, "$base.pack")
+        let idx = read_bytes_file(idx_path) ?? continue
+        let obj = lookup_pack(idx.view_of(), pack_path, want.view_of()) ?? continue
+        return .Some(obj)
+    }
+    .None
+}
+
+fn lookup_pack(idx: [u8], pack_path: str, want: [u8]) -> Option<GitObject> needs { std.sys.Fs } {
+    if idx.len() < 8 { return .None }
+    let fanout_off: u64 = 8
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let first = want[0].to_u64()
+    lo = if first == 0 { 0 } else { be_u32(idx, fanout_off + (first - 1) * 4).to_u64() }
+    hi = be_u32(idx, fanout_off + first * 4).to_u64()
+    let n = be_u32(idx, fanout_off + 255 * 4).to_u64()
+    let sha_base = fanout_off + 256 * 4
+    let found = -1i64
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let off = sha_base + mid * 20
+        let cmp = 0i64
+        let k = 0
+        while k < 20u64 {
+            let a = idx[off + k]
+            let b = want[k]
+            if a < b { cmp = -1; break }
+            if a > b { cmp = 1; break }
+            k += 1
+        }
+        if cmp == 0 { found = mid.to_i64(); break }
+        else if cmp < 0 { lo = mid + 1 } else { hi = mid }
+    }
+    if found < 0 { return .None }
+    let i = found.to_u64()
+    let crc_base = sha_base + n * 20
+    let off_base = crc_base + n * 4
+    let poff = be_u32(idx, off_base + i * 4).to_u64()
+    if (poff & 0x80000000) != 0 {
+        let large_idx = poff & 0x7fffffff
+        let large_base = off_base + n * 4
+        poff = be_u64(idx, large_base + large_idx * 8)
+    }
+    read_pack_object(pack_path, poff)
+}
+
+fn read_pack_object(pack_path: str, offset: u64) -> Option<GitObject> needs { std.sys.Fs } {
+    let pack = read_bytes_file(pack_path) ?? return .None
+    read_pack_object_from(pack.view_of(), pack_path, offset, 0)
+}
+
+fn read_pack_object_from(pack: [u8], pack_path: str, offset: u64, depth: u64) -> Option<GitObject> needs { std.sys.Fs } {
+    if depth > 64 || offset >= pack.len() { return .None }
+    let pos = offset
+    let c = pack[pos]
+    pos += 1
+    let typ = ((c >> 4) & 7).to_u64()
+    let size = (c & 0x0f).to_u64()
+    let shift = 4u64
+    let cur = c
+    while (cur & 0x80) != 0 {
+        cur = pack[pos]
+        pos += 1
+        size |= (cur & 0x7f).to_u64() << shift
+        shift += 7
+    }
+    if typ == 6 {
+        // ofs delta: base offset
+        let c2 = pack[pos]
+        pos += 1
+        let base_off = (c2 & 0x7f).to_u64()
+        while (c2 & 0x80) != 0 {
+            c2 = pack[pos]
+            pos += 1
+            base_off = ((base_off + 1) << 7) | (c2 & 0x7f).to_u64()
+        }
+        let base_offset = offset - base_off
+        let delta = inflate_buf(pack[pos..]) ?? return .None
+        let base = read_pack_object_from(pack, pack_path, base_offset, depth + 1) ?? return .None
+        let data = apply_delta(base.data.view_of(), delta.view_of()) ?? return .None
+        return .Some(GitObject { kind: base.kind.clone(), data: data })
+    }
+    if typ == 7 {
+        // ref delta
+        let base_sha = hex_lower(pack[pos..pos + 20])
+        pos += 20
+        let delta = inflate_buf(pack[pos..]) ?? return .None
+        let base = read_object_raw(Repo { workdir: "", gitdir: "", commondir: pack_common(pack_path) }, base_sha) ?? return .None
+        let data = apply_delta(base.data.view_of(), delta.view_of()) ?? return .None
+        return .Some(GitObject { kind: base.kind.clone(), data: data })
+    }
+    let data = inflate_buf(pack[pos..]) ?? return .None
+    let kind = if typ == 1 { "commit" } else if typ == 2 { "tree" } else if typ == 3 { "blob" } else if typ == 4 { "tag" } else { return .None }
+    .Some(GitObject { kind: kind.clone(), data: data })
+}
+
+fn pack_common(pack_path: str) -> str {
+    // pack_path = .../objects/pack/xxx.pack ; common dir is two levels up from pack/
+    let p1 = std.path.parent(pack_path) ?? ""
+    let p2 = std.path.parent(p1) ?? ""
+    let p3 = std.path.parent(p2) ?? ""
+    p3.clone()
+}
+
+fn read_object_raw(repo: Repo, sha: str) -> Option<GitObject> needs { std.sys.Fs } {
+    let p = object_path(repo, sha)
+    if exists(p) {
+        let raw = read_bytes_file(p) ?? return .None
+        let inflated = inflate_buf(raw.view_of()) ?? return .None
+        return parse_loose(inflated.view_of())
+    }
+    let dir = pack_dir(repo)
+    if !exists(dir) { return .None }
+    let entries = std.sys.Fs.list(dir) ?? return .None
+    let want = to_hex_bytes(sha) ?? return .None
+    for e in entries {
+        if !e.name.ends_with(".idx") { continue }
+        let base = e.name[0..e.name.len() - 4].clone()
+        let idx = read_bytes_file(path_join(dir, e.name.clone())) ?? continue
+        let pack_path = path_join(dir, "$base.pack")
+        let obj = lookup_pack(idx.view_of(), pack_path, want.view_of()) ?? continue
+        return .Some(obj)
+    }
+    .None
+}
+
+fn apply_delta(base: [u8], delta: [u8]) -> Option<Vec<u8>> {
+    let pos: u64 = 0
+    let base_len = read_varint(delta, mut pos) ?? return .None
+    // advance pos by varint length
+    pos = skip_varint(delta, mut pos)
+    let result_len = read_varint(delta, mut pos) ?? return .None
+    pos = skip_varint(delta, mut pos)
+    if base_len != base.len() { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>(result_len)
+    while pos < delta.len() {
+        let cmd = delta[pos]
+        pos += 1
+        if (cmd & 0x80) != 0 {
+            let cp_off = 0u64
+            let cp_size = 0u64
+            if (cmd & 0x01) != 0 { cp_off |= delta[pos].to_u64(); pos += 1 }
+            if (cmd & 0x02) != 0 { cp_off |= delta[pos].to_u64() << 8; pos += 1 }
+            if (cmd & 0x04) != 0 { cp_off |= delta[pos].to_u64() << 16; pos += 1 }
+            if (cmd & 0x08) != 0 { cp_off |= delta[pos].to_u64() << 24; pos += 1 }
+            if (cmd & 0x10) != 0 { cp_size |= delta[pos].to_u64(); pos += 1 }
+            if (cmd & 0x20) != 0 { cp_size |= delta[pos].to_u64() << 8; pos += 1 }
+            if (cmd & 0x40) != 0 { cp_size |= delta[pos].to_u64() << 16; pos += 1 }
+            if cp_size == 0 { cp_size = 0x10000 }
+            if cp_off + cp_size > base.len() { return .None }
+            out.push_bytes(base[cp_off..(cp_off + cp_size)])
+        } else if cmd != 0 {
+            let n = cmd.to_u64()
+            if pos + n > delta.len() { return .None }
+            out.push_bytes(delta[pos..pos + n])
+            pos += n
+        }
+    }
+    .Some(out)
+}
+
+fn read_varint(b: [u8], mut pos: u64) -> Option<u64> {
+    let out = 0u64
+    let shift = 0u64
+    while pos < b.len() {
+        let c = b[pos]
+        pos += 1
+        out |= (c & 0x7f).to_u64() << shift
+        if (c & 0x80) == 0 { return .Some(out) }
+        shift += 7
+        if shift > 63 { return .None }
+    }
+    .None
+}
+
+fn skip_varint(b: [u8], mut pos: u64) -> u64 {
+    while pos < b.len() {
+        let c = b[pos]
+        pos += 1
+        if (c & 0x80) == 0 { return pos }
+    }
+    pos
+}
+
+pub fn parse_tree(data: [u8]) -> Vec<TreeEntry> {
+    let out: Vec<TreeEntry> = Vec.new()
+    let pos: u64 = 0
+    while pos < data.len() {
+        let sp = pos
+        while sp < data.len() && data[sp] != 32 { sp += 1 }
+        let mode = std.text.from_utf8_slice(data[pos..sp]) ?? break
+        let nul = sp + 1
+        while nul < data.len() && data[nul] != 0 { nul += 1 }
+        let name = std.text.from_utf8_slice(data[sp + 1..nul]) ?? break
+        if nul + 21 > data.len() { break }
+        let sha = hex_lower(data[nul + 1..nul + 21])
+        out.push(TreeEntry { mode: mode.clone(), name: name.clone(), sha: sha })
+        pos = nul + 21
+    }
+    out
+}
+
+pub fn write_loose_object(repo: Repo, kind: str, data: [u8]) -> Option<str> needs { std.sys.Fs, std.os.Libc } {
+    let header = "$kind ${data.len()}"
+    let full: Vec<u8> = Vec.with_capacity<u8>(header.len() + 1 + data.len())
+    full.push_bytes(std.bytes.of_str(header).view_of())
+    full.push(0)
+    full.push_bytes(data)
+    let digest = std.crypto.sha1(full.view_of())
+    let sha = hex_lower(digest)
+    let p = object_path(repo, sha.clone())
+    if exists(p) { return .Some(sha) }
+    let dir = std.path.parent(p) ?? return .None
+    std.sys.Fs.make_dir_all(dir) catch { _ => return .None }
+    let deflated = std.compress.deflate.deflate_zlib(full.view_of())
+    let tmp = "$p.tmp-${std.os.current_pid()}"
+    let wrote = write_bytes(tmp, deflated, 420)
+    if wrote.is_err() { return .None }
+    std.os.rename(tmp, p) catch { _ => return .None }
+    .Some(sha)
+}
+
+pub struct PackData {
+    pub idx: Vec<u8>,
+    pub pack: Vec<u8>,
+}
+
+pub struct ObjectDb {
+    pub repo: Repo,
+    pub packs: Vec<PackData>,
+}
+
+pub fn open_object_db(repo: Repo) -> ObjectDb needs { std.sys.Fs } {
+    let packs: Vec<PackData> = Vec.new()
+    let dir = pack_dir(repo.clone())
+    if exists(dir.clone()) {
+        let entries = std.sys.Fs.list(dir.clone()) ?? Vec.new()
+        for e in entries {
+            if !e.name.ends_with(".idx") { continue }
+            let base = e.name[0..e.name.len() - 4].clone()
+            let idx = read_bytes_file(path_join(dir.clone(), e.name.clone())) ?? continue
+            let pack = read_bytes_file(path_join(dir.clone(), "$base.pack")) ?? continue
+            packs.push(PackData { idx: idx, pack: pack })
+        }
+    }
+    ObjectDb { repo: Repo { workdir: repo.workdir.clone(), gitdir: repo.gitdir.clone(), commondir: repo.commondir.clone() }, packs: packs }
+}
+
+pub fn db_read_object(db: ObjectDb, sha: str) -> Option<GitObject> needs { std.sys.Fs } {
+    let p = object_path(db.repo.clone(), sha.clone())
+    if exists(p.clone()) {
+        let raw = read_bytes_file(p) ?? return .None
+        let inflated = inflate_buf(raw.view_of()) ?? return .None
+        return parse_loose(inflated.view_of())
+    }
+    let want = to_hex_bytes(sha) ?? return .None
+    let n = db.packs.len()
+    let i: u64 = 0
+    while i < n {
+        let pd = db.packs.get_view(i) ?? break
+        let found = lookup_pack_data(pd.idx.view_of(), pd.pack.view_of(), want.view_of(), 0)
+        if found is .Some(o) { return .Some(o) }
+        i += 1
+    }
+    .None
+}
+
+fn lookup_pack_data(idx: [u8], pack: [u8], want: [u8], depth: u64) -> Option<GitObject> {
+    if idx.len() < 8 { return .None }
+    let fanout_off: u64 = 8
+    let first = want[0].to_u64()
+    let lo0: u64 = if first == 0 { 0 } else { be_u32(idx, fanout_off + (first - 1) * 4).to_u64() }
+    let hi0 = be_u32(idx, fanout_off + first * 4).to_u64()
+    let n = be_u32(idx, fanout_off + 255 * 4).to_u64()
+    let sha_base = fanout_off + 1024
+    let lo = lo0
+    let hi = hi0
+    let found: i64 = -1
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let off = sha_base + mid * 20
+        let cmp = 0i64
+        let k: u64 = 0
+        while k < 20u64 {
+            let a = idx[off + k]
+            let b = want[k]
+            if a < b { cmp = -1 } else if a > b { cmp = 1 }
+            if cmp != 0 { break }
+            k += 1
+        }
+        if cmp == 0 { found = mid.to_i64() } else if cmp < 0 { lo = mid + 1 } else { hi = mid }
+        if found >= 0 { break }
+    }
+    if found < 0 { return .None }
+    let i = found.to_u64()
+    let crc_base = sha_base + n * 20
+    let off_base = crc_base + n * 4
+    let poff = be_u32(idx, off_base + i * 4).to_u64()
+    if (poff & 0x80000000) != 0 {
+        let large_idx = poff & 0x7fffffff
+        let large_base = off_base + n * 4
+        poff = be_u64(idx, large_base + large_idx * 8)
+    }
+    read_pack_object_cached(idx, pack, poff, 0)
+}
+
+fn read_pack_object_cached(idx: [u8], pack: [u8], offset: u64, depth: u64) -> Option<GitObject> {
+    if offset >= pack.len() { return .None }
+    let pos = offset
+    let c = pack[pos]
+    let typ = ((c >> 4) & 7).to_u64()
+    let p2 = pos + 1
+    let cur = c
+    while (cur & 0x80) != 0 {
+        cur = pack[p2]
+        p2 += 1
+    }
+    if typ == 6 {
+        let c2 = pack[p2]
+        p2 += 1
+        let base_off = (c2 & 0x7f).to_u64()
+        while (c2 & 0x80) != 0 {
+            c2 = pack[p2]
+            p2 += 1
+            base_off = ((base_off + 1) << 7) | (c2 & 0x7f).to_u64()
+        }
+        let delta = inflate_buf(pack[p2..]) ?? return .None
+        let base = read_pack_object_cached(idx, pack, offset - base_off, depth + 1) ?? return .None
+        let data = apply_delta(base.data.view_of(), delta.view_of()) ?? return .None
+        return .Some(GitObject { kind: base.kind.clone(), data: data })
+    }
+    if typ == 7 {
+        let base_sha = hex_lower(pack[p2..p2 + 20])
+        p2 += 20
+        let delta = inflate_buf(pack[p2..]) ?? return .None
+        let base = lookup_pack_data(idx, pack, to_hex_bytes(base_sha)?.view_of(), depth + 1) ?? return .None
+        let data = apply_delta(base.data.view_of(), delta.view_of()) ?? return .None
+        return .Some(GitObject { kind: base.kind.clone(), data: data })
+    }
+    let data = inflate_buf(pack[p2..]) ?? return .None
+    let kind = if typ == 1 { "commit" } else if typ == 2 { "tree" } else if typ == 3 { "blob" } else if typ == 4 { "tag" } else { return .None }
+    .Some(GitObject { kind: kind.clone(), data: data })
+}
+
+pub fn commit_tree_db(db: ObjectDb, sha: str) -> Option<str> needs { std.sys.Fs } {
+    let obj = db_read_object(db, sha) ?? return .None
+    if obj.kind != "commit" { return .None }
+    let text = std.text.from_utf8_slice(obj.data.view_of()) ?? return .None
+    for line in text.lines() {
+        if line.is_empty() { break }
+        if line.starts_with("tree ") {
+            let s = line[5..].trim()
+            if valid_commit_id(s) { return .Some(s.clone()) }
+        }
+    }
+    .None
+}

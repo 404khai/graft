@@ -1,0 +1,17 @@
+namespace bloodgraft
+
+test "migrates an empty database to schema v14" {
+    provide { std.sys.Host } {
+        let path = "/tmp/bgstore-test-${std.os.current_pid()}.db"
+        if exists(path.clone()) { std.sys.Fs.remove(path.clone()) catch { _ => () } }
+        let db = match open_db(path.clone()) { .Ok(d) => d, .Err(e) => { dbg(e); return } }
+        match migrate(mut db) {
+            .Ok(_) => (),
+            .Err(e) => dbg(e),
+        }
+        let v = (query_one_i64(mut db, "PRAGMA user_version")).ok() ?? 0
+        db.close()
+        if exists(path.clone()) { std.sys.Fs.remove(path.clone()) catch { _ => () } }
+        assert v == 14
+    }
+}

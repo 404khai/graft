@@ -1,0 +1,290 @@
+namespace bloodgraft
+
+@derive(Copy, Eq)
+pub enum Backend { Reflink, Fuse, Nfs }
+
+@derive(Copy, Eq)
+pub enum GraftState { Created, Live, Integrated, Pruned }
+
+pub fn hex_lower(bytes: [u8]) -> str {
+    let out = ""
+    for b in bytes {
+        let hi = b >> 4
+        let lo = b & 0x0f
+        out.push(hex_digit(hi))
+        out.push(hex_digit(lo))
+    }
+    out
+}
+
+fn hex_digit(v: u8) -> str {
+    if v < 10 { "${v}" } else { "abcdefghijklmnopqrstuvwxyz"[v - 10..v - 9] }
+}
+
+pub fn blake3_hex(bytes: [u8]) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(bytes)
+    hex_lower(h.finish())
+}
+
+pub fn blake3_derive_hex(context: str, parts: Vec<Vec<u8>>) -> str {
+    let h = std.hash.Blake3.derive_key(context)
+    for p in parts {
+        let len_bytes = le_u64(p.len())
+        h.update(len_bytes.view_of())
+        h.update(p.view_of())
+    }
+    hex_lower(h.finish())
+}
+
+pub fn le_u64(n: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(8)
+    b.push((n & 0xff).to_u8())
+    b.push(((n >> 8) & 0xff).to_u8())
+    b.push(((n >> 16) & 0xff).to_u8())
+    b.push(((n >> 24) & 0xff).to_u8())
+    b.push(((n >> 32) & 0xff).to_u8())
+    b.push(((n >> 40) & 0xff).to_u8())
+    b.push(((n >> 48) & 0xff).to_u8())
+    b.push(((n >> 56) & 0xff).to_u8())
+    b
+}
+
+pub fn to_hex_bytes(s: str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 { return .None }
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() / 2)
+    let i = 0
+    while i < s.len() {
+        let hi = hex_val(s.byte(i)) ?? return .None
+        let lo = hex_val(s.byte(i + 1)) ?? return .None
+        out.push((hi << 4) | lo)
+        i += 2
+    }
+    .Some(out)
+}
+
+fn hex_val(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 { .Some(c - 48) }
+    else if c >= 97 && c <= 102 { .Some(c - 87) }
+    else { .None }
+}
+
+pub fn valid_id(s: str, hex_len: u64) -> bool {
+    if s.len() != hex_len { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 48 && c <= 57) || (c >= 97 && c <= 102)) { return false }
+    }
+    true
+}
+
+pub fn valid_commit_id(s: str) -> bool {
+    (s.len() == 40 || s.len() == 64) && valid_id(s, s.len())
+}
+
+pub fn random_id() -> Option<str> needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16) ?? return .None
+    .Some(hex_lower(bytes.view_of()))
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() / 1000000
+}
+
+pub fn rfc3339(ms: i64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1000000 })
+}
+
+pub fn slug_of(s: str) -> Option<str> {
+    let out = ""
+    let last_dash = true
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let lower = if c >= 65 && c <= 90 { c + 32 } else { c }
+        if (lower >= 97 && lower <= 122) || (lower >= 48 && lower <= 57) {
+            out.push(ascii_str(lower))
+        } else if !last_dash {
+            out.push("-")
+        }
+        last_dash = lower < 97 || lower > 122
+        if (lower >= 48 && lower <= 57) { last_dash = false }
+    }
+    let start = first_non_dash(out)
+    let end = out.len()
+    while end > start && out.byte(end - 1) == 45 { end -= 1 }
+    if end - start > 40 {
+        end = start + 40
+        while end > start && out.byte(end - 1) == 45 { end -= 1 }
+    }
+    if end <= start { .None } else { .Some(out[start..end].clone()) }
+}
+
+fn first_non_dash(s: str) -> u64 {
+    let i = 0
+    while i < s.len() && s.byte(i) == 45 { i += 1 }
+    i
+}
+
+fn ascii_str(c: u8) -> str {
+    let b: Vec<u8> = Vec.with_capacity<u8>(1)
+    b.push(c)
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn validate_name(s: str) -> Result<(), str> {
+    if s.is_empty() { return .Err("must not be empty") }
+    if s.len() > 40 { return .Err("must be at most 40 characters") }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 45
+        if !ok { return .Err("may only contain lowercase letters, digits and hyphens") }
+    }
+    if s.byte(0) == 45 { return .Err("must start with a letter or digit") }
+    if s.byte(s.len() - 1) == 45 { return .Err("must not end with a hyphen") }
+    .Ok(())
+}
+
+pub fn state_text(s: GraftState) -> str {
+    match s {
+        .Created => "created",
+        .Live => "live",
+        .Integrated => "integrated",
+        .Pruned => "pruned",
+    }
+}
+
+pub fn backend_text(b: Backend) -> str {
+    match b {
+        .Reflink => "reflink",
+        .Fuse => "fuse",
+        .Nfs => "nfs",
+    }
+}
+
+pub fn parse_backend(s: str) -> Option<Backend> {
+    if s == "reflink" { .Some(.Reflink) }
+    else if s == "fuse" { .Some(.Fuse) }
+    else if s == "nfs" { .Some(.Nfs) }
+    else { .None }
+}
+
+pub fn path_join(a: str, b: str) -> str {
+    if a.is_empty() { b.clone() }
+    else if a.byte(a.len() - 1) == 47 { "$a$b" }
+    else { "$a/$b" }
+}
+
+pub fn exists(path: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(path) ?? false
+}
+
+pub fn read_text_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let r: Option<str> = try { .Some(std.sys.Fs.read_text(path)?) } catch { _ => .None }
+    r
+}
+
+pub fn read_bytes_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let r: Option<Vec<u8>> = try { .Some(std.sys.Fs.read(path)?) } catch { _ => .None }
+    r
+}
+
+pub fn write_bytes(path: str, data: Vec<u8>, mode: u32) -> Result<(), str> needs { std.sys.Fs, std.os.Libc } {
+    try {
+        let parent = std.path.parent(path) ?? return .Ok(())
+        std.sys.Fs.make_dir_all(parent)?
+        std.sys.Fs.write(path, data)?
+        let fd = std.sys.Fs.open(path, .WriteOnly) ?? return .Ok(())
+        let raw = std.os.into_raw(fd)
+        std.os.fchmod(raw, mode) catch { _ => () }
+        std.sys.Fs.close_quiet(std.os.from_raw(raw))
+        .Ok(())
+    } catch { std.sys.IoError { .. } => .Err("write failed: $path") }
+}
+
+pub enum HomeError { NotFound, Relative }
+
+pub struct GraftHome { path: str, source: str }
+
+pub fn resolve_home() -> Result<GraftHome, HomeError> needs { std.sys.Env } {
+    let given = std.sys.Env.var("GRAFT_HOME")
+    if given is .Some(h) && !h.is_empty() {
+        if h.byte(0) != 47 { return .Err(.Relative) }
+        return .Ok(GraftHome { path: h.clone(), source: "env" })
+    }
+    let xdg = std.sys.Env.var("XDG_DATA_HOME")
+    if xdg is .Some(d) && !d.is_empty() && d.byte(0) == 47 {
+        return .Ok(GraftHome { path: "$d/graft", source: "default" })
+    }
+    let home = std.sys.Env.var("HOME")
+    match home {
+        .Some(h) => {
+            if h.byte(0) != 47 { return .Err(.Relative) }
+            .Ok(GraftHome { path: "$h/.local/share/graft", source: "default" })
+        },
+        .None => .Err(.NotFound),
+    }
+}
+
+pub struct Config {
+    backend: Option<Backend>,
+    copy_warning: str,
+    git_worktrees: bool,
+    new_from: Option<str>,
+    log_filter: Option<str>,
+    telemetry_endpoint: Option<str>,
+}
+
+pub fn default_config() -> Config {
+    Config {
+        backend: .None,
+        copy_warning: "once",
+        git_worktrees: false,
+        new_from: .None,
+        log_filter: .None,
+        telemetry_endpoint: .None,
+    }
+}
+
+pub fn load_config(home: str) -> Result<Config, str> needs { std.sys.Fs } {
+    let path = "$home/config.toml"
+    let there = std.sys.Fs.exists(path) ?? false
+    if !there { return .Ok(default_config()) }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .Err("reading $path failed") }
+    let v = toml.parse(text) catch { _ => return .Err("invalid config file $path") }
+    let cfg = default_config()
+    if v.get_table("fs") is .Some(fs) {
+        if fs.get_str("backend") is .Some(b) {
+            let parsed = parse_backend(b) ?? return .Err("invalid backend in $path")
+            cfg.backend = .Some(parsed)
+        }
+        if fs.get_str("copy_warning") is .Some(w) {
+            if w != "once" && w != "always" && w != "never" {
+                return .Err("invalid fs.copy_warning in $path")
+            }
+            cfg.copy_warning = w.clone()
+        }
+    }
+    if v.get_table("git") is .Some(g) {
+        if g.get_bool("worktrees") is .Some(b) { cfg.git_worktrees = b }
+    }
+    if v.get_table("new") is .Some(n) {
+        if n.get_str("from") is .Some(f) { cfg.new_from = .Some(f.clone()) }
+    }
+    if v.get_table("log") is .Some(l) {
+        if l.get_str("filter") is .Some(f) { cfg.log_filter = .Some(f.clone()) }
+    }
+    if v.get_table("telemetry") is .Some(t) {
+        if t.get_str("endpoint") is .Some(e) { cfg.telemetry_endpoint = .Some(e.clone()) }
+    }
+    .Ok(cfg)
+}
+
+pub fn find_sub(s: str, sub: str) -> Option<u64> {
+    let r: Option<u64> = try { .Some(s.find(sub)?) } catch { _ => .None }
+    r
+}
+
+pub fn rfind_sub(s: str, sub: str) -> Option<u64> {
+    let r: Option<u64> = try { .Some(s.rfind(sub)?) } catch { _ => .None }
+    r
+}

@@ -2,4 +2,9 @@ Package {
     name: "bloodgraft"
     version: "0.1.0"
     entry: "bloodgraft.main"
+    ffi: Ffi { symbols: ["ioctl"] }
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
+        Dep { name: "toml", source: .Blood }
+    ]
 }

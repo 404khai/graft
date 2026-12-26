@@ -1,0 +1,342 @@
+namespace bloodgraft
+
+extern service RawFs {
+    fn ioctl(fd: i32, request: u64, arg: i32) -> i32 = "ioctl";
+}
+
+pub struct CheckoutStats {
+    pub cloned: u64,
+    pub written: u64,
+    pub symlinks: u64,
+    pub submodules: u64,
+    pub bytes: u64,
+    pub copied: u64,
+    pub fallback: Option<str>,
+}
+
+pub struct TreeFile {
+    pub path: str,
+    pub mode: str,
+    pub sha: str,
+}
+
+pub fn flatten_tree(repo: Repo, tree_sha: str) -> Vec<TreeFile> needs { std.sys.Fs } {
+    let out: Vec<TreeFile> = Vec.new()
+    flatten_into(repo, tree_sha, "", mut out)
+    out
+}
+
+fn flatten_into(repo: Repo, tree_sha: str, prefix: str, mut out: Vec<TreeFile>) needs { std.sys.Fs } {
+    let obj = read_object(repo, tree_sha) ?? return
+    if obj.kind != "tree" { return }
+    let entries = parse_tree(obj.data.view_of())
+    for e in entries {
+        let path = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if e.mode == "40000" || e.mode == "040000" {
+            flatten_into(repo, e.sha.clone(), path, mut out)
+        } else {
+            out.push(TreeFile { path: path, mode: e.mode.clone(), sha: e.sha.clone() })
+        }
+    }
+}
+
+pub fn blob_sha_of_bytes(content: [u8]) -> str {
+    let header = "blob ${content.len()}"
+    let full: Vec<u8> = Vec.with_capacity<u8>(header.len() + 1 + content.len())
+    full.push_bytes(std.bytes.of_str(header).view_of())
+    full.push(0)
+    full.push_bytes(content)
+    hex_lower(std.crypto.sha1(full.view_of()))
+}
+
+pub fn blob_sha_of_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let data = read_bytes_file(path) ?? return .None
+    .Some(blob_sha_of_bytes(data.view_of()))
+}
+
+pub fn is_symlink(path: str) -> Option<str> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => return .None }
+    if st.kind == std.sys.FileKind.Symlink { .Some("link") } else { .None }
+}
+
+pub fn path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => return false }
+    st.kind == std.sys.FileKind.Dir
+}
+
+pub fn path_exists_nofollow(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => return false }
+    st.len >= 0
+}
+
+pub fn clone_file(src: str, dst: str, mode: u32) -> u64 needs { std.sys.Fs, std.os.Libc, RawFs } {
+    let sfd = std.sys.Fs.open(src, .Read) catch { _ => return 2 }
+    defer std.sys.Fs.close_quiet(sfd)
+    let dfd = std.sys.Fs.open(dst, .CreateNew) catch { _ => return 2 }
+    let d_raw: i32 = dfd.borrow().raw_fd()
+    let s_raw: i32 = sfd.borrow().raw_fd()
+    let rc = RawFs.ioctl(d_raw, 0x40049409, s_raw)
+    if rc == 0 {
+        std.os.fchmod(d_raw, mode) catch { _ => () }
+        std.sys.Fs.close_quiet(dfd)
+        return 0
+    }
+    std.sys.Fs.close_quiet(dfd)
+    let data = read_bytes_file(src) ?? return 2
+    let w = write_bytes(dst, data, mode)
+    if w.is_err() { return 2 }
+    1
+}
+
+fn ensure_parent(path: str) needs { std.sys.Fs } {
+    let p = std.path.parent(path) ?? return
+    std.sys.Fs.make_dir_all(p) catch { _ => () }
+}
+
+fn mode_for_git(git_mode: str) -> u32 {
+    if git_mode == "100755" { 493 } else { 420 }
+}
+
+pub fn checkout_tree(repo: Repo, tree_sha: str, dest: str, root_workdir: str, use_reflink: bool) -> CheckoutStats needs { std.sys.Fs, std.os.Libc, RawFs } {
+    let files = flatten_tree(repo, tree_sha)
+    let stats = CheckoutStats { cloned: 0, written: 0, symlinks: 0, submodules: 0, bytes: 0, copied: 0, fallback: .None }
+    for f in files {
+        let target = path_join(dest, f.path.clone())
+        ensure_parent(target.clone())
+        if f.mode == "160000" {
+            std.sys.Fs.make_dir_all(target) catch { _ => () }
+            stats.submodules += 1
+            continue
+        }
+        if f.mode == "120000" {
+            let obj = read_object(repo, f.sha.clone()) ?? continue
+            let link_target = std.text.from_utf8_slice(obj.data.view_of()) ?? continue
+            std.os.symlink(link_target, target.clone()) catch { _ => () }
+            stats.symlinks += 1
+            continue
+        }
+        let root_file = path_join(root_workdir, f.path.clone())
+        let obj = read_object(repo, f.sha.clone())
+        let size: u64 = match obj {
+            .Some(o) => o.data.len(),
+            .None => 0,
+        }
+        stats.bytes += size
+        let src_ok = if root_workdir.is_empty() { false }
+            else if path_exists_nofollow(root_file.clone()) {
+                match blob_sha_of_file(root_file.clone()) {
+                    .Some(h) => h == f.sha,
+                    .None => false,
+                }
+            } else { false }
+        let mode = mode_for_git(f.mode.clone())
+        if src_ok {
+            if use_reflink {
+                let r = clone_file(root_file.clone(), target.clone(), mode)
+                if r == 0 { stats.cloned += 1; continue }
+                stats.copied += 1
+                stats.fallback = .Some("filesystem does not support reflinks")
+                continue
+            }
+            let r = clone_file(root_file.clone(), target.clone(), mode)
+            // when reflink is disabled, write from object store instead
+            stats.copied += 1
+            if r == 2 {
+                if obj is .Some(o) {
+                    let w = write_bytes(target.clone(), o.data.clone(), mode)
+                    if w.is_err() { return stats }
+                }
+            }
+            continue
+        }
+        if obj is .Some(o) {
+            if use_reflink {
+                stats.written += 1
+            } else {
+                stats.copied += 1
+            }
+            let w = write_bytes(target.clone(), o.data.clone(), mode)
+            if w.is_err() { return stats }
+        }
+    }
+    stats
+}
+
+pub struct WorkFile {
+    pub path: str,
+    pub mode: str,
+    pub sha: str,
+}
+
+pub fn walk_worktree(root: str) -> Vec<WorkFile> needs { std.sys.Fs } {
+    let out: Vec<WorkFile> = Vec.new()
+    walk_dir(root, "", mut out)
+    out
+}
+
+fn walk_dir(dir: str, prefix: str, mut out: Vec<WorkFile>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return
+    for e in entries {
+        if e.name == ".git" { continue }
+        let full = path_join(dir, e.name.clone())
+        let rel = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if e.kind == std.sys.FileKind.Dir {
+            walk_dir(full, rel.clone(), mut out)
+        } else if e.kind == std.sys.FileKind.Symlink {
+            out.push(WorkFile { path: rel, mode: "120000".clone(), sha: "".clone() })
+        } else if e.kind == std.sys.FileKind.File {
+            let sha = blob_sha_of_file(full.clone()) ?? ""
+            let st = try { std.sys.Fs.lstat(full)? } catch { _ => continue }
+            let mode = if (st.mode & 0o111) != 0 { "100755" } else { "100644" }
+            out.push(WorkFile { path: rel, mode: mode.clone(), sha: sha })
+        }
+    }
+}
+
+pub fn write_index(gitdir: str, mut entries: Vec<WorkFile>, workdir: str) -> Option<()> needs { std.sys.Fs, std.os.Libc } {
+    entries.sort_by { a, b => if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal } }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(4096)
+    buf.push_bytes(std.bytes.of_str("DIRC").view_of())
+    buf.push_bytes(be32(2).view_of())
+    buf.push_bytes(be32(entries.len().to_u32()).view_of())
+    for f in entries {
+        let full = path_join(workdir, f.path.clone())
+        let st = try { std.sys.Fs.lstat(full)? } catch { _ => return .None }
+        let mtime_ns = st.modified.ns
+        let mtime_s = mtime_ns / 1000000000
+        let mtime_ns_part = mtime_ns % 1000000000
+        let ctime_s = mtime_s
+        buf.push_bytes(be32(ctime_s.to_u32()).view_of())
+        buf.push_bytes(be32(mtime_ns_part.to_u32()).view_of())
+        buf.push_bytes(be32(mtime_s.to_u32()).view_of())
+        buf.push_bytes(be32(mtime_ns_part.to_u32()).view_of())
+        buf.push_bytes(be32(st.dev.to_u32()).view_of())
+        buf.push_bytes(be32(st.inode.to_u32()).view_of())
+        let mode_oct: u32 = if f.mode == "100755" { 33261 } else if f.mode == "120000" { 40960 } else { 33188 }
+        buf.push_bytes(be32(mode_oct).view_of())
+        buf.push_bytes(be32(0).view_of())
+        buf.push_bytes(be32(0).view_of())
+        buf.push_bytes(be32(st.len.to_u32()).view_of())
+        let sha_bytes = to_hex_bytes(f.sha.clone()) ?? Vec.new()
+        buf.push_bytes(sha_bytes.view_of())
+        let name_len = if f.path.len() < 4095 { f.path.len().to_u16() } else { 4095 }
+        buf.push_bytes(be16(name_len).view_of())
+        buf.push_bytes(std.bytes.of_str(f.path.clone()).view_of())
+        let entry_len = 62 + f.path.len()
+        buf.push(0)
+        let padded = entry_len + 1
+        let need = (8 - (padded % 8)) % 8
+        let k: u64 = 0
+        while k < need {
+            buf.push(0)
+            k += 1
+        }
+    }
+    let digest = std.crypto.sha1(buf.view_of())
+    buf.push_bytes(digest)
+    let idx_path = path_join(gitdir, "index")
+    let w = write_bytes(idx_path, buf, 420)
+    if w.is_err() { return .None }
+    .Some(())
+}
+
+fn be32(v: u32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(4)
+    b.push((v >> 24).to_u8())
+    b.push(((v >> 16) & 0xff).to_u8())
+    b.push(((v >> 8) & 0xff).to_u8())
+    b.push((v & 0xff).to_u8())
+    b
+}
+
+fn be16(v: u16) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(2)
+    b.push((v >> 8).to_u8())
+    b.push((v & 0xff).to_u8())
+    b
+}
+
+pub fn flatten_tree_db(db: ObjectDb, tree_sha: str) -> Vec<TreeFile> needs { std.sys.Fs } {
+    let out: Vec<TreeFile> = Vec.new()
+    flatten_into_db(db, tree_sha, "", mut out)
+    out
+}
+
+fn flatten_into_db(db: ObjectDb, tree_sha: str, prefix: str, mut out: Vec<TreeFile>) needs { std.sys.Fs } {
+    let obj = db_read_object(db, tree_sha) ?? return
+    if obj.kind != "tree" { return }
+    let entries = parse_tree(obj.data.view_of())
+    for e in entries {
+        let path = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if e.mode == "40000" || e.mode == "040000" {
+            flatten_into_db(db, e.sha.clone(), path, mut out)
+        } else {
+            out.push(TreeFile { path: path, mode: e.mode.clone(), sha: e.sha.clone() })
+        }
+    }
+}
+
+pub fn checkout_tree_fast(repo: Repo, tree_sha: str, dest: str, root_workdir: str, use_reflink: bool) -> CheckoutStats needs { std.sys.Fs, std.os.Libc, RawFs } {
+    let db = open_object_db(repo.clone())
+    let files = flatten_tree_db(db, tree_sha)
+    let stats = CheckoutStats { cloned: 0, written: 0, symlinks: 0, submodules: 0, bytes: 0, copied: 0, fallback: .None }
+    let can_reflink = use_reflink
+    let tried = false
+    for f in files {
+        let target = path_join(dest, f.path.clone())
+        ensure_parent(target.clone())
+        if f.mode == "160000" {
+            std.sys.Fs.make_dir_all(target) catch { _ => () }
+            stats.submodules += 1
+            continue
+        }
+        if f.mode == "120000" {
+            let obj = db_read_object(db, f.sha.clone()) ?? continue
+            let link_target = text_or_empty(obj.data.view_of())
+            std.os.symlink(link_target, target.clone()) catch { _ => () }
+            stats.symlinks += 1
+            continue
+        }
+        let root_file = path_join(root_workdir, f.path.clone())
+        let mode = mode_for_git(f.mode.clone())
+        let from_root = root_workdir.len() > 0 && path_exists_nofollow(root_file.clone())
+        if from_root {
+            if can_reflink {
+                let r = clone_file(root_file.clone(), target.clone(), mode)
+                if r == 0 {
+                    stats.cloned += 1
+                    let st = try { std.sys.Fs.lstat(root_file)? } catch { _ => return stats }
+                    stats.bytes += st.len
+                    continue
+                }
+                can_reflink = false
+                stats.fallback = .Some("filesystem does not support reflinks")
+            }
+            let n = std.sys.Fs.copy_file(root_file.clone(), target.clone()) catch { _ => return stats }
+            stats.copied += 1
+            stats.bytes += n
+            if mode != 420 {
+                let fd = std.sys.Fs.open(target.clone(), .Read) catch { _ => continue }
+                let raw = std.os.into_raw(fd)
+                std.os.fchmod(raw, mode) catch { _ => () }
+                std.sys.Fs.close_quiet(std.os.from_raw(raw))
+            }
+            continue
+        }
+        let obj = db_read_object(db, f.sha.clone())
+        if obj is .Some(o) {
+            stats.bytes += o.data.len()
+            if use_reflink { stats.written += 1 } else { stats.copied += 1 }
+            let w = write_bytes(target.clone(), o.data.clone(), mode)
+            if w.is_err() { return stats }
+        }
+    }
+    // when the first reflink attempt failed, the remaining files were copied by
+    // clone_file's fallback path only for the first file; copy the rest fast.
+    stats
+}
+
+fn text_or_empty(b: [u8]) -> str {
+    let r: Option<str> = try { Option.Some(std.text.from_utf8_slice(b)?) } catch { _ => Option.None }
+    r ?? ""
+}

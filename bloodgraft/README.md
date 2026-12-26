@@ -1,0 +1,218 @@
+# bloodgraft — Graft 0.5.0 in Blood
+
+The owner asked: **is bloodgraft 1:1 parity with graft 0.5.0, in Blood — and
+if not, keep going.** This README is the live answer: what is ported, what is
+verified against the Rust binary, the benchmarks, and what is still missing.
+
+Branch `bloodgraft`, off `main` at graft **0.5.0**. Never merged, no PR.
+
+| | |
+| --- | --- |
+| Blood toolchain | 0.0.23 (`~/.blood/bin/blood`) |
+| On-disk format | 26 / schema v14 (same SQLite migrations, same git layout) |
+| Parity verdict | **Partial — see the tables below.** Core CLI works end to end and cross-reads Rust state, but much of the 0.5.0 surface is not yet ported. |
+
+Everything below is reproducible: `bloodgraft/parity.sh` (behaviour vs the
+Rust binary), `bloodgraft/bench_cli.sh` (CLI medians), `bloodgraft/measure.sh`
+(symbol scan). Raw CSVs are in `bloodgraft/results/`.
+
+## Status table
+
+State is honest: **done** = ported and parity-checked, **partial** = ported
+with a named gap, **todo** = not started, **blocked** = cannot be done in
+Blood as it stands (no such item yet).
+
+| # | Phase | State | Parity check | Benchmark |
+| --- | --- | --- | --- | --- |
+| 1 | graft-core: IDs, hex, `$GRAFT_HOME`, config.toml, names, errors | partial — RootId/GraftId/BlobHash formulas and validation done; config parses the documented tables but rejects unknown keys is TODO | RootId byte-identical to Rust on the same repo (`parity.sh`) | — |
+| 2 | graft-store: SQLite schema v14, migrations 1..14, WAL | done — imports the exact 14 migrations; reads Rust DBs and Rust reads its DBs | cross-read test both directions (see below) | — |
+| 3 | graft-root: git object access (loose + pack, ofs/ref delta), refs, commit/tree | partial — read path done (loose + pack v2, delta chains, refs, packed-refs, `~`); writes loose objects + pin refs; no commit creation yet | packed commit/tree reads verified on `tree-10k` (`git_tests.blood`) | — |
+| 4 | graft-root: reflink backend, `new`, checkout, git index | done for `new` on ext4 copy fallback; FICLONE attempted via ioctl, falls back to copy with one warning; writes a valid `.git` + index (`git status` agrees with `graft status`) | `new` exit code, RootId, tree, `git status` in graft | table below |
+| 5 | graft-cli: `init`, `root`, `forget`, `new`, `ls`, `path`, `status`, `diff`, `prune`, `adopt`, `exec`, `log`, `doctor`, `radar` | partial — these 14 verbs exist; JSON shapes are a subset of Rust's; `ls` disk/saves columns not measured (printed `-`); `doctor` does not probe real fs type yet | `parity.sh`: 12/12 checks pass | table below |
+| 6 | graft-cli remaining verbs (`ref`, `compare`, `materialize`, `import`, `bud`, `ring`, `rewind`, `plan`, `claim`, `claims`, `ports`, `run`, `integrate`, `land`, `queue`, `rebase`, `reopen`, `trust`, `gc`, `daemon`, `mcp`, `stats`, `telemetry`, `fsck`, `env`, `blueprints`) | todo | — | — |
+| 7 | graft-radar: symbol scan (`rs`/`ts`/`tsx`/`py`/`go`) + overlaps | done for the scan/liblice slice (see REPORT.md, spike); `graft radar` CLI ported for path/symbol overlap with a simplified output (no hunks detail, no behaviour checks) | scan + overlaps outputs byte-identical to Rust; `radar` exit code + overlap set matched | table below + REPORT.md |
+| 8 | graft-fs virtual backends: FUSE (Linux), NFS (macOS), delta write path, op log | todo (delta store / op log tables exist in schema v14, no writer yet) | — | — |
+| 9 | graft-sched: plan/claims/admissions | todo (claims/admissions tables exist in schema v14) | — | — |
+| 10 | graft-sandbox: Landlock / Seatbelt | todo | — | — |
+| 11 | graft-blueprint: layers (`[[layer]]`, layer cache, trust) | todo — `new` refuses layer-declaring repos differently (does not build layers) | — | — |
+| 12 | graft-mcp: 37 tools + 3 resources (ADR 0088) | todo | — | — |
+| 13 | graft-daemon: graftd IPC, stats, mount lifecycle | todo | — | — |
+| 14 | graft-integrate: queue, rebase, merge, test gate, land, landing bay | todo | — | — |
+| 15 | telemetry (opt-in), crash reports, doctor `--report` | todo | — | — |
+| 16 | Property tests (op-log replay) + backend conformance suite | todo | — | — |
+
+Not in this table yet but required for 1:1: `graft env`, `graft shell`,
+`graft help` text, `--version` parity (done), JSON shapes for every verb,
+the `written-by` sidecar (written by `init`; not yet compared), copy-warning
+"once per Root and reason" (`copy-fallback` sidecar not written yet).
+
+## Command parity (what runs today)
+
+`bloodgraft/build/bloodgraft <verb>` supports:
+
+`--version`, `--help`, `doctor`, `init`, `root [--json]`, `forget`,
+`new [--from REF] [--backend reflink] [--json]`, `ls [--json] [--disk]`,
+`path`, `status [--json]`, `diff [--stat]`, `prune [--force|--discard] [--dry-run]`,
+`adopt [--name]`, `exec -- cmd...`, `log`, `radar [--json]`,
+plus the scanner verbs used by the benchmark (`dump`, `scan`, `defslist`, `overlaps`).
+
+### Verified with the Rust binary (`./bloodgraft/parity.sh`)
+
+Same fixture at the same path, Rust `graft 0.5.0` vs Blood `bloodgraft`:
+
+| Check | Result |
+| --- | --- |
+| exit codes: `init`, `new`, `status`, `diff`, `radar`, `prune`, `prune --force`, `ls` | identical (8/8) |
+| `RootId` for the same repository | identical |
+| `first_commit` | identical |
+| `diff` output bytes | byte-identical |
+| `diff --stat` totals | identical |
+| `status --json`: name, state, base, changes[] | identical |
+| `prune` on a dirty graft | both refuse, exit 1 |
+| cross-read: Blood CLI on a Rust-created Root/graft (`root`, `ls`, `diff`) | works |
+| cross-read: Rust CLI on a Blood-created Root/graft (`root`, `ls`, `status`, `diff`) | works |
+| `git status --short` inside a Blood-created graft | matches `graft status` |
+
+## Benchmarks
+
+Machine: Linux x86_64, Ubuntu 24.04, 2 vCPU, 8 GiB RAM, ext4 (no reflink),
+rustc 1.99.0, Blood 0.0.23. Medians of 3 runs, spread = (max-min)/median.
+
+### CLI operations (Rust vs Blood, same fixtures)
+
+Raw data: `bloodgraft/results/cli.csv` (`./bloodgraft/bench_cli.sh`).
+
+**Fixture `rust` (24 files, Rust project)**
+
+| op | Rust median | Blood median |
+| --- | --- | --- |
+| init | 0.020 s | 0.060 s |
+| new | 0.030 s | 0.040 s |
+| status | 0.010 s | 0.020 s |
+| diff | 0.010 s | 0.010 s |
+| radar | 0.030 s | 0.010 s |
+| prune | 0.010 s | 0.020 s |
+
+**Fixture `tree-10k` (10,000 files, 67 MiB)**
+
+| op | Rust median (spread) | Blood median (spread) | ratio |
+| --- | --- | --- | --- |
+| init | 0.030 s (133%) | 0.090 s (33%) | 3.0x slower |
+| new | 0.240 s (12%) | 1.310 s (5%) | 5.5x slower |
+| status | 0.110 s (9%) | 0.220 s (18%) | 2.0x slower |
+| diff | 0.050 s (0%) | 0.260 s (19%) | 5.2x slower |
+| radar | 0.220 s (14%) | 0.430 s (14%) | 2.0x slower |
+| prune | 0.010 s (0%) | 0.390 s (10%) | 39x slower |
+
+Notes on the losses: `new` on ext4 copies every file (Rust also copies);
+Blood's copy goes through `std.sys.Fs.copy_file` one file at a time and opens
+each file again to clear the mode — no directory batches. `prune` in Blood
+deletes the tree synchronously in-process, while Rust renames it aside and
+deletes it in a detached `graft __empty-trash`; the Rust number is not
+comparable for *total* deletion, only for return time. These are the next
+performance targets.
+
+### Radar symbol scan (from the spike, `bloodgraft/REPORT.md`)
+
+Raw data: `bloodgraft/results/scan.csv`, `overlaps.csv`, `radar.csv`.
+
+| fixture | Rust scan | Blood scan | speedup | output |
+| --- | --- | --- | --- | --- |
+| radar-10k | 2.84 s | 0.31 s | 9.2x | byte-identical |
+| radar-100k | 28.46 s | 3.27 s | 8.7x | byte-identical |
+
+| fixture | Rust overlaps | Blood overlaps | speedup | output |
+| --- | --- | --- | --- | --- |
+| radar-10k | 5.51 s | 0.61 s | 9.0x | byte-identical |
+| radar-100k | 60.48 s | 5.87 s | 10.3x | byte-identical |
+
+The full `graft radar` end-to-end numbers (Rust 7.8 s / 107 s on those
+fixtures) are in `REPORT.md`; the stock `tree-100k` end-to-end run OOMs on
+this box and is recorded there as a non-result.
+
+## Differences from Rust
+
+- **Parser**: Blood uses a native byte scanner for the five languages
+  (`scan.blood`, `rust.blood`, `ts.blood`, `py.blood`, `go.blood`) instead of
+  tree-sitter. Definitions on the generated corpus and on all 10,000
+  `radar-10k` files are identical; the `None`-on-parse-error rule is a
+  delimiter/string balance check, not tree-sitter error recovery, so a
+  syntactically invalid but balanced file can parse instead of returning
+  `None`. No `.bstb` tree-sitter route exists in Blood (see REPORT.md).
+- **`ls` disk/saves columns**: printed as `-`; Blood does not yet sum
+  `st_blocks` for unshared bytes, so `--disk` and `saves_percent` are not
+  computed.
+- **`doctor`**: prints a fixed platform report (no real filesystem-type
+  probe or FUSE/NFS availability check yet).
+- **`diff` algorithm**: line LCS (prefix/suffix trimmed, whole-block fallback
+  over 4M cells) rather than gix's algorithm. Byte-identical on the parity
+  fixture; may differ on complex reorderings.
+- **`radar` CLI**: path/symbol overlaps only; Rust's hunk detail, `--forecast`,
+  `--check`, `--watch` and behaviour checks are not ported.
+- **JSON shapes**: `root/status/ls/new` JSON are subsets of Rust's fields
+  (no `ahead`, `published_on`, `default_branch`, `disk_bytes`, etc.).
+- **Layers**: `graft.toml` layer commands are neither parsed nor built; a
+  fixture that declares them is created without the layer (Rust refuses
+  unapproved layers).
+- **`graft prune`**: removes synchronously rather than renaming aside and
+  deleting in the background; no `graft __empty-trash`.
+- **No `written-by` on `.git`-side paths**: only `written-by` in the Root
+  dir is written by `init`; `copy-fallback` is not maintained.
+- **Paths**: non-UTF-8 paths are not supported in the Blood path helpers
+  (stored as UTF-8 text); Rust stores raw bytes.
+
+## How to reproduce
+
+```sh
+# toolchain (0.0.23; 0.0.19 fails to link on this box — see REPORT.md)
+curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+sh install.sh --version 0.0.23
+export PATH="$HOME/.blood/bin:$PATH"
+
+# build Blood and Rust binaries
+cd bloodgraft && blood load . && blood test && blood build bloodgraft.main -o build/bloodgraft
+cd /workspace/graft && cargo build --release -p graft-cli -p graft-bench
+
+# parity against the Rust binary (identical fixture, same path)
+./bloodgraft/parity.sh
+
+# CLI benchmarks (writes results/cli.csv)
+FIXTURES="rust tree-10k" RUNS=3 ./bloodgraft/bench_cli.sh
+
+# symbol-scan benchmark (writes results/scan.csv, overlaps.csv, radar.csv)
+cd bloodgraft && make fixtures-src && ./measure.sh scan
+```
+
+Hands-on smoke test:
+
+```sh
+cd /tmp && git init demo && cd demo && echo hi > README.md
+git add -A && git commit -m init
+export GRAFT_HOME=/tmp/demo-home
+/workspace/graft/bloodgraft/build/bloodgraft init
+/workspace/graft/bloodgraft/build/bloodgraft new auth
+echo "pub fn b() -> u8 { 2 }" >> "$(bloodgraft path auth)/src/lib.rs"
+```
+
+## What is left, in dependency order
+
+1. `graft-store` write path: delta rows, blob store (`blobs/`), op-log
+   journal with fsync + crash consistency (format 26 schema is already
+   there; the writer and its durability rules are not).
+2. `graft-fs` virtual backends: FUSE on Linux (and NFSv3 on macOS), write
+   path with copy-up, then `bud` / `ring` / `rewind` against the delta.
+3. `graft-sched`: dependency graph, `plan`, `claim`/`claims`, admissions.
+4. `graft-blueprint`: `[[layer]]` parsing, layer cache, lock held twice
+   (ADR 0092), `trust`, `gc`, `env`.
+5. `graft-cli` remaining verbs and full JSON shapes (`ls --disk`,
+   `root.second_roots`, `status` split counts).
+6. `graft-integrate`: queue, landing bay, test gate, `integrate`/`land`/`rebase`/`reopen`.
+7. `graft-daemon`: `graftd`, JSON-RPC over the Unix socket, `stats`, mount lifecycle.
+8. `graft-mcp`: all 37 tools + resources (ADR 0088), error codes per `docs/mcp.md`.
+9. `graft-sandbox`: Landlock (Linux) / Seatbelt (macOS), `run`.
+10. `ref`/`compare`, `ports`, `materialize`/`import`, telemetry, `fsck`,
+    property tests (op-log replay) and the shared backend conformance suite.
+
+Nothing is blocked on Blood at the moment. The two places Blood forced a
+different design are the native scanner (instead of tree-sitter) and the
+absence of a byte-path API in `std.sys.Fs` (UTF-8 paths only so far).

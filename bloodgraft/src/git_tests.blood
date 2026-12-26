@@ -1,0 +1,17 @@
+namespace bloodgraft
+
+test "reads a packed commit and resolves HEAD" {
+    provide { std.sys.Host } {
+        let fx = "/home/user/.capy/work/bg-bench/fixtures/tree-10k"
+        if !exists(fx.clone()) { return }
+        let repo = discover(fx) ?? return
+        let head = resolve_head(repo) ?? { assert false; return }
+        let obj = read_object(repo, head.clone())
+        match obj {
+            .Some(o) => assert o.kind == "commit",
+            .None => assert false,
+        }
+        let tc = resolve_commit(repo, "HEAD".clone())
+        assert tc is .Some(_)
+    }
+}

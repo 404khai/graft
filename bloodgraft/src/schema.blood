@@ -1,0 +1,357 @@
+namespace bloodgraft
+
+pub const MIGRATIONS: [str; 14] = [
+    """
+-- Graft metadata schema, version 1.
+--
+-- Never edit this file once released: add a new migration instead. See
+-- docs/on-disk-format.md for the meaning of every column.
+
+-- The Root this database belongs to. Exactly one row (one database per Root).
+CREATE TABLE roots (
+    singleton     INTEGER PRIMARY KEY CHECK (singleton = 1),
+    root_id       TEXT    NOT NULL CHECK (length(root_id) = 32),
+    path          BLOB    NOT NULL,
+    first_commit  TEXT    NOT NULL CHECK (length(first_commit) IN (40, 64)),
+    registered_at INTEGER NOT NULL
+) STRICT;
+
+CREATE TABLE grafts (
+    graft_id    TEXT    PRIMARY KEY CHECK (length(graft_id) = 32),
+    name        TEXT    NOT NULL CHECK (length(name) BETWEEN 1 AND 40),
+    base_commit TEXT    NOT NULL CHECK (length(base_commit) IN (40, 64)),
+    state       TEXT    NOT NULL
+                CHECK (state IN ('created', 'live', 'integrated', 'pruned')),
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+) STRICT;
+
+-- Names are unique among grafts that have not been pruned.
+CREATE UNIQUE INDEX grafts_name_unique ON grafts (name) WHERE state <> 'pruned';
+
+-- Append-only journal of every write in a graft. Created now, written from
+-- the delta store phase on.
+CREATE TABLE op_log (
+    graft_id TEXT    NOT NULL REFERENCES grafts (graft_id) ON DELETE CASCADE,
+    seq      INTEGER NOT NULL CHECK (seq >= 1),
+    at       INTEGER NOT NULL,
+    kind     TEXT    NOT NULL,
+    path     BLOB    NOT NULL,
+    path_to  BLOB,
+    blob     TEXT    CHECK (blob IS NULL OR length(blob) = 64),
+    actor    TEXT,
+    PRIMARY KEY (graft_id, seq)
+) STRICT, WITHOUT ROWID;
+""",
+    """
+-- Graft metadata schema, version 2: the layer cache and build trust.
+--
+-- Never edit this file once released: add a new migration instead. See
+-- docs/on-disk-format.md and ADR 0004.
+
+-- Layers present in the layer cache ($$GRAFT_HOME/roots/<id>/layers/<key>/).
+CREATE TABLE layers (
+    layer_key TEXT    PRIMARY KEY CHECK (length(layer_key) = 64),
+    path      BLOB    NOT NULL,
+    build     TEXT    NOT NULL,
+    built_at  INTEGER NOT NULL
+) STRICT;
+
+-- Which grafts use which layers. Pruning a graft deletes its rows; a layer
+-- with rows here cannot be deleted (no cascade on layer_key).
+CREATE TABLE layer_refs (
+    graft_id  TEXT NOT NULL REFERENCES grafts (graft_id) ON DELETE CASCADE,
+    layer_key TEXT NOT NULL REFERENCES layers (layer_key),
+    PRIMARY KEY (graft_id, layer_key)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX layer_refs_by_layer ON layer_refs (layer_key);
+
+-- Layer commands the user approved with `graft trust`.
+CREATE TABLE trusted_commands (
+    command_hash TEXT    PRIMARY KEY CHECK (length(command_hash) = 64),
+    description  TEXT    NOT NULL,
+    trusted_at   INTEGER NOT NULL
+) STRICT;
+""",
+    """
+-- Graft metadata schema, version 3: per-graft filesystem backend.
+--
+-- Never edit this file once released: add a new migration instead. See
+-- docs/on-disk-format.md and ADR 0006.
+
+-- Which backend materialises the graft. Grafts created before this
+-- migration are reflink grafts.
+ALTER TABLE grafts ADD COLUMN backend TEXT NOT NULL DEFAULT 'reflink'
+    CHECK (backend IN ('reflink', 'fuse'));
+""",
+    """
+-- Graft metadata schema, version 4: the delta store and op log.
+--
+-- Never edit this file once released: add a new migration instead. See
+-- docs/on-disk-format.md and ADR 0008.
+
+-- Op log columns for what the delta needs to be replayed exactly.
+ALTER TABLE op_log ADD COLUMN mode INTEGER;
+ALTER TABLE op_log ADD COLUMN mtime INTEGER;
+ALTER TABLE op_log ADD COLUMN target BLOB;
+
+-- Each graft's delta: what overrides its lower tree, one row per path.
+CREATE TABLE delta (
+    graft_id TEXT    NOT NULL REFERENCES grafts (graft_id) ON DELETE CASCADE,
+    path     BLOB    NOT NULL,
+    kind     TEXT    NOT NULL CHECK (kind IN ('file', 'symlink', 'dir', 'tombstone')),
+    blob     TEXT    CHECK (blob IS NULL OR length(blob) = 64),
+    lower    BLOB,
+    target   BLOB,
+    mode     INTEGER,
+    mtime    INTEGER,
+    opaque   INTEGER NOT NULL DEFAULT 0 CHECK (opaque IN (0, 1)),
+    PRIMARY KEY (graft_id, path),
+    CHECK (kind <> 'file' OR (blob IS NULL) <> (lower IS NULL))
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX delta_by_blob ON delta (blob) WHERE blob IS NOT NULL;
+
+-- Files open for writing whose contents are not journaled yet. graftd
+-- finalises them after a crash.
+CREATE TABLE staged (
+    graft_id TEXT    NOT NULL REFERENCES grafts (graft_id) ON DELETE CASCADE,
+    id       INTEGER NOT NULL,
+    path     BLOB    NOT NULL,
+    mode     INTEGER NOT NULL,
+    PRIMARY KEY (graft_id, id)
+) STRICT, WITHOUT ROWID;
+""",
+    """
+-- Graft metadata schema, version 5: NFS-backed virtual grafts (macOS).
+--
+-- Never edit this file once released: add a new migration instead. See
+-- docs/on-disk-format.md and ADR 0009.
+--
+-- SQLite cannot change a CHECK constraint in place, so grafts is rebuilt
+-- (SQLite's documented procedure; migrations run with foreign keys off and
+-- are checked before commit, so child rows are kept).
+
+CREATE TABLE grafts_v5 (
+    graft_id    TEXT    PRIMARY KEY CHECK (length(graft_id) = 32),
+    name        TEXT    NOT NULL CHECK (length(name) BETWEEN 1 AND 40),
+    base_commit TEXT    NOT NULL CHECK (length(base_commit) IN (40, 64)),
+    state       TEXT    NOT NULL
+                CHECK (state IN ('created', 'live', 'integrated', 'pruned')),
+    created_at  INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL,
+    backend     TEXT    NOT NULL DEFAULT 'reflink'
+                CHECK (backend IN ('reflink', 'fuse', 'nfs'))
+) STRICT;
+
+INSERT INTO grafts_v5 (graft_id, name, base_commit, state, created_at, updated_at, backend)
+    SELECT graft_id, name, base_commit, state, created_at, updated_at, backend FROM grafts;
+
+DROP TABLE grafts;
+ALTER TABLE grafts_v5 RENAME TO grafts;
+
+CREATE UNIQUE INDEX grafts_name_unique ON grafts (name) WHERE state <> 'pruned';
+""",
+    """
+-- Graft metadata schema, version 6: Bud and Ring.
+--
+-- Never edit this file once released: add a new migration instead. See
+-- docs/on-disk-format.md and ADR 0013.
+
+-- The graft a bud was forked from. Not a foreign key: the source may be
+-- pruned while the bud lives.
+ALTER TABLE grafts ADD COLUMN budded_from TEXT CHECK (budded_from IS NULL OR length(budded_from) = 32);
+
+-- For `rewind` ops: the sequence number whose state the graft returned to.
+ALTER TABLE op_log ADD COLUMN to_seq INTEGER CHECK (to_seq IS NULL OR to_seq >= 0);
+
+-- Named checkpoints of a graft's delta.
+CREATE TABLE rings (
+    graft_id   TEXT    NOT NULL REFERENCES grafts (graft_id) ON DELETE CASCADE,
+    label      TEXT    NOT NULL CHECK (length(label) BETWEEN 1 AND 40),
+    seq        INTEGER NOT NULL CHECK (seq >= 0),
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (graft_id, label)
+) STRICT, WITHOUT ROWID;
+
+-- Each ring's copy of the delta, with the same columns as `delta`.
+CREATE TABLE ring_delta (
+    graft_id TEXT    NOT NULL,
+    label    TEXT    NOT NULL,
+    path     BLOB    NOT NULL,
+    kind     TEXT    NOT NULL CHECK (kind IN ('file', 'symlink', 'dir', 'tombstone')),
+    blob     TEXT    CHECK (blob IS NULL OR length(blob) = 64),
+    lower    BLOB,
+    target   BLOB,
+    mode     INTEGER,
+    mtime    INTEGER,
+    opaque   INTEGER NOT NULL DEFAULT 0 CHECK (opaque IN (0, 1)),
+    PRIMARY KEY (graft_id, label, path),
+    FOREIGN KEY (graft_id, label) REFERENCES rings (graft_id, label) ON DELETE CASCADE,
+    CHECK (kind <> 'file' OR (blob IS NULL) <> (lower IS NULL))
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX ring_delta_by_blob ON ring_delta (blob) WHERE blob IS NOT NULL;
+""",
+    """
+-- Graft metadata schema, version 7: Blueprints.
+--
+-- Never edit this file once released: add a new migration instead. See
+-- docs/on-disk-format.md and ADR 0015.
+
+-- The blueprint a graft was created with, if any.
+ALTER TABLE grafts ADD COLUMN blueprint TEXT CHECK (blueprint IS NULL OR length(blueprint) BETWEEN 1 AND 40);
+
+-- What a graft's blueprint provisioned, so prune can release it. A row is
+-- written before the resource is created.
+CREATE TABLE graft_resources (
+    graft_id TEXT NOT NULL REFERENCES grafts (graft_id) ON DELETE CASCADE,
+    kind     TEXT NOT NULL
+             CHECK (kind IN ('port', 'postgres-database', 'docker-volume', 'docker-network')),
+    name     TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 40),
+    value    TEXT NOT NULL CHECK (length(value) BETWEEN 1 AND 128),
+    PRIMARY KEY (graft_id, kind, name)
+) STRICT, WITHOUT ROWID;
+
+-- A port, database or Docker name belongs to one graft of the Root.
+CREATE UNIQUE INDEX graft_resources_value_unique ON graft_resources (kind, value);
+""",
+    """
+-- Graft metadata schema, version 8: Radar.
+--
+-- Never edit this file once released: add a new migration instead. See
+-- docs/on-disk-format.md and ADR 0016.
+
+-- Results of Radar's speculative test runs, by a fingerprint of the
+-- changes tested and the command, so an unchanged check is not re-run.
+CREATE TABLE radar_checks (
+    fingerprint TEXT    PRIMARY KEY CHECK (length(fingerprint) = 64),
+    outcome     TEXT    NOT NULL
+                CHECK (outcome IN ('pass', 'fail', 'conflict', 'timeout', 'error')),
+    output      TEXT    NOT NULL,
+    checked_at  INTEGER NOT NULL
+) STRICT;
+""",
+    """
+-- Graft metadata schema, version 9: the Integrate queue.
+--
+-- Never edit this file once released: add a new migration instead. See
+-- docs/on-disk-format.md and ADR 0017.
+
+-- One row per `graft integrate` request, in queue order. Rows outlive
+-- their graft (no foreign key), so `graft queue` keeps the history.
+CREATE TABLE integrations (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    graft_id    TEXT    NOT NULL CHECK (length(graft_id) = 32),
+    graft_name  TEXT    NOT NULL CHECK (length(graft_name) BETWEEN 1 AND 40),
+    target      TEXT    NOT NULL CHECK (length(target) BETWEEN 1 AND 255),
+    message     TEXT,
+    dry_run     INTEGER NOT NULL DEFAULT 0 CHECK (dry_run IN (0, 1)),
+    state       TEXT    NOT NULL
+                CHECK (state IN ('queued', 'running', 'conflict', 'failed', 'landed', 'checked')),
+    commit_id   TEXT    CHECK (commit_id IS NULL OR length(commit_id) IN (40, 64)),
+    output      TEXT    NOT NULL DEFAULT '',
+    enqueued_at INTEGER NOT NULL,
+    updated_at  INTEGER NOT NULL
+) STRICT;
+
+CREATE INDEX integrations_by_state ON integrations (state, id);
+""",
+    """
+-- Graft metadata schema, version 10: Scheduler claims.
+--
+-- Never edit this file once released: add a new migration instead. See
+-- docs/on-disk-format.md and ADR 0018.
+
+-- Soft claims: a graft's right to change a file, or one symbol in it.
+CREATE TABLE claims (
+    graft_id   TEXT    NOT NULL REFERENCES grafts (graft_id) ON DELETE CASCADE,
+    path       TEXT    NOT NULL CHECK (length(path) BETWEEN 1 AND 4096),
+    -- '' claims the whole file.
+    symbol     TEXT    NOT NULL DEFAULT '',
+    -- The plan (a hash of Root's HEAD and the task) and position that
+    -- created the claim, if a plan did.
+    plan       TEXT,
+    plan_order INTEGER CHECK (plan_order IS NULL OR plan_order >= 0),
+    PRIMARY KEY (graft_id, path, symbol)
+) STRICT, WITHOUT ROWID;
+
+CREATE INDEX claims_by_path ON claims (path);
+
+-- Refused writes, so the writer can find out why.
+CREATE TABLE admissions (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    graft_name TEXT    NOT NULL,
+    path       TEXT    NOT NULL,
+    verdict    TEXT    NOT NULL,
+    at         INTEGER NOT NULL
+) STRICT;
+""",
+    """
+-- Graft metadata schema, version 11: adopted working trees.
+--
+-- Never edit this file once released: add a new migration instead. See
+-- docs/on-disk-format.md and ADR 0051.
+
+-- An adopted graft's working tree, which `graft adopt` registered where it
+-- already was, instead of under $$GRAFT_HOME/roots/<id>/mounts/. NULL for a
+-- graft whose working tree graft created. BLOB, like roots.path, so any
+-- path the filesystem accepts round-trips.
+ALTER TABLE grafts ADD COLUMN workdir BLOB
+    CHECK (workdir IS NULL OR length(workdir) BETWEEN 1 AND 4096);
+""",
+    """
+-- Graft metadata schema, version 12: the ref each graft was based on.
+--
+-- Never edit this file once released: add a new migration instead. See
+-- docs/on-disk-format.md and ADR 0073.
+
+-- What `graft new` was told to base the graft on, as written: the branch
+-- Root's HEAD was on, the `--from` ref, or `[new] from` in config.toml
+-- (ADR 0073). NULL for grafts recorded before this version, and for a graft
+-- whose base a rebase moved, since the ref no longer names its base.
+ALTER TABLE grafts ADD COLUMN base_ref TEXT
+    CHECK (base_ref IS NULL OR length(base_ref) BETWEEN 1 AND 255);
+""",
+    """
+-- Graft metadata schema, version 13: ref grafts (ADR 0081).
+--
+-- Never edit this file once released: add a new migration instead. See
+-- docs/on-disk-format.md and ADR 0081.
+
+-- What a workspace exists for: an agent's own work ('graft'), or a
+-- read-only view of one resolved revision ('ref'). A ref graft holds no
+-- delta, claims nothing, and never counts as a live graft.
+ALTER TABLE grafts ADD COLUMN kind TEXT NOT NULL DEFAULT 'graft'
+    CHECK (kind IN ('graft', 'ref'));
+
+-- The revision a ref graft serves, as it was typed (`origin/main`, a tag, a
+-- sha). Informative: the identity of a ref graft is its base_commit, and
+-- the graft re-resolves the name on the next `graft ref`. NULL for a graft.
+ALTER TABLE grafts ADD COLUMN ref TEXT
+    CHECK (ref IS NULL OR length(ref) BETWEEN 1 AND 1024);
+
+-- Git-ignored directories of Root's working tree that a ref graft serves
+-- read-only (the `--clone-ignored` of `graft ref`): their repository-
+-- relative paths, in order, NUL-separated in one BLOB like roots.path, so
+-- any path the filesystem accepts round-trips. NULL when there are none.
+ALTER TABLE grafts ADD COLUMN overlays BLOB
+    CHECK (overlays IS NULL OR length(overlays) BETWEEN 1 AND 65536);
+""",
+    """
+-- Graft metadata schema, version 14: claim scope (ADR 0090).
+--
+-- Never edit this file once released: add a new migration instead. See
+-- docs/on-disk-format.md and ADR 0090.
+
+-- What one claim reaches: 'file' covers the path (or one symbol in it) and
+-- nothing else; 'prefix' covers every file at or under the path, including
+-- files created after the claim was made. Every claim recorded before this
+-- column existed meant exactly one file, which is the default.
+ALTER TABLE claims ADD COLUMN scope TEXT NOT NULL DEFAULT 'file'
+    CHECK (scope IN ('file', 'prefix'));
+""",
+]
+
+pub const SCHEMA_VERSION: u32 = 14
