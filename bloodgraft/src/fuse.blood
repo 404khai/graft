@@ -3115,8 +3115,14 @@ pub fn cmd_fuse(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdi
         }
         let gdir = fuse_graft_dir(root.clone(), g.clone())
         let blobs = path_join(root.dir.clone(), "blobs")
-        let layers = parse_layers(args.clone())
-        let view = match writable_view(root.dir.clone(), root.db_path.clone(), blobs, g.id.clone(), g.name.clone(), gdir, root.repo.clone(), g.base_commit.clone(), layers) {
+        let view_res = if g.kind == "ref" {
+            let layers = fuse_layers_from_db(root.clone(), g.id.clone())
+            read_only_view(root.dir.clone(), root.db_path.clone(), blobs, g.id.clone(), g.name.clone(), gdir, root.repo.clone(), g.base_commit.clone(), layers)
+        } else {
+            let layers = parse_layers(args.clone())
+            writable_view(root.dir.clone(), root.db_path.clone(), blobs, g.id.clone(), g.name.clone(), gdir, root.repo.clone(), g.base_commit.clone(), layers)
+        }
+        let view = match view_res {
             .Ok(v) => v,
             .Err(e) => return fail_code("failed", "cannot build the view (errno ${e.code})"),
         }

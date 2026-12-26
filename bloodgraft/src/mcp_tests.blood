@@ -90,14 +90,8 @@ test "mcp rejects unknown tools and arguments" {
 }
 
 test "mcp unavailable commands name what is not ported yet" {
-    match unavailable_reason("graft_ref") {
-        .Some(r) => assert r.contains("daemon mount"),
-        .None => assert false,
-    }
-    match unavailable_reason("graft_compare") {
-        .Some(r) => assert r.contains("daemon mount"),
-        .None => assert false,
-    }
+    assert unavailable_reason("graft_ref") is .None
+    assert unavailable_reason("graft_compare") is .None
     assert unavailable_reason("graft_plan") is .None
     assert unavailable_reason("graft_ports") is .None
     assert unavailable_reason("graft_new") is .None

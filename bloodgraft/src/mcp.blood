@@ -317,9 +317,6 @@ fn json_after_subcommand(name: str) -> bool {
 
 // Is this command not yet ported in bloodgraft? Returns the refusal reason.
 pub fn unavailable_reason(name: str) -> Option<str> {
-    if name == "graft_ref" || name == "graft_compare" {
-        return .Some("$name is not yet available in bloodgraft: ref graft records and the compare command are not wired to the daemon mount yet".clone())
-    }
     Option.None
 }
 
@@ -1277,7 +1274,7 @@ fn resource_templates_json() -> str {
     "{\"resourceTemplates\":[{\"uriTemplate\":\"graft://radar/{graft}\",\"name\":\"radar-graft\",\"description\":\"Radar's overlaps involving one graft, as JSON. Subscribe to be told when they change.\",\"mimeType\":\"application/json\"}]}"
 }
 
-pub fn handle_line(line: str, cwd: str, seq: u64) -> Option<str> needs { std.sys.Process } {
+pub fn handle_line(line: str, cwd: str, seq: u64) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env } {
     let bytes = std.bytes.of_str(line)
     let root = std.json.Cursor.new(bytes.view_of())
     let rk: Option<std.json.Kind> = try { Option.Some(root.kind()?) } catch { _ => Option.None }
@@ -1360,6 +1357,9 @@ pub fn handle_line(line: str, cwd: str, seq: u64) -> Option<str> needs { std.sys
         }
         if !radar_uri_ok(uri.clone()) {
             return Option.Some(json_rpc_error(id_raw, -32002, "no resource $uri".clone()))
+        }
+        if method == "resources/subscribe" {
+            let _w = start_radar_watch(cwd.clone(), uri.clone())
         }
         return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}")
     }

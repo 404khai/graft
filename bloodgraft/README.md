@@ -391,3 +391,28 @@ absence of a byte-path API in `std.sys.Fs` (UTF-8 paths only so far).
 ## Running as a seam
 
 - NFSv3 virtual graft over loopback: `graft new <name> --backend nfs`, `graft nfs <name>`, `graft nfs-unmount <name>`; shared files touched: `src/main.blood` (dispatch and std.sys needs) and `src/cli.blood` (backend nfs and delta in status/prune).
+
+### Virtual mount: `new --backend fuse`, `ref`, `compare`, `radar --watch` (branch `bloodgraft-virtual`)
+
+`graft new <name> --backend fuse` now records the graft, pins its base and
+asks graftd to mount it (the same daemon `mount` RPC the CLI daemon path
+uses); `graft new --backend reflink` is unchanged. `graft ref [REV]` creates
+a read-only ref graft keyed by the resolved commit (`kind=ref`, `ref=<rev>`),
+pins it, applies any `graft.toml` layers from the shared cache and mounts it
+through graftd; the FUSE server serves it with a read-only view (writes fail
+EROFS) and prints the path on one line, with notes on stderr, matching Rust
+0.5.0 (`parity_virtual.sh`: text, ref JSON and compare JSON match; `new
+--json` matches on every key this seam owns, while Blood's new JSON still
+omits `default_branch`). `graft compare <name> [--against REF] -- <command>`
+runs the command confined (Landlock / Seatbelt) in the graft and in a
+disposable writable copy of the ref graft, normalises timings, paths,
+hex addresses, dates and test line numbers, and reports
+`both_pass`/`pre_existing`/`yours`/`fixed`/`different` with the same text,
+JSON and exit status as Rust. `graft radar --watch [--interval SECS] [--json]`
+prints overlaps as they appear (`+`) and go (`-`); `graft mcp` wires
+`graft_ref` and `graft_compare`, and `resources/subscribe` starts a detached
+watcher that emits `notifications/resources/updated` when the radar overlaps
+change. Benchmarks (medians of 5 runs, `results/virtual.csv`): new --backend
+fuse Rust 0.0183 s / Blood 0.0294 s, ref create Rust 0.0052 s / Blood
+0.0088 s, ref reuse Rust 0.0051 s / Blood 0.0085 s, compare Rust 0.0333 s /
+Blood 0.0414 s.
