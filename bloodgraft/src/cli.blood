@@ -201,7 +201,8 @@ pub fn changes_for(root: RootInfo, g: GraftRecord) -> Vec<GraftChange> needs { s
     let base_tree = commit_tree_db(dbj, g.base_commit.clone()) ?? return Vec.new()
     let base_files = flatten_tree_db(dbj, base_tree)
     let wd = graft_dir_static(root, g.clone())
-    let work_files = walk_worktree(wd)
+    let work_files = walk_worktree(wd.clone())
+    let excludes = exclude_patterns(wd.clone())
     let base_map: Map<str, str> = Map.new()
     for f in base_files {
         base_map.insert(f.path.clone(), f.sha.clone())
@@ -209,6 +210,7 @@ pub fn changes_for(root: RootInfo, g: GraftRecord) -> Vec<GraftChange> needs { s
     let out: Vec<GraftChange> = Vec.new()
     let seen: Set<str> = Set.new()
     for w in work_files {
+        if ignored_by_excludes(w.path.clone(), excludes.clone()) { continue }
         seen.insert(w.path.clone())
         match base_map.lookup(w.path.clone()) {
             .None => out.push(GraftChange { path: w.path.clone(), kind: "A".clone() }),
@@ -427,7 +429,7 @@ pub fn cmd_forget(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.St
     0
 }
 
-pub fn cmd_new(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, RawFs, std.sys.Random } {
+pub fn cmd_new(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, RawFs, std.sys.Random, std.sys.Process } {
     let pos = positionals(args.clone(), ["--root", "--from", "--backend", "--blueprint", "--clone-ignored"])
     if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft new <name>") }
     let name = pos[0].clone()
@@ -485,6 +487,32 @@ pub fn cmd_new(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
         db.close()
         return fail_code("backend_unsupported", "the $backend backend is not available in bloodgraft yet")
     }
+    let verbose = flag_present(args.clone(), "--verbose")
+    let from_for_trust = flag_value(args.clone(), "--from")
+    let bp_res = load_blueprint_at(repo.clone(), base_commit.clone())
+    if bp_res.is_err() {
+        let msg = match bp_res { .Err(e) => e, .Ok(_) => "invalid graft.toml".clone() }
+        db.close()
+        return fail_code("failed", msg)
+    }
+    let bp_opt: Option<Blueprint> = match bp_res { .Ok(v) => v, .Err(_) => Option.None }
+    let bp_shell: Option<str> = match bp_opt {
+        .Some(b) => b.shell.clone(),
+        .None => Option.None,
+    }
+    let planned: Vec<PlannedLayer> = match bp_opt {
+        .Some(bp) => if bp.layers.len() > 0 {
+            let cache0 = layer_cache(root.dir.clone())
+            match plan_layers(repo.clone(), mut db, cache0, base_commit.clone(), bp.clone(), from_for_trust.clone(), root.dir.clone()) {
+                .Ok(v) => v,
+                .Err(f) => {
+                    db.close()
+                    return fail_code(f.code, f.message)
+                },
+            }
+        } else { Vec.new() },
+        .None => Vec.new(),
+    }
     let id = random_id() ?? {
         db.close()
         return fail_code("failed", "cannot read OS randomness")
@@ -525,14 +553,31 @@ pub fn cmd_new(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
         db.close()
         return fail_code("failed", "cannot move $tmp into place")
     } }
+    // build and share the layers declared at the base commit
+    let applied: Vec<AppliedLayer> = if planned.len() > 0 {
+        let cache1 = layer_cache(root.dir.clone())
+        match apply_layers(mut db, mut cache1, planned.clone(), mount.clone(), root.dir.clone(), name.clone(), id.clone(), verbose, bp_shell.clone()) {
+            .Ok(v) => v,
+            .Err(f) => {
+                std.sys.Fs.remove_tree(mount.clone()) catch { _ => () }
+                keep_ok(delete_graft_row(mut db, id.clone()))
+                db.close()
+                return fail_code(f.code, f.message)
+            },
+        }
+    } else { Vec.new() }
     // pin ref in Root
     write_pin_ref(repo.clone(), id.clone(), base_commit.clone())
     keep_ok(set_graft_state(mut db, id.clone(), "live", now_ms()))
-    // layer_refs none (layers not implemented yet)
     db.close()
     let out = "Created graft $name at $mount (base ${short_sha(base_commit.clone())})\n"
     out.push("  ${stats.cloned} files reflinked, ${stats.copied} copied, ${stats.written} written from git objects\n")
     out.push("  working tree: ${work.len()} files, ${size_human(stats.bytes)}\n")
+    for a in applied.clone() {
+        let how = if a.built { "built" } else { "reused" }
+        let k12 = if a.key.len() > 12 { a.key[0..12].clone() } else { a.key.clone() }
+        out.push("  layer ${a.path}: $how ($k12)\n")
+    }
     std.sys.Stdio.write_out(out) catch { _ => return 1 }
     if stats.fallback is .Some(reason) {
         if ctx.config.copy_warning != "never" {
@@ -541,7 +586,15 @@ pub fn cmd_new(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
         }
     }
     if flag_present(args.clone(), "--json") {
-        let json = "{\"name\":\"$name\",\"path\":\"$mount\",\"base\":\"$base_commit\",\"backend\":\"$backend\"}"
+        let lj = ""
+        let first = true
+        for a in applied.clone() {
+            if !first { lj.push(",") }
+            first = false
+            let how = if a.built { "built" } else { "reused" }
+            lj.push("{\"path\":\"${a.path}\",\"status\":\"$how\",\"key\":\"${a.key}\"}")
+        }
+        let json = "{\"name\":\"$name\",\"path\":\"$mount\",\"base\":\"$base_commit\",\"backend\":\"$backend\",\"layers\":[$lj]}"
         std.sys.Stdio.write_out("$json\n") catch { _ => return 1 }
     }
     0

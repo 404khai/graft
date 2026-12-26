@@ -55,5 +55,7 @@ fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
         return fail_code("backend_unsupported", "bud, ring and rewind need a virtual graft (reflink grafts hold no delta); the fuse/nfs backends are not ported yet")
     }
     if cmd == "radar" { return cmd_radar(ctx, rest) }
+    if cmd == "trust" { return cmd_trust(ctx, rest) }
+    if cmd == "gc" { return cmd_gc(ctx, rest) }
     return fail_code("invalid_arguments", "unknown command \"$cmd\"")
 }

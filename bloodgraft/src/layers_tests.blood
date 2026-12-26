@@ -1,0 +1,73 @@
+namespace bloodgraft
+
+test "layer key is stable and sensitive to every input" {
+    let f1: Vec<KeyFile> = Vec.new()
+    f1.push(KeyFile { path: "deps.lock".clone(), data: bytes_to_vec(std.bytes.of_str("v1\n").view_of()) })
+    let f2: Vec<KeyFile> = Vec.new()
+    f2.push(KeyFile { path: "deps.lock".clone(), data: bytes_to_vec(std.bytes.of_str("v2\n").view_of()) })
+    let k1 = layer_key("deps".clone(), "build".clone(), Option.Some("tc".clone()), Vec.new(), f1.clone())
+    let k2 = layer_key("deps".clone(), "build".clone(), Option.Some("tc".clone()), Vec.new(), f1.clone())
+    let k3 = layer_key("deps".clone(), "build".clone(), Option.Some("tc".clone()), Vec.new(), f2.clone())
+    assert k1 == k2
+    assert k1 != k3
+    assert k1.len() == 64
+}
+
+test "graft.toml layer parsing validates paths and overlaps" {
+    let bad = "[[layer]]\npath = \"../escape\"\ninputs = [\"a\"]\nbuild = \"b\"\n"
+    match parse_graft_toml(bad.clone(), "graft.toml") {
+        .Err(e) => assert e == "graft.toml:2:8: layer path must not contain . or .. components",
+        .Ok(_) => assert false,
+    }
+    let overlap = "[[layer]]\npath = \"a\"\ninputs = [\"x\"]\nbuild = \"b\"\n\n[[layer]]\npath = \"a/b\"\ninputs = [\"y\"]\nbuild = \"b\"\n"
+    match parse_graft_toml(overlap.clone(), "graft.toml") {
+        .Err(e) => assert e.contains("overlaps layer a"),
+        .Ok(_) => assert false,
+    }
+    let good = "[[layer]]\npath = \"deps\"\ninputs = [\"deps.lock\"]\nbuild = \"mkdir deps\"\n"
+    match parse_graft_toml(good.clone(), "graft.toml") {
+        .Ok(bp) => {
+            assert bp.layers.len() == 1
+            assert bp.layers[0].path == "deps"
+            assert bp.layers[0].inputs.len() == 1
+        },
+        .Err(e) => { dbg(e); assert false },
+    }
+}
+
+test "layer lock is refused in-process and by the OS lock" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = "/tmp/bg-layers-lock-${std.os.current_pid()}"
+        std.sys.Fs.remove_tree(base.clone()) catch { _ => () }
+        let cache = layer_cache(base.clone())
+        let key = "0000000000000000000000000000000000000000000000000000000000000001".clone()
+        let hold = match layer_try_lock(mut cache, key.clone()) {
+            .Some(h) => h,
+            .None => { assert false; return },
+        }
+        // A fresh cache value (no registry) still cannot take the OS lock.
+        let cache2 = layer_cache(base.clone())
+        let c2 = cache2.clone()
+        match layer_try_lock(mut c2, key.clone()) {
+            .Some(_) => assert false,
+            .None => assert true,
+        }
+        // The registry refuses a second acquisition in this process even if
+        // the lock file is removed and recreated (ADR 0092).
+        let lockpath = path_join(cache.dir.clone(), "$key.lock")
+        std.sys.Fs.remove(lockpath.clone()) catch { _ => () }
+        std.sys.Fs.write(lockpath.clone(), Vec.new()) catch { _ => () }
+        match layer_try_lock(mut cache, key.clone()) {
+            .Some(_) => assert false,
+            .None => assert true,
+        }
+        layer_unlock(mut cache, hold)
+        let cache3 = layer_cache(base.clone())
+        let c3 = cache3.clone()
+        match layer_try_lock(mut c3, key.clone()) {
+            .Some(h2) => layer_unlock(mut c3, h2),
+            .None => assert false,
+        }
+        std.sys.Fs.remove_tree(base) catch { _ => () }
+    }
+}
