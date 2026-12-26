@@ -963,7 +963,7 @@ pub fn cmd_prune(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
         }
     }
     remove_pin_ref(root.repo.clone(), g.id.clone())
-    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let db = open_store_retry(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
     let _m = set_graft_state(mut db, g.id.clone(), "pruned", now_ms())
     let _d = delete_graft_row(mut db, g.id.clone())
     db.close()
@@ -1008,6 +1008,20 @@ pub fn open_store(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs } {
         .Ok(db) => .Some(db),
         .Err(_) => .None,
     }
+}
+
+pub fn open_store_retry(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } {
+    let i: u64 = 0
+    while i < 40 {
+        match open_store(path.clone()) {
+            .Some(d) => return .Some(d),
+            .None => {
+                std.sys.Clock.sleep(std.time.millis(10))
+                i += 1
+            },
+        }
+    }
+    .None
 }
 
 pub fn keep_ok(r: Result<(), str>) -> () {
