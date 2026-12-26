@@ -1,6 +1,6 @@
 namespace bloodgraft
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.sys.FsSys } {
     let all = std.os.args()
     if all.len() == 0 { return usage() }
     let cmd = all[0].clone()
@@ -18,7 +18,7 @@ fn usage() -> u8 needs { std.sys.Stdio } {
     0
 }
 
-fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, RawFs } {
+fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, RawFs, std.sys.FsSys } {
     let rest: Vec<str> = Vec.new()
     let i: u64 = 1
     while i < all.len() {
@@ -55,5 +55,6 @@ fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
         return fail_code("backend_unsupported", "bud, ring and rewind need a virtual graft (reflink grafts hold no delta); the fuse/nfs backends are not ported yet")
     }
     if cmd == "radar" { return cmd_radar(ctx, rest) }
+    if cmd == "mcp" { return cmd_mcp(ctx, rest) }
     return fail_code("invalid_arguments", "unknown command \"$cmd\"")
 }
