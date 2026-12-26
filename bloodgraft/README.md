@@ -6,11 +6,13 @@ verified against the Rust binary, the benchmarks, and what is still missing.
 
 Branch `bloodgraft`, off `main` at graft **0.5.0**. Never merged, no PR.
 
+Final head: `bloodgraft` at `507a9c3` (all seams merged; this README pass is docs-only on top).
+
 | | |
 | --- | --- |
 | Blood toolchain | 0.0.23 (`~/.blood/bin/blood`) |
 | On-disk format | 26 / schema v14 (same SQLite migrations, same git layout) |
-| Parity verdict | **Partial — see the tables below.** Core CLI works end to end and cross-reads Rust state, but much of the 0.5.0 surface is not yet ported. |
+| Parity verdict | **47/47 parity steps pass, 0 gap, 0 fail** (three consecutive runs on `507a9c3`); `blood test` 79/79; MCP 36/36 tools; `parity_virtual.sh` 7/7; `conformance.sh` 12/12; `crash.sh` 4/4; `sched_parity.sh` 10/10. Honest limits and benchmark losses are listed under "What is left". |
 
 Everything below is reproducible: `bloodgraft/parity.sh` (behaviour vs the
 Rust binary), `bloodgraft/bench_cli.sh` (CLI medians), `bloodgraft/measure.sh`
@@ -382,8 +384,11 @@ leftover files. Latest run: **47 steps, 47 pass, 0 gap, 0 fail** (parity-homes
 seam: prune now retires a graft's tree to `mounts/.trash-<id>` and deletes it
 from a detached `__empty-trash`, as ADR 0028 specifies, and the harness waits
 for that background delete to settle before snapshotting `$GRAFT_HOME`).
-`parity_virtual.sh` 7/7. The prune `open_store` retry was added so a prune right
-after a FUSE unmount no longer races on SQLite busy.
+`parity_virtual.sh` 7/7; the final5 seam closed the last five home-sidecar
+steps (eager ref git dir, compare cleanup, ref listing, private graft-dir prune,
+full `stats --json` ops fields) and three consecutive runs on `507a9c3` report
+47/47. The prune `open_store` retry was added so a prune right after a FUSE
+unmount no longer races on SQLite busy.
 
 | result | verbs |
 | --- | --- |
@@ -428,23 +433,35 @@ export GRAFT_HOME=/tmp/demo-home
 echo "pub fn b() -> u8 { 2 }" >> "$(bloodgraft path auth)/src/lib.rs"
 ```
 
-## What is left, in dependency order
+## What is left (honest open list)
 
-1. `graft-fs` FUSE backend on Linux; NFSv3 journaling/crash-consistency
-   under a real macOS client; `bud` / `ring` / `rewind` against the delta.
-3. `graft-sched`: dependency graph, `plan`, `claim`/`claims`, admissions.
-4. `graft-cli` remaining verbs and full JSON shapes (`ls --disk`,
-   `root.second_roots`, `status` split counts).
-5. `graft-integrate` remaining gaps: `gh pr create`, radar overlap warnings, staging ctime sweep, `reopen`.
-6. `graft-daemon`: `graftd`, JSON-RPC over the Unix socket, `stats`, mount lifecycle.
-7. `graft-mcp`: the 9 tools that still refuse for unported commands (ports, ref, compare, bud, ring, rewind, import, reopen, plan), and radar subscription updates (radar has no `--watch`); full error codes per `docs/mcp.md`.
-8. crash files written by a panic hook (telemetry + doctor --report are in).
-9. `ref`/`compare`, `ports`, `materialize`/`import`, telemetry, `fsck`,
-    property tests (op-log replay) and the shared backend conformance suite.
+The CLI/MCP surface and the behavioural parity harness are green. What is
+still open or unverified:
 
-Nothing is blocked on Blood at the moment. The two places Blood forced a
-different design are the native scanner (instead of tree-sitter) and the
-absence of a byte-path API in `std.sys.Fs` (UTF-8 paths only so far).
+1. **macOS-only paths not exercised on this Linux host**: Seatbelt
+   confinement (`sandbox-exec`), `mount_nfs`, and the NFS JUKEBOX/AppleDouble
+   behaviour under a real macOS client. They are ported and build, but no run
+   on macOS is recorded here. NFS-on-Linux refusal messages are matched.
+2. **Known benchmark losses** (numbers are in the tables above):
+   tree-10k `new` 1.31 s vs 0.24, status 0.22 vs 0.11, diff 0.26 vs 0.05,
+   radar 0.43 vs 0.22, prune 0.39 vs 0.01; layers first/second `new`
+   0.14/0.12 vs 0.07/0.05; integrate tree-10k 5.12 vs 2.86 and tree-100k
+   29.51 vs 11.04; FUSE writes 53.1 vs 5.17, `new` 0.243 vs 0.035, reads
+   1.063 vs 0.907; NFS mount overhead 69 ms and lazy unmount 271 ms; sandbox
+   run 15.5 vs 10.1; materialize 4.0x slower; plan tree-10k 42.5 vs 14.5 ms;
+   import 1.53x slower; virtual `new --backend fuse` 29.4 vs 18.3 ms, ref
+   8.8 vs 5.2, compare 41.4 vs 33.3. Wins: doctor 3.41 vs 13.88 ms, status
+   1.32 vs 4.46, stats 1.32 vs 2.43, radar scan 9.2x/8.7x, plan radar-10k 7.2x,
+   rust-219 5.5x, NFS small `new` 17 vs 490 ms, ring 0.67 vs 0.86.
+3. **Test breadth is lower than Rust's**: 79 Blood tests plus the harnesses
+   above, not a 1:1 port of the Rust workspace unit/integration suite; some
+   JSON bodies remain subsets (materialize and integrate).
+4. **Smaller known gaps**: no panic hook writing crash files (crash files are
+   listed when present); non-UTF-8 paths are stored as UTF-8 text (no raw byte
+   path API in `std.sys.Fs`); the native Blood scanner replaces tree-sitter
+   (`pkg/tree_sitter` has no `.bstb` extractor); `graft integrate` does not call
+   `gh pr create`; `radar` has no `--watch` (the MCP watcher polls).
+5. Nothing is blocked on Blood at the moment.
 
 ## Running as a seam
 
