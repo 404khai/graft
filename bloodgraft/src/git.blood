@@ -421,10 +421,7 @@ fn read_object_raw(repo: Repo, sha: str) -> Option<GitObject> needs { std.sys.Fs
 fn apply_delta(base: [u8], delta: [u8]) -> Option<Vec<u8>> {
     let pos: u64 = 0
     let base_len = read_varint(delta, mut pos) ?? return .None
-    // advance pos by varint length
-    pos = skip_varint(delta, mut pos)
     let result_len = read_varint(delta, mut pos) ?? return .None
-    pos = skip_varint(delta, mut pos)
     if base_len != base.len() { return .None }
     let out: Vec<u8> = Vec.with_capacity<u8>(result_len)
     while pos < delta.len() {

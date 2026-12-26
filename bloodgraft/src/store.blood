@@ -261,10 +261,11 @@ pub struct ClaimRow {
     pub symbol: str,
     pub scope: str,
     pub plan: Option<str>,
+    pub plan_order: i64,
 }
 
 pub fn list_live_claims(mut db: bsqlite.Database) -> Result<Vec<(str, ClaimRow)>, str> needs { std.sys.Fs } {
-    let rs = try { db.query("SELECT c.graft_id, COALESCE(g.name, ''), c.path, c.symbol, c.scope, c.plan FROM claims c JOIN grafts g ON g.graft_id = c.graft_id WHERE g.state = 'live' ORDER BY c.path, g.name")? } catch { _ => return .Err("cannot list claims") }
+    let rs = try { db.query("SELECT c.graft_id, COALESCE(g.name, ''), c.path, c.symbol, c.scope, c.plan, c.plan_order FROM claims c JOIN grafts g ON g.graft_id = c.graft_id WHERE g.state = 'live' ORDER BY c.path, g.name")? } catch { _ => return .Err("cannot list claims") }
     let out: Vec<(str, ClaimRow)> = Vec.new()
     for i in 0..rs.len() {
         let gid = ((rs.cell(i, 0) ?? continue).as_str() ?? "").clone()
@@ -273,7 +274,8 @@ pub fn list_live_claims(mut db: bsqlite.Database) -> Result<Vec<(str, ClaimRow)>
         let symbol = ((rs.cell(i, 3) ?? continue).as_str() ?? "").clone()
         let scope = ((rs.cell(i, 4) ?? continue).as_str() ?? "file").clone()
         let plan = opt_str(rs.cell(i, 5))
-        out.push((name, ClaimRow { graft_id: gid, path: path, symbol: symbol, scope: scope, plan: plan }))
+        let plan_order: i64 = match rs.cell(i, 6) { .Some(c) => c.as_i64() ?? 0, .None => 0 }
+        out.push((name, ClaimRow { graft_id: gid, path: path, symbol: symbol, scope: scope, plan: plan, plan_order: plan_order }))
     }
     .Ok(out)
 }

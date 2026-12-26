@@ -1452,7 +1452,7 @@ pub fn cmd_claims_v2(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys
             let sym = c.1.symbol.clone()
             let sym_json = if sym.is_empty() { "null".clone() } else { cr_jstr(sym) }
             let plan_json = match c.1.plan {
-                .Some(p) => "{\"id\":${cr_jstr(p)},\"node\":1}".clone(),
+                .Some(p) => "{\"id\":${cr_jstr(p)},\"node\":${c.1.plan_order + 1}}".clone(),
                 .None => "null".clone(),
             }
             out.push("{\"graft\":${cr_jstr(c.0.clone())},\"path\":${cr_jstr(c.1.path.clone())},\"symbol\":$sym_json,\"scope\":${cr_jstr(c.1.scope.clone())},\"plan\":$plan_json}")
@@ -1476,7 +1476,7 @@ pub fn cmd_claims_v2(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys
             let what = if c.1.symbol.len() > 0 { "${c.1.path}::${c.1.symbol}".clone() }
                 else if c.1.scope == "prefix" { "${c.1.path}/  (every file under it)".clone() }
                 else { c.1.path.clone() }
-            let plan = match c.1.plan { .Some(p) => "  (plan $p, node 1)".clone(), .None => "".clone() }
+            let plan = match c.1.plan { .Some(p) => "  (plan $p, node ${c.1.plan_order + 1})".clone(), .None => "".clone() }
             out.push("${pad_right(c.0.clone(), 20)} $what$plan\n")
         }
     }

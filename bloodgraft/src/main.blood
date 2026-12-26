@@ -87,7 +87,7 @@ fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     if cmd == "compare" { return cmd_compare_mount(ctx, rest) }
     if cmd == "ports" { return cmd_ports(ctx, rest) }
     if cmd == "reopen" { return cmd_reopen(ctx, rest) }
-    if cmd == "plan" { return cmd_plan_v2(ctx, rest) }
+    if cmd == "plan" { return cmd_plan_sched(ctx, rest) }
     if cmd == "run" { return cmd_run_v2(ctx, rest) }
     return fail_code("invalid_arguments", "unknown command \"$cmd\"")
 }

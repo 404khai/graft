@@ -32,7 +32,7 @@ Blood as it stands (no such item yet).
 | 6 | graft-cli remaining verbs (`ref`, `compare`, `materialize`, `import`, `bud`, `ring`, `rewind`, `plan`, `claim`, `claims`, `ports`, `run`, `integrate`, `land`, `queue`, `rebase`, `reopen`, `trust`, `gc`, `daemon`, `mcp`, `stats`, `telemetry`, `fsck`, `env`, `blueprints`) | partial — cli-rest seam: `materialize` (--dir, -m/-F, --trailer, --no-graft-trailer, --author, --parent, --append, --push [REMOTE], --dry-run), `import` (--dir/--branch), `ring`/`rewind` for reflink grafts (git snapshots), `ports` (--free/--from), `env`, `claim`/`claims` (refused admissions), `fsck --quick/--json`, `telemetry` CLI face (status/on/off/show; `send` refuses, sender is another seam), `plan` for an empty code graph (exact on tree-10k), `reopen`, `bud` refusal; `ls`/`status`/`radar`/`trust`/`gc` JSON shapes closed to key-for-key parity; `ref`/`compare` wired and refuse clearly until the daemon/FUSE seam; `run` refuses until the sandbox seam (`graft shell`/`blueprints` are not CLI verbs in 0.5.0: `shell` is a graft.toml key, `blueprints` is the [blueprint] parser used by env) | `parity.sh` cli-rest section: 22/22 exit codes and 15/15 JSON key shapes match on tree-10k; tests seam harness: every verb in this seam passes except `run` (gap) | table below |
 | 7 | graft-radar: symbol scan (`rs`/`ts`/`tsx`/`py`/`go`) + overlaps | done for the scan/liblice slice (see REPORT.md, spike); `graft radar` CLI ported for path/symbol overlap with a simplified output (no hunks detail, no behaviour checks) | scan + overlaps outputs byte-identical to Rust; `radar` exit code + overlap set matched | table below + REPORT.md |
 | 8 | graft-fs virtual backends: FUSE (Linux), NFS (macOS), delta write path, op log | partial — Linux FUSE backend (`src/fuse.blood`, `src/fuse_helper.c`): /dev/fuse protocol server (`fuse new/mount/status/unmount/serve`), git-object + layer overlay reads, per-graft delta with fsync op-log journaling, `.git` materialisation, xattr refusal (ENOTSUP), EROFS, `graft_in_use`, lazy unmount, staged-write crash recovery. Virtual-mount seam: `graft new --backend fuse` (records, pins and mounts through graftd), `graft ref [REV]` (read-only ref graft keyed by its commit, cached layers, mounted), `graft compare` with the five verdicts, `graft radar --watch`. NFSv3 backend (`nfs.blood`, `nfs_view.blood`): XDR, MOUNT/portmap on TCP 127.0.0.1, 500 ms idle journal, `load_delta` on remount, background `.git` with JUKEBOX, AppleDouble refusal; `graft nfs`/`nfs-unmount`, `new --backend nfs`. NFS tested on Linux over the kernel client (real git commit inside the mount); macOS `mount_nfs` and JUKEBOX under a real macOS client NOT exercised | FUSE: 21/21 Blood tests incl. a real mount read/write/rename/unlink/statfs; NFS: 16 tests + `nfs_loopback_check.sh` | `results/fuse.csv`, `results/nfs.csv` (see loss below) |
-| 9 | graft-sched: plan/claims/admissions | todo (claims/admissions tables exist in schema v14) | — | — |
+| 9 | graft-sched: plan/claims/admissions | done — `sched.blood`: dependency graph (imports + symbol-use weights for rs/ts/tsx/py/go), Louvain + Leiden communities, seeds and unresolved spans, hub contract node and deps, node names, plan id, `plan --json`/text/`--apply`, plan claims (with `plan_order`); claims CLI prints the real node index; admissions stays the existing table (write refusal path is the FUSE/NFS backend) | `sched_parity.sh`: 10/10 (Rust vs Blood `plan --json` and text, `--apply` and claims on a multi-language fixture, a contract/hub deps fixture, radar-10k, tree-10k) | `plan --json` medians (5 runs, `results/sched.csv`): radar-10k 352 ms vs Rust 2.54 s; rust-219 10.8 ms vs 60.1 ms; tree-10k 42.5 ms vs 14.5 ms |
 | 10 | graft-sandbox: Landlock / Seatbelt | done for Linux: `graft run` with Landlock (5.13+, refuse when absent) and `graft __confine`; Seatbelt profile + `sandbox-exec` wrapper written for macOS but not exercised here (see below) | `parity_sandbox.sh`: same run confinement, exit codes and Landlock refusal text | `results/sandbox.csv` |
 | 11 | graft-blueprint: layers (`[[layer]]`, layer cache, trust) | done for layers — `[[layer]]` parsing/validation, content-keyed cache, build once and reuse, reflink-or-copy sharing, `.git/info/exclude`, `[shell] program`, `graft trust`, `graft gc` (never removes referenced layers); lock held by in-process registry + OS flock (ADR 0092) | layer key and 242-file layer tree byte-identical to Rust on the `rust` fixture; build-once/reuse, unsafe-path, tracked-path, failing-build and gc parity checked | table below |
 | 12 | graft-mcp: 36 tools + radar resources (ADR 0019/0088/0089) | done for the surface — stdio JSON-RPC server with the exact tools/list snapshot and `graft://radar` resources; all 36 tools run the Blood CLI (`ref` and `compare` unblocked by the virtual-mount seam); `mcp_escape` no longer crashes on a UTF-8 `→`; `resources/subscribe` emits `notifications/resources/updated` from a detached radar watcher | initialize/tools/list/resources and list/path/status/diff/init/new/prune match Rust on the same fixture; fsck, stats, claims, claim, queue, trust, gc, env, materialize, integrate, land, rebase, ports, ring, rewind, import, reopen, plan match on shape/code (materialize and integrate JSON bodies remain subsets) | `results/mcp.csv` (`mcp_bench.py`) |
@@ -128,6 +128,40 @@ Benchmark (`./bloodgraft/bench_sandbox.sh`, `results/sandbox.csv`, small
 fixture, `graft run <graft> -- true`, 15 runs): Rust median 10.14 ms
 (spread 39.3%) vs Blood median 15.52 ms (spread 60.0%) — Blood pays ~5 ms
 for the extra `env` wrapper around the confined helper.
+
+### Scheduler plan (branch `bloodgraft-sched`)
+
+`graft plan` now builds the same symbol graph as `crates/graft-sched`
+(`graph.rs`, `analyze.rs`, `community.rs`, `plan.rs`) from the Blood
+tokenizer/scanner instead of tree-sitter: per-language imports resolved to
+files (`mod`/`use`, relative Python and TypeScript specifiers, Go module
+packages), edge weight 1 + uses of the imported file's symbol leaves, Louvain
+modularity with Leiden connectivity refinement, hub detection (imported by >= 3
+files and >= 1/5 of connected files), contract node first, import and contract
+dependencies, topological order, the same `node_name` slugs and suffixes, the
+same blake3-derived plan id (`graft plan v1`), and the same `--json` shape and
+`unresolved` list. `--apply` creates ready grafts and records each claim with
+the plan id and node order (claims text/JSON now report the actual node).
+
+Also fixed while verifying plan on packed repos: `apply_delta` in `git.blood`
+advanced its position twice past the delta header varints (read_varint already
+updates `pos`), so any packed delta blob failed to read; every source file in a
+packed fixture was affected. With that fixed, `plan` reads packed trees at full
+parity. Note: like the radar scanner, the analyzer is a byte scanner, not
+tree-sitter, so a token that tree-sitter would not count inside an edge-case
+construct (JavaScript regex literals, f-strings with expressions) can differ;
+imports, identifiers in comments/strings and weights were byte-identical on the
+fixtures in `sched_parity.sh`.
+
+Parity: `./bloodgraft/sched_parity.sh` (10/10) on multi-language, contract/hub,
+radar-10k and tree-10k fixtures, including `--apply` and `claims` text.
+Benchmarks (medians of 5 runs, `results/sched.csv`): radar-10k `plan --json`
+352 ms vs Rust 2.54 s (7.2x), rust-219 10.8 ms vs 60.1 ms (5.5x), tree-10k
+(empty code graph) 42.5 ms vs 14.5 ms (Blood pays CLI start-up on an empty
+graph). Shared files touched: `src/main.blood` (plan dispatch line),
+`src/cli.blood` (`--quiet` for internal `new`), `src/store.blood` (claim
+`plan_order`), `src/cli_rest.blood` (claims node index from `plan_order`),
+`src/git.blood` (delta header position fix).
 
 ### Verified with the Rust binary (`./bloodgraft/parity.sh`)
 

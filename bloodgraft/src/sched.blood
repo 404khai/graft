@@ -1,0 +1,1850 @@
+namespace bloodgraft
+
+// The scheduler: file dependency graph, Louvain/Leiden communities, task
+// seeds, plan partitioning and `graft plan` (ADR 0018). Ported from
+// crates/graft-sched (graph.rs, analyze.rs, community.rs, plan.rs).
+
+pub enum SImport {
+    RustMod(str),
+    RustPath(Vec<str>),
+    Python { level: u64, module: Vec<str>, names: Vec<str> },
+    Ts(str),
+    Go(str),
+}
+
+pub struct SFacts {
+    pub imports: Vec<SImport>,
+    pub names: Map<str, u64>,
+}
+
+pub struct STok {
+    pub kind: u8,
+    pub text: str,
+}
+
+pub struct SSeed {
+    pub path: str,
+    pub symbol: Option<str>,
+}
+
+pub struct SGraph {
+    pub files: Vec<str>,
+    pub edges: Vec<(u64, u64, f64)>,
+    pub symbols: Vec<Vec<str>>,
+}
+
+pub struct SPlanNode {
+    pub index: u64,
+    pub name: str,
+    pub contract: bool,
+    pub claims: Vec<SSeed>,
+    pub deps: Vec<u64>,
+    pub level: u64,
+}
+
+pub struct SPlan {
+    pub nodes: Vec<SPlanNode>,
+    pub width: u64,
+}
+
+// ---- path helpers (Rust PathBuf component semantics) ----
+
+pub fn sched_parent(p: str) -> str {
+    let idx: i64 = -1
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == '/' { idx = i.to_i64() }
+        i += 1
+    }
+    if idx < 0 { "" } else { p[0..idx.to_u64()].clone() }
+}
+
+pub fn sched_basename(p: str) -> str {
+    let idx: i64 = -1
+    let i: u64 = 0
+    while i < p.len() {
+        if p.byte(i) == '/' { idx = i.to_i64() }
+        i += 1
+    }
+    if idx < 0 { p.clone() } else { p[idx.to_u64() + 1..].clone() }
+}
+
+pub fn sched_join(a: str, b: str) -> str {
+    if a.is_empty() { b.clone() } else if b.is_empty() { a.clone() } else { "$a/$b" }
+}
+
+pub fn sched_stem(p: str) -> str {
+    let b = sched_basename(p)
+    let dot: i64 = -1
+    let i: u64 = 0
+    while i < b.len() {
+        if b.byte(i) == '.' { dot = i.to_i64() }
+        i += 1
+    }
+    if dot <= 0 { b.clone() } else { b[0..dot.to_u64()].clone() }
+}
+
+fn sched_with_ext(p: str, ext: str) -> str {
+    if p.is_empty() { return "".clone() }
+    let par = sched_parent(p.clone())
+    let b = sched_basename(p.clone())
+    let dot: i64 = -1
+    let i: u64 = 0
+    while i < b.len() {
+        if b.byte(i) == '.' { dot = i.to_i64() }
+        i += 1
+    }
+    let nb = if dot > 0 { "${b[0..dot.to_u64()]}.$ext" } else { "$b.$ext" }
+    sched_join(par, nb)
+}
+
+pub fn sched_path_cmp(a: str, b: str) -> std.Ordering {
+    let ai = a.split("/")
+    let bi = b.split("/")
+    let ac = ai.filter { s => !s.is_empty() && s != "." }
+    let bc = bi.filter { s => !s.is_empty() && s != "." }
+    let n = if ac.len() < bc.len() { ac.len() } else { bc.len() }
+    let i: u64 = 0
+    while i < n {
+        let c = std.text.cmp(ac[i], bc[i])
+        if c != std.Ordering.Equal { return c }
+        i += 1
+    }
+    if ac.len() < bc.len() { .Less }
+    else if ac.len() > bc.len() { .Greater }
+    else { .Equal }
+}
+
+pub fn sched_path_starts_with(file: str, prefix: str) -> bool {
+    if sched_path_cmp(file.clone(), prefix.clone()) == std.Ordering.Equal { return true }
+    let fc = file.split("/").filter { s => !s.is_empty() && s != "." }
+    let pc = prefix.split("/").filter { s => !s.is_empty() && s != "." }
+    if pc.len() == 0 { return true }
+    if fc.len() < pc.len() { return false }
+    let i: u64 = 0
+    while i < pc.len() {
+        if fc[i] != pc[i] { return false }
+        i += 1
+    }
+    true
+}
+
+pub fn sched_strip_dot_slash(w: str) -> str {
+    let out = w.clone()
+    while out.starts_with("./") { out = out[2..].clone() }
+    out
+}
+
+fn sched_norm_path(p: str) -> Option<str> {
+    if p.starts_with("/") { return .None }
+    let parts = p.split("/")
+    let stack: Vec<str> = Vec.new()
+    for part in parts {
+        if part.is_empty() || part == "." { continue }
+        if part == ".." {
+            if stack.len() == 0 { return .None }
+            let dropped = stack.pop() ?? "".clone()
+            let _ = dropped
+            continue
+        }
+        stack.push(part.clone())
+    }
+    .Some(std.text.join(stack, "/"))
+}
+
+// ---- tokenizer ----
+
+fn tk_push(mut toks: Vec<STok>, kind: u8, text: str) {
+    toks.push(STok { kind: kind, text: text.clone() })
+}
+
+fn is_py_str_prefix(w: str) -> bool {
+    if w.len() == 0 || w.len() > 2 { return false }
+    for i in 0..w.len() {
+        let c = w.byte(i)
+        let ok = c == 'r' || c == 'R' || c == 'b' || c == 'B' || c == 'f' || c == 'F' || c == 'u' || c == 'U'
+        if !ok { return false }
+    }
+    true
+}
+
+fn skip_backtick(src: [u8], i: u64, hi: u64) -> u64 {
+    let j = i + 1
+    while j < hi {
+        let c = src[j]
+        if c == '\\' { j += 2 } else if c == '`' { return j + 1 } else { j += 1 }
+    }
+    hi
+}
+
+fn skip_triple(src: [u8], i: u64, hi: u64, q: u8) -> u64 {
+    let j = i + 3
+    while j + 2 < hi {
+        if src[j] == q && src[j + 1] == q && src[j + 2] == q { return j + 3 }
+        if src[j] == '\\' { j += 2 } else { j += 1 }
+    }
+    hi
+}
+
+fn lex_clike(lang: u8, src: [u8], hi: u64) -> Vec<STok> {
+    let toks: Vec<STok> = Vec.new()
+    let i: u64 = 0
+    while i < hi {
+        let c = src[i]
+        if is_ws(c) { i += 1; continue }
+        if c == '/' && i + 1 < hi && src[i + 1] == '/' {
+            i = skip_line_comment(src, i + 2, hi)
+            continue
+        }
+        if c == '/' && i + 1 < hi && src[i + 1] == '*' {
+            i = skip_block_comment(src, i, hi, lang == 0)
+            continue
+        }
+        if lang == 0 {
+            if c == 'r' || c == 'b' {
+                match skip_rust_raw(src, i, hi) {
+                    .Some(e) => {
+                        tk_push(mut toks, 1, str_of(src, i, e))
+                        i = e
+                        continue
+                    },
+                    .None => (),
+                }
+                if c == 'b' && i + 1 < hi && src[i + 1] == '"' {
+                    let e = skip_quoted(src, i + 1, hi, '"')
+                    tk_push(mut toks, 1, str_of(src, i + 2, if e > i + 2 { e - 1 } else { i + 2 }))
+                    i = e
+                    continue
+                }
+            }
+            if c == '"' {
+                let e = skip_quoted(src, i, hi, '"')
+                tk_push(mut toks, 1, str_of(src, i + 1, if e > i + 1 { e - 1 } else { i + 1 }))
+                i = e
+                continue
+            }
+            if c == '\'' {
+                match skip_literal_c(src, i, hi, true) {
+                    .Some(e) => {
+                        tk_push(mut toks, 1, str_of(src, i, e))
+                        i = e
+                        continue
+                    },
+                    .None => {
+                        i += 1
+                        if i < hi && is_alpha(src[i]) { i = ident_end(src, i, hi) }
+                        continue
+                    },
+                }
+            }
+        } else if lang == 1 {
+            if c == '"' || c == '\'' {
+                let e = skip_quoted(src, i, hi, c)
+                tk_push(mut toks, 1, str_of(src, i + 1, if e > i + 1 { e - 1 } else { i + 1 }))
+                i = e
+                continue
+            }
+            if c == '`' {
+                let e = skip_backtick(src, i, hi)
+                tk_push(mut toks, 1, str_of(src, i + 1, if e > i + 1 { e - 1 } else { i + 1 }))
+                i = e
+                continue
+            }
+        } else {
+            if c == '"' {
+                let e = skip_quoted(src, i, hi, '"')
+                tk_push(mut toks, 1, str_of(src, i + 1, if e > i + 1 { e - 1 } else { i + 1 }))
+                i = e
+                continue
+            }
+            if c == '\'' {
+                let e = skip_quoted(src, i, hi, '\'')
+                tk_push(mut toks, 1, str_of(src, i + 1, if e > i + 1 { e - 1 } else { i + 1 }))
+                i = e
+                continue
+            }
+            if c == '`' {
+                let j0 = i + 1
+                let j1 = j0
+                while j1 < hi && src[j1] != '`' { j1 += 1 }
+                let end = if j1 < hi { j1 + 1 } else { hi }
+                tk_push(mut toks, 1, str_of(src, j0, j1))
+                i = end
+                continue
+            }
+        }
+        if is_alpha(c) {
+            let e = ident_end(src, i, hi)
+            tk_push(mut toks, 0, str_of(src, i, e))
+            i = e
+            continue
+        }
+        if is_digit(c) {
+            let j0 = i + 1
+            while j0 < hi {
+                let d = src[j0]
+                if is_ident(d) { j0 += 1; continue }
+                if d == '.' && j0 + 1 < hi && is_digit(src[j0 + 1]) { j0 += 1; continue }
+                break
+            }
+            i = j0
+            continue
+        }
+        tk_push(mut toks, 2, str_of(src, i, i + 1))
+        i += 1
+    }
+    toks
+}
+
+fn lex_python(src: [u8], hi: u64) -> Vec<STok> {
+    let toks: Vec<STok> = Vec.new()
+    let i: u64 = 0
+    while i < hi {
+        let c = src[i]
+        if c == '\n' {
+            tk_push(mut toks, 3, "\n".clone())
+            i += 1
+            continue
+        }
+        if is_ws(c) { i += 1; continue }
+        if c == '#' {
+            i = skip_line_comment(src, i + 1, hi)
+            continue
+        }
+        if c == '"' || c == '\'' {
+            if i + 2 < hi && src[i + 1] == c && src[i + 2] == c {
+                let e = skip_triple(src, i, hi, c)
+                let inner_end = if e >= i + 6 { e - 3 } else { i + 3 }
+                tk_push(mut toks, 1, str_of(src, i + 3, inner_end))
+                i = e
+                continue
+            }
+            let e = skip_quoted(src, i, hi, c)
+            tk_push(mut toks, 1, str_of(src, i + 1, if e > i + 1 { e - 1 } else { i + 1 }))
+            i = e
+            continue
+        }
+        if is_alpha(c) {
+            let e = ident_end(src, i, hi)
+            let w = str_of(src, i, e)
+            if e < hi && (src[e] == '"' || src[e] == '\'') && is_py_str_prefix(w.clone()) {
+                let q = src[e]
+                if e + 2 < hi && src[e + 1] == q && src[e + 2] == q {
+                    let ee = skip_triple(src, e, hi, q)
+                    let inner_end = if ee >= e + 6 { ee - 3 } else { e + 3 }
+                    tk_push(mut toks, 1, str_of(src, e + 3, inner_end))
+                    i = ee
+                    continue
+                }
+                let ee = skip_quoted(src, e, hi, q)
+                tk_push(mut toks, 1, str_of(src, e + 1, if ee > e + 1 { ee - 1 } else { e + 1 }))
+                i = ee
+                continue
+            }
+            tk_push(mut toks, 0, w)
+            i = e
+            continue
+        }
+        if is_digit(c) {
+            let j0 = i + 1
+            while j0 < hi {
+                let d = src[j0]
+                if is_ident(d) { j0 += 1; continue }
+                if d == '.' && j0 + 1 < hi && is_digit(src[j0 + 1]) { j0 += 1; continue }
+                break
+            }
+            i = j0
+            continue
+        }
+        tk_push(mut toks, 2, str_of(src, i, i + 1))
+        i += 1
+    }
+    toks
+}
+
+fn lex_lang(lang: Lang, src: [u8], hi: u64) -> Vec<STok> {
+    match lang {
+        .Rust => lex_clike(0, src, hi),
+        .TypeScript => lex_clike(1, src, hi),
+        .Tsx => lex_clike(1, src, hi),
+        .Python => lex_python(src, hi),
+        .Go => lex_clike(2, src, hi),
+    }
+}
+
+fn sched_is_kw(lang: Lang, w: str) -> bool {
+    match lang {
+        .Rust => {
+            if w == "as" || w == "async" || w == "await" || w == "break" || w == "const" || w == "continue" || w == "crate" || w == "dyn" || w == "else" || w == "enum" || w == "extern" || w == "false" || w == "fn" || w == "for" || w == "if" || w == "impl" || w == "in" || w == "let" || w == "loop" || w == "match" || w == "mod" || w == "move" || w == "mut" || w == "pub" || w == "ref" || w == "return" || w == "self" || w == "Self" || w == "static" || w == "struct" || w == "super" || w == "trait" || w == "true" || w == "type" || w == "unsafe" || w == "use" || w == "where" || w == "while" || w == "yield" { return true }
+            if w == "u8" || w == "u16" || w == "u32" || w == "u64" || w == "u128" || w == "usize" || w == "i8" || w == "i16" || w == "i32" || w == "i64" || w == "i128" || w == "isize" || w == "f32" || w == "f64" || w == "bool" || w == "char" || w == "str" || w == "_" { return true }
+            false
+        },
+        .Python => w == "and" || w == "as" || w == "assert" || w == "async" || w == "await" || w == "break" || w == "class" || w == "continue" || w == "def" || w == "del" || w == "elif" || w == "else" || w == "except" || w == "finally" || w == "for" || w == "from" || w == "global" || w == "if" || w == "import" || w == "in" || w == "is" || w == "lambda" || w == "nonlocal" || w == "not" || w == "or" || w == "pass" || w == "raise" || w == "return" || w == "try" || w == "while" || w == "with" || w == "yield" || w == "True" || w == "False" || w == "None",
+        .Go => w == "break" || w == "default" || w == "func" || w == "interface" || w == "select" || w == "case" || w == "defer" || w == "go" || w == "map" || w == "struct" || w == "chan" || w == "else" || w == "goto" || w == "package" || w == "switch" || w == "const" || w == "fallthrough" || w == "if" || w == "range" || w == "type" || w == "continue" || w == "for" || w == "import" || w == "return" || w == "var",
+        .TypeScript | .Tsx => {
+            if w == "break" || w == "case" || w == "catch" || w == "class" || w == "const" || w == "continue" || w == "debugger" || w == "default" || w == "delete" || w == "do" || w == "else" || w == "enum" || w == "export" || w == "extends" || w == "false" || w == "finally" || w == "for" || w == "function" || w == "if" || w == "import" || w == "in" || w == "instanceof" || w == "new" || w == "null" || w == "return" || w == "super" || w == "switch" || w == "this" || w == "throw" || w == "true" || w == "try" || w == "typeof" || w == "var" || w == "void" || w == "while" || w == "with" { return true }
+            if w == "as" || w == "implements" || w == "interface" || w == "let" || w == "package" || w == "private" || w == "protected" || w == "public" || w == "static" || w == "yield" || w == "any" || w == "boolean" || w == "constructor" || w == "declare" || w == "get" || w == "module" || w == "require" || w == "number" || w == "set" || w == "string" || w == "symbol" || w == "type" || w == "from" || w == "of" || w == "async" || w == "await" || w == "abstract" || w == "unknown" || w == "never" || w == "readonly" || w == "keyof" || w == "namespace" { return true }
+            false
+        },
+    }
+}
+
+// ---- imports per language ----
+
+fn parse_rust_imports(toks: Vec<STok>) -> Vec<SImport> {
+    let out: Vec<SImport> = Vec.new()
+    let n = toks.len()
+    let i: u64 = 0
+    while i < n {
+        let t = toks[i]
+        if t.kind == 0 && t.text == "mod" {
+            if i + 2 < n && toks[i + 1].kind == 0 && toks[i + 2].kind == 2 && toks[i + 2].text == ";" {
+                out.push(SImport.RustMod(toks[i + 1].text.clone()))
+                i += 3
+                continue
+            }
+        }
+        if t.kind == 0 && t.text == "use" {
+            let segs: Vec<str> = Vec.new()
+            let j = i + 1
+            while j < n {
+                let u = toks[j]
+                if u.kind == 0 && u.text == "as" { break }
+                if u.kind == 2 && (u.text == ";" || u.text == "{") { break }
+                if u.kind == 0 { segs.push(u.text.clone()) }
+                j += 1
+            }
+            if segs.len() > 0 {
+                let first = segs[0]
+                if first == "crate" || first == "super" || first == "self" {
+                    out.push(SImport.RustPath(segs.clone()))
+                }
+            }
+            i = if j < n { j + 1 } else { n }
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+fn parse_py_imports(toks: Vec<STok>) -> Vec<SImport> {
+    let out: Vec<SImport> = Vec.new()
+    let n = toks.len()
+    let i: u64 = 0
+    while i < n {
+        let t = toks[i]
+        if t.kind == 0 && t.text == "import" {
+            let j = i + 1
+            let parts: Vec<str> = Vec.new()
+            while j < n {
+                let u = toks[j]
+                if u.kind == 3 || (u.kind == 2 && u.text == ";") {
+                    if parts.len() > 0 {
+                        out.push(SImport.Python { level: 0, module: parts.clone(), names: Vec.new() })
+                        parts.clear()
+                    }
+                    if u.kind == 3 { break } else { j += 1; continue }
+                }
+                if u.kind == 2 && u.text == "," {
+                    if parts.len() > 0 {
+                        out.push(SImport.Python { level: 0, module: parts.clone(), names: Vec.new() })
+                        parts.clear()
+                    }
+                    j += 1
+                    continue
+                }
+                if u.kind == 0 && u.text == "as" {
+                    while j < n && toks[j].kind != 3 && !(toks[j].kind == 2 && toks[j].text == ",") && !(toks[j].kind == 2 && toks[j].text == ";") { j += 1 }
+                    continue
+                }
+                if u.kind == 0 { parts.push(u.text.clone()) }
+                j += 1
+            }
+            i = j
+            continue
+        }
+        if t.kind == 0 && t.text == "from" {
+            let j = i + 1
+            let level: u64 = 0
+            while j < n && toks[j].kind == 2 && toks[j].text == "." {
+                level += 1
+                j += 1
+            }
+            let module: Vec<str> = Vec.new()
+            while j < n && !(toks[j].kind == 0 && toks[j].text == "import") {
+                if toks[j].kind == 0 { module.push(toks[j].text.clone()) }
+                j += 1
+            }
+            if j < n { j += 1 }
+            let names: Vec<str> = Vec.new()
+            let depth: u64 = 0
+            let expect_name = true
+            while j < n {
+                let u = toks[j]
+                if u.kind == 3 && depth == 0 { break }
+                if u.kind == 2 && u.text == ";" && depth == 0 { break }
+                if u.kind == 2 && (u.text == "(" || u.text == "[" || u.text == "{") { depth += 1; j += 1; continue }
+                if u.kind == 2 && (u.text == ")" || u.text == "]" || u.text == "}") { if depth > 0 { depth -= 1 }; j += 1; continue }
+                if u.kind == 2 && u.text == "," { expect_name = true; j += 1; continue }
+                if u.kind == 0 && u.text == "*" { expect_name = false; j += 1; continue }
+                if u.kind == 0 && u.text == "as" { expect_name = false; j += 1; continue }
+                if u.kind == 0 {
+                    if expect_name { names.push(u.text.clone()); expect_name = false }
+                    j += 1
+                    continue
+                }
+                j += 1
+            }
+            out.push(SImport.Python { level: level, module: module.clone(), names: names.clone() })
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+fn parse_ts_imports(toks: Vec<STok>) -> Vec<SImport> {
+    let out: Vec<SImport> = Vec.new()
+    let n = toks.len()
+    let i: u64 = 0
+    while i < n {
+        let t = toks[i]
+        if t.kind == 0 && (t.text == "import" || t.text == "export") {
+            if i + 1 < n && toks[i + 1].kind == 2 && toks[i + 1].text == "(" {
+                i += 1
+                continue
+            }
+            let found: Option<str> = Option.None
+            let j = i + 1
+            let depth: u64 = 0
+            while j < n {
+                let u = toks[j]
+                if u.kind == 3 && depth == 0 { break }
+                if u.kind == 2 {
+                    if u.text == "{" || u.text == "(" || u.text == "[" { depth += 1; j += 1; continue }
+                    if u.text == "}" || u.text == ")" || u.text == "]" { if depth > 0 { depth -= 1 }; j += 1; continue }
+                    if u.text == ";" && depth == 0 { break }
+                    if u.text == "=" && depth == 0 { break }
+                    j += 1
+                    continue
+                }
+                if u.kind == 0 && u.text == "from" && j + 1 < n && toks[j + 1].kind == 1 {
+                    found = Option.Some(toks[j + 1].text.clone())
+                    break
+                }
+                if t.text == "import" && j == i + 1 && u.kind == 1 {
+                    found = Option.Some(u.text.clone())
+                    break
+                }
+                j += 1
+            }
+            match found {
+                .Some(s) => out.push(SImport.Ts(s)),
+                .None => (),
+            }
+            i = if j > i { j } else { i + 1 }
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+fn parse_go_imports(toks: Vec<STok>) -> Vec<SImport> {
+    let out: Vec<SImport> = Vec.new()
+    let n = toks.len()
+    let i: u64 = 0
+    while i < n {
+        let t = toks[i]
+        if t.kind == 0 && t.text == "import" {
+            let j = i + 1
+            if j < n && toks[j].kind == 2 && toks[j].text == "(" {
+                j += 1
+                let depth: u64 = 1
+                while j < n && depth > 0 {
+                    let u = toks[j]
+                    if u.kind == 2 && u.text == "(" { depth += 1 }
+                    else if u.kind == 2 && u.text == ")" { depth -= 1 }
+                    else if u.kind == 1 && depth > 0 { out.push(SImport.Go(u.text.clone())) }
+                    j += 1
+                }
+            } else {
+                while j < n {
+                    let u = toks[j]
+                    if u.kind == 3 { break }
+                    if u.kind == 2 && u.text == ";" { break }
+                    if u.kind == 1 { out.push(SImport.Go(u.text.clone())) }
+                    j += 1
+                }
+            }
+            i = j
+            continue
+        }
+        i += 1
+    }
+    out
+}
+
+pub fn sched_analyze(lang: Lang, src: [u8]) -> SFacts {
+    let txt_opt: Option<str> = try { Option.Some(std.text.from_utf8_slice(src)?) } catch { _ => Option.None }
+    if txt_opt is .Some(txt) {
+        let may = match lang {
+            .Rust => txt.contains("mod") || txt.contains("use"),
+            .Python => txt.contains("import") || txt.contains("from"),
+            .TypeScript | .Tsx => txt.contains("import") || txt.contains("export") || txt.contains("from"),
+            .Go => txt.contains("import"),
+        }
+        if !may { return SFacts { imports: Vec.new(), names: Map.new() } }
+    }
+    let toks = lex_lang(lang, src, src.len())
+    let names: Map<str, u64> = Map.new()
+    for t in toks.clone() {
+        if t.kind == 0 && !sched_is_kw(lang, t.text.clone()) {
+            let old = names.lookup(t.text.clone()) ?? 0
+            names.insert(t.text.clone(), old + 1)
+        }
+    }
+    let imports = match lang {
+        .Rust => parse_rust_imports(toks),
+        .Python => parse_py_imports(toks),
+        .TypeScript | .Tsx => parse_ts_imports(toks),
+        .Go => parse_go_imports(toks),
+    }
+    SFacts { imports: imports, names: names }
+}
+
+// ---- graph ----
+
+fn sched_index(files: Vec<str>, path: str) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = files.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = sched_path_cmp(files[mid], path.clone())
+        if c == std.Ordering.Equal { return .Some(mid) }
+        if c == std.Ordering.Less { lo = mid + 1 } else { hi = mid }
+    }
+    .None
+}
+
+fn sched_first(files: Vec<str>, cands: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for c in cands {
+        match sched_norm_path(c) {
+            .Some(p) => {
+                match sched_index(files, p.clone()) {
+                    .Some(_) => { out.push(p.clone()); return out },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+fn sched_rust_module_dir(file: str) -> str {
+    let dir = sched_parent(file.clone())
+    let b = sched_basename(file)
+    if b == "mod.rs" || b == "lib.rs" || b == "main.rs" { dir.clone() }
+    else { sched_join(dir, sched_stem(file)) }
+}
+
+fn sched_rust_crate_root(file: str) -> str {
+    let dir = sched_parent(file.clone())
+    loop {
+        if sched_basename(dir.clone()) == "src" { return dir }
+        if dir.is_empty() { break }
+        dir = sched_parent(dir.clone())
+    }
+    sched_parent(file)
+}
+
+fn sched_rust_module(files: Vec<str>, dir: str, segs: Vec<str>) -> Vec<str> {
+    let n = segs.len()
+    if n == 0 { let e: Vec<str> = Vec.new(); return e }
+    let k: u64 = n
+    while k > 0 {
+        let p = dir.clone()
+        let idx: u64 = 0
+        while idx < k {
+            p = sched_join(p, segs[idx])
+            idx += 1
+        }
+        let cands: Vec<str> = Vec.new()
+        cands.push("$p.rs".clone())
+        cands.push(sched_join(p, "mod.rs"))
+        let found = sched_first(files, cands)
+        if found.len() > 0 { return found }
+        k -= 1
+    }
+    Vec.new()
+}
+
+pub fn sched_resolve(files: Vec<str>, go_mod: Option<str>, file: str, imp: SImport) -> Vec<str> {
+    match imp {
+        .RustMod(name) => {
+            let dir = sched_rust_module_dir(file.clone())
+            let cands: Vec<str> = Vec.new()
+            cands.push(sched_join(dir.clone(), "$name.rs".clone()))
+            cands.push(sched_join(sched_join(dir, name), "mod.rs".clone()))
+            sched_first(files, cands)
+        },
+        .RustPath(segs) => {
+            if segs.len() == 0 { let e: Vec<str> = Vec.new(); return e }
+            let first = segs[0]
+            let base = ""
+            let rest: Vec<str> = Vec.new()
+            if first == "crate" {
+                base = sched_rust_crate_root(file.clone())
+                let i: u64 = 1
+                while i < segs.len() { rest.push(segs[i].clone()); i += 1 }
+            } else if first == "self" {
+                base = sched_rust_module_dir(file.clone())
+                let i: u64 = 1
+                while i < segs.len() { rest.push(segs[i].clone()); i += 1 }
+            } else if first == "super" {
+                base = sched_parent(sched_rust_module_dir(file.clone()))
+                let i: u64 = 1
+                while i < segs.len() { rest.push(segs[i].clone()); i += 1 }
+                while rest.len() > 0 && rest[0] == "super" {
+                    base = sched_parent(base.clone())
+                    let nr: Vec<str> = Vec.new()
+                    let k: u64 = 1
+                    while k < rest.len() { nr.push(rest[k].clone()); k += 1 }
+                    rest = nr
+                }
+            } else {
+                let e: Vec<str> = Vec.new()
+                return e
+            }
+            sched_rust_module(files, base, rest)
+        },
+        .Python { level: level, module: module, names: names } => {
+            let base = if level == 0 { "".clone() } else {
+                let b = sched_parent(file.clone())
+                let k: u64 = 1
+                while k < level { b = sched_parent(b.clone()); k += 1 }
+                b
+            }
+            let m = base.clone()
+            for s in module.clone() { m = sched_join(m, s.clone()) }
+            let out: Vec<str> = Vec.new()
+            for n in names {
+                let cands: Vec<str> = Vec.new()
+                cands.push(sched_join(m.clone(), "$n.py".clone()))
+                cands.push(sched_join(sched_join(m.clone(), n.clone()), "__init__.py".clone()))
+                let f = sched_first(files, cands)
+                for x in f { out.push(x.clone()) }
+            }
+            if module.len() == 0 && level > 0 { return out }
+            let cands2: Vec<str> = Vec.new()
+            cands2.push(sched_with_ext(m.clone(), "py".clone()))
+            cands2.push(sched_join(m.clone(), "__init__.py".clone()))
+            for x in sched_first(files, cands2) { out.push(x.clone()) }
+            if out.len() == 0 && level == 0 {
+                let src = sched_join("src".clone(), m.clone())
+                let cands3: Vec<str> = Vec.new()
+                cands3.push(sched_with_ext(src.clone(), "py".clone()))
+                cands3.push(sched_join(src, "__init__.py".clone()))
+                for x in sched_first(files, cands3) { out.push(x.clone()) }
+            }
+            out
+        },
+        .Ts(spec) => {
+            if !spec.starts_with(".") { let e: Vec<str> = Vec.new(); return e }
+            let par = sched_parent(file.clone())
+            let p = sched_join(par.clone(), spec.clone())
+            let stem = if spec.ends_with(".js") {
+                let cut = spec[0..spec.len() - 3].clone()
+                sched_join(par.clone(), cut)
+            } else { p.clone() }
+            let cands: Vec<str> = Vec.new()
+            cands.push(p.clone())
+            cands.push(sched_with_ext(stem.clone(), "ts".clone()))
+            cands.push(sched_with_ext(stem.clone(), "tsx".clone()))
+            cands.push(sched_with_ext(stem.clone(), "d.ts".clone()))
+            cands.push(sched_join(p.clone(), "index.ts".clone()))
+            cands.push(sched_join(p, "index.tsx".clone()))
+            sched_first(files, cands)
+        },
+        .Go(path) => {
+            let out: Vec<str> = Vec.new()
+            match go_mod {
+                .None => out,
+                .Some(module) => {
+                    if !path.starts_with(module.clone()) { return out }
+                    let rest = path[module.len()..].clone()
+                    while rest.starts_with("/") { rest = rest[1..].clone() }
+                    for f in files.clone() {
+                        if sched_parent(f.clone()) == rest.clone() && f.ends_with(".go") && !f.ends_with("_test.go") {
+                            out.push(f.clone())
+                        }
+                    }
+                    out
+                },
+            }
+        },
+    }
+}
+
+fn go_module_of(txt: Option<Vec<u8>>) -> Option<str> {
+    match txt {
+        .None => Option.None,
+        .Some(bytes) => {
+            let s = str_of(bytes.view_of(), 0, bytes.len())
+            for line in s.lines() {
+                let t = line.trim()
+                if t.starts_with("module ") {
+                    let rest = t[7..].trim()
+                    let m = rest.clone()
+                    while m.starts_with("\"") { m = m[1..].clone() }
+                    while m.ends_with("\"") { m = m[0..m.len() - 1].clone() }
+                    return .Some(m)
+                }
+            }
+            .None
+        },
+    }
+}
+
+fn sched_sym_leaf(s: str) -> str {
+    let idx: i64 = -1
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == ':' || c == '.' { idx = i.to_i64() }
+        i += 1
+    }
+    if idx < 0 { s.clone() } else { s[idx.to_u64() + 1..].clone() }
+}
+
+pub fn sched_build_graph(tree: Vec<(str, Vec<u8>)>) -> SGraph {
+    let pairs: Vec<(str, Vec<u8>)> = Vec.new()
+    let go_mod: Option<Vec<u8>> = Option.None
+    for (p, bytes) in tree {
+        if p == "go.mod" { go_mod = Option.Some(bytes.clone()) }
+        match lang_of(p.clone()) {
+            .Some(_) => pairs.push((p.clone(), bytes.clone())),
+            .None => (),
+        }
+    }
+    pairs.sort_by { a, b => sched_path_cmp(a.0, b.0) }
+    let files: Vec<str> = Vec.new()
+    let contents: Vec<Vec<u8>> = Vec.new()
+    for pair in pairs.clone() {
+        files.push(pair.0.clone())
+        contents.push(pair.1.clone())
+    }
+    let gomod = go_module_of(go_mod)
+    let facts: Vec<Option<SFacts>> = Vec.new()
+    let symbols: Vec<Vec<str>> = Vec.new()
+    let i: u64 = 0
+    while i < files.len() {
+        let lang = lang_of(files[i].clone()) ?? return SGraph { files: files, edges: Vec.new(), symbols: Vec.new() }
+        let src = contents[i].clone()
+        let a = src.view_of()
+        facts.push(Option.Some(sched_analyze(lang, a)))
+        let defs = definitions(lang, a)
+        let ks: Vec<str> = Vec.new()
+        match defs {
+            .Some(d) => {
+                for k in d.keys() {
+                    ks.push(k.clone())
+                }
+            },
+            .None => (),
+        }
+        ks.sort()
+        symbols.push(ks.clone())
+        i += 1
+    }
+    let edges: Vec<(u64, u64, f64)> = Vec.new()
+    let i2: u64 = 0
+    while i2 < files.len() {
+        let fopt = facts[i2]
+        let f = match fopt { .Some(v) => v, .None => { i2 += 1; continue } }
+        let targets: Map<u64, bool> = Map.new()
+        for imp in f.imports.clone() {
+            let resolved = sched_resolve(files.clone(), gomod.clone(), files[i2].clone(), imp)
+            for t in resolved {
+                match sched_index(files.clone(), t) {
+                    .Some(j) => {
+                        if j != i2 { targets.insert(j, true) }
+                    },
+                    .None => (),
+                }
+            }
+        }
+        let jks = targets.keys()
+        jks.sort()
+        for j in jks {
+            let leaves: Map<str, bool> = Map.new()
+            for sym in symbols[j].clone() {
+                leaves.insert(sched_sym_leaf(sym), true)
+            }
+            let uses: u64 = 0
+            let lks = leaves.keys()
+            lks.sort()
+            for l in lks {
+                uses += f.names.lookup(l.clone()) ?? 0
+            }
+            let w = 1.0 + uses.to_f64()
+            edges.push((i2, j, w))
+        }
+        i2 += 1
+    }
+    edges.sort_by { a, b => {
+        if a.0 != b.0 { if a.0 < b.0 { std.Ordering.Less } else { std.Ordering.Greater } }
+        else if a.1 != b.1 { if a.1 < b.1 { std.Ordering.Less } else { std.Ordering.Greater } }
+        else { std.Ordering.Equal }
+    } }
+    SGraph { files: files, edges: edges, symbols: symbols }
+}
+
+// ---- communities (Louvain + Leiden refinement) ----
+
+fn sched_adj(n: u64, edges: Vec<(u64, u64, f64)>) -> Vec<Vec<(u64, f64)>> {
+    let maps: Vec<Map<u64, f64>> = Vec.new()
+    let i: u64 = 0
+    while i < n {
+        maps.push(Map.new())
+        i += 1
+    }
+    for (a, b, w) in edges {
+        if a == b {
+            let old = maps[a].lookup(a) ?? 0.0
+            maps[a].insert(a, old + 2.0 * w)
+        } else {
+            let old = maps[a].lookup(b) ?? 0.0
+            maps[a].insert(b, old + w)
+            let old2 = maps[b].lookup(a) ?? 0.0
+            maps[b].insert(a, old2 + w)
+        }
+    }
+    let out: Vec<Vec<(u64, f64)>> = Vec.new()
+    for m in maps {
+        let ks = m.keys()
+        ks.sort()
+        let row: Vec<(u64, f64)> = Vec.new()
+        for k in ks {
+            row.push((k, m.lookup(k) ?? 0.0))
+        }
+        out.push(row)
+    }
+    out
+}
+
+fn sched_local_moving(adj: Vec<Vec<(u64, f64)>>) -> Vec<u64> {
+    let n = adj.len()
+    let degree: Vec<f64> = Vec.new()
+    let m2: f64 = 0.0
+    for row in adj.clone() {
+        let d: f64 = 0.0
+        for (_, w) in row {
+            d += w
+        }
+        degree.push(d)
+        m2 += d
+    }
+    let comm: Vec<u64> = Vec.new()
+    let z: u64 = 0
+    while z < n {
+        comm.push(z)
+        z += 1
+    }
+    if m2 == 0.0 { return comm }
+    let tot = degree.clone()
+    loop {
+        let moved = false
+        let i: u64 = 0
+        while i < n {
+            let ci = comm[i]
+            let links: Map<u64, f64> = Map.new()
+            for (j, w) in adj[i].clone() {
+                if j != i {
+                    let cj = comm[j]
+                    let old = links.lookup(cj) ?? 0.0
+                    links.insert(cj, old + w)
+                }
+            }
+            tot[ci] -= degree[i]
+            let link_ci = links.lookup(ci) ?? 0.0
+            let best = ci
+            let best_gain = link_ci - tot[ci] * degree[i] / m2
+            let lks = links.keys()
+            lks.sort()
+            for c in lks {
+                let k_in = links.lookup(c) ?? 0.0
+                let g = k_in - tot[c] * degree[i] / m2
+                let diff = g - best_gain
+                let adiff = if diff < 0.0 { -diff } else { diff }
+                if g > best_gain + 1e-12 || (adiff <= 1e-12 && c < best) {
+                    best = c
+                    best_gain = g
+                }
+            }
+            tot[best] += degree[i]
+            if best != ci {
+                comm[i] = best
+                moved = true
+            }
+            i += 1
+        }
+        if !moved { return comm }
+    }
+    comm
+}
+
+fn sched_renumber(comm: Vec<u64>) -> Vec<u64> {
+    let map: Map<u64, u64> = Map.new()
+    let out: Vec<u64> = Vec.new()
+    let next: u64 = 0
+    for c in comm {
+        match map.lookup(c) {
+            .Some(v) => out.push(v),
+            .None => {
+                map.insert(c, next)
+                out.push(next)
+                next += 1
+            },
+        }
+    }
+    out
+}
+
+pub fn sched_louvain(n: u64, edges: Vec<(u64, u64, f64)>) -> Vec<u64> {
+    let assignment: Vec<u64> = Vec.new()
+    let z: u64 = 0
+    while z < n {
+        assignment.push(z)
+        z += 1
+    }
+    let adj = sched_adj(n, edges.clone())
+    loop {
+        let level = sched_renumber(sched_local_moving(adj.clone()))
+        let count: u64 = 0
+        for l in level.clone() {
+            if l + 1 > count { count = l + 1 }
+        }
+        let k: u64 = 0
+        while k < assignment.len() {
+            assignment[k] = level[assignment[k]]
+            k += 1
+        }
+        if count == adj.len() { return assignment }
+        let agg: Vec<(u64, u64, f64)> = Vec.new()
+        let i: u64 = 0
+        while i < adj.len() {
+            for (j, w) in adj[i].clone() {
+                if i <= j {
+                    let w2 = if i == j { w / 2.0 } else { w }
+                    agg.push((level[i], level[j], w2))
+                }
+            }
+            i += 1
+        }
+        adj = sched_adj(count, agg)
+    }
+    assignment
+}
+
+pub fn sched_refine(n: u64, edges: Vec<(u64, u64, f64)>, comm: Vec<u64>) -> Vec<u64> {
+    let adj = sched_adj(n, edges)
+    let out: Vec<u64> = Vec.new()
+    let maxu: u64 = 18446744073709551615
+    let z: u64 = 0
+    while z < n {
+        out.push(maxu)
+        z += 1
+    }
+    let next: u64 = 0
+    let start: u64 = 0
+    while start < n {
+        if out[start] != maxu {
+            start += 1
+            continue
+        }
+        let stack: Vec<u64> = Vec.new()
+        stack.push(start)
+        out[start] = next
+        while stack.len() > 0 {
+            let i = stack.pop() ?? start
+            for (j, _) in adj[i].clone() {
+                if out[j] == maxu && comm[j] == comm[start] {
+                    out[j] = next
+                    stack.push(j)
+                }
+            }
+        }
+        next += 1
+        start += 1
+    }
+    out
+}
+
+fn sched_hubs(g: SGraph) -> Map<u64, bool> {
+    let connected_map: Map<u64, bool> = Map.new()
+    for (a, b, _) in g.edges.clone() {
+        connected_map.insert(a, true)
+        connected_map.insert(b, true)
+    }
+    let connected = connected_map.len()
+    let importers: Map<u64, u64> = Map.new()
+    for (_, b, _) in g.edges.clone() {
+        let old = importers.lookup(b) ?? 0
+        importers.insert(b, old + 1)
+    }
+    let out: Map<u64, bool> = Map.new()
+    let i: u64 = 0
+    while i < g.files.len() {
+        let n = importers.lookup(i) ?? 0
+        if n >= 3 && n * 5 >= connected {
+            out.insert(i, true)
+        }
+        i += 1
+    }
+    out
+}
+
+// ---- seeds ----
+
+pub fn sched_seed_cmp(a: SSeed, b: SSeed) -> std.Ordering {
+    let c = sched_path_cmp(a.path.clone(), b.path.clone())
+    if c != std.Ordering.Equal { return c }
+    match a.symbol.clone() {
+        .None => match b.symbol.clone() {
+            .None => .Equal,
+            .Some(_) => .Less,
+        },
+        .Some(x) => match b.symbol.clone() {
+            .None => .Greater,
+            .Some(y) => std.text.cmp(x.clone(), y.clone()),
+        },
+    }
+}
+
+fn sched_seed_key(s: SSeed) -> str {
+    match s.symbol.clone() {
+        .Some(x) => "1${s.path}::$x".clone(),
+        .None => "0${s.path}".clone(),
+    }
+}
+
+fn sched_add_seed(mut out: Map<str, SSeed>, s: SSeed) {
+    let key = sched_seed_key(s.clone())
+    out.insert(key.clone(), s.clone())
+}
+
+fn sched_add_name_pair(mut by_name: Map<str, Vec<(u64, str)>>, key: str, i: u64, full: str) {
+    match by_name.lookup(key.clone()) {
+        .Some(v) => {
+            let vv: Vec<(u64, str)> = Vec.new()
+            let exists = false
+            for p in v.clone() {
+                if p.0 == i && p.1 == full.clone() { exists = true }
+                vv.push(p.clone())
+            }
+            if exists { return }
+            vv.push((i, full.clone()))
+            by_name.insert(key.clone(), vv.clone())
+        },
+        .None => {
+            let vv: Vec<(u64, str)> = Vec.new()
+            vv.push((i, full.clone()))
+            by_name.insert(key.clone(), vv.clone())
+        },
+    }
+}
+
+fn sched_split_2(spec: str, sep: str) -> Option<(str, str)> {
+    let idx: u64 = spec.find(sep) catch { _ => return Option.None }
+    let a = spec[0..idx].clone()
+    let b = spec[idx + sep_fn_len()..].clone()
+    Option.Some((a, b))
+}
+
+fn sep_fn_len() -> u64 { 2 }
+
+fn sched_file_of(files: Vec<str>, w: str) -> Option<str> {
+    let t = sched_strip_dot_slash(w)
+    match sched_index(files, t) {
+        .Some(i) => .Some(files[i].clone()),
+        .None => .None,
+    }
+}
+
+fn sched_dir_of(files: Vec<str>, w: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let t = sched_strip_dot_slash(w)
+    while t.ends_with("/") {
+        t = t[0..t.len() - 1].clone()
+    }
+    if t.is_empty() { return out }
+    for f in files {
+        if sched_path_starts_with(f.clone(), t.clone()) && f.clone() != t.clone() {
+            out.push(f.clone())
+        }
+    }
+    out
+}
+
+fn sched_is_word_delim(c: u8) -> bool {
+    is_ws(c) || c == ',' || c == ';' || c == '(' || c == ')' || c == '`'
+}
+
+fn sched_words(task: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i <= task.len() {
+        let delim = i == task.len() || sched_is_word_delim(task.byte(i))
+        if delim {
+            if i > start { out.push(task[start..i].clone()) }
+            start = i + 1
+        }
+        i += 1
+    }
+    out
+}
+
+fn sched_trim_word(w: str) -> str {
+    let out = w.clone()
+    while out.len() > 0 {
+        let c = out.byte(out.len() - 1)
+        if c == '.' || c == ':' {
+            out = out[0..out.len() - 1].clone()
+        } else {
+            break
+        }
+    }
+    out
+}
+
+fn name_keys(sym: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let leaf = sched_sym_leaf(sym.clone())
+    if leaf == sym {
+        out.push(sym.clone())
+    } else {
+        out.push(sym.clone())
+        out.push(leaf)
+    }
+    out
+}
+
+pub fn sched_seeds_and_unresolved(task: str, g: SGraph) -> (Vec<SSeed>, Vec<str>) {
+    let by_count: Map<str, u64> = Map.new()
+    let by_one: Map<str, (u64, str)> = Map.new()
+    let i: u64 = 0
+    while i < g.symbols.len() {
+        for s in g.symbols[i].clone() {
+            for key in name_keys(s.clone()) {
+                let c = (by_count.lookup(key.clone()) ?? 0) + 1
+                by_count.insert(key.clone(), c)
+                if c == 1 { by_one.insert(key.clone(), (i, s.clone())) }
+            }
+        }
+        i += 1
+    }
+    let out: Map<str, SSeed> = Map.new()
+    let unresolved: Map<str, bool> = Map.new()
+    let parts = task.split("`")
+    let pi: u64 = 1
+    while pi < parts.len() {
+        let span = parts[pi].trim().clone()
+        let under = sched_dir_of(g.files.clone(), span.clone())
+        let fopt = sched_file_of(g.files.clone(), span.clone())
+        if fopt is .Some(f) {
+            sched_add_seed(mut out, SSeed { path: f.clone(), symbol: Option.None })
+        } else {
+            let handled = false
+            let split = sched_split_2(span.clone(), "::".clone())
+            if split is .Some(pair) {
+                let p = pair.0
+                let sym = pair.1
+                let pf = sched_file_of(g.files.clone(), p.clone())
+                if pf is .Some(f) {
+                    match sched_index(g.files.clone(), f.clone()) {
+                        .Some(fi) => {
+                            if g.symbols[fi].contains(sym.clone()) {
+                                sched_add_seed(mut out, SSeed { path: f.clone(), symbol: Option.Some(sym.clone()) })
+                                handled = true
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            }
+            if !handled {
+                let resolved = false
+                match by_count.lookup(span.clone()) {
+                    .Some(cnt) => {
+                        if cnt == 1 {
+                            match by_one.lookup(span.clone()) {
+                                .Some(e) => {
+                                    sched_add_seed(mut out, SSeed { path: g.files[e.0].clone(), symbol: Option.Some(e.1.clone()) })
+                                    resolved = true
+                                },
+                                .None => (),
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+                if !resolved {
+                    if under.len() > 0 {
+                        for u in under {
+                            sched_add_seed(mut out, SSeed { path: u.clone(), symbol: Option.None })
+                        }
+                    } else if !span.is_empty() {
+                        unresolved.insert(span.clone(), true)
+                    }
+                }
+            }
+        }
+        pi += 2
+    }
+    for word in sched_words(task.clone()) {
+        let w = sched_trim_word(word.clone())
+        if !w.contains("/") { continue }
+        match sched_file_of(g.files.clone(), w.clone()) {
+            .Some(f) => sched_add_seed(mut out, SSeed { path: f.clone(), symbol: Option.None }),
+            .None => {
+                for u in sched_dir_of(g.files.clone(), w.clone()) {
+                    sched_add_seed(mut out, SSeed { path: u.clone(), symbol: Option.None })
+                }
+            },
+        }
+    }
+    // A whole-file seed covers its symbol seeds.
+    let whole: Map<str, bool> = Map.new()
+    let oks = out.keys()
+    for k in oks.clone() {
+        let s = out.lookup(k.clone()) ?? SSeed { path: "".clone(), symbol: Option.None }
+        match s.symbol.clone() {
+            .None => whole.insert(s.path.clone(), true),
+            .Some(_) => (),
+        }
+    }
+    let seeds: Vec<SSeed> = Vec.new()
+    for k in oks {
+        let s = out.lookup(k.clone()) ?? SSeed { path: "".clone(), symbol: Option.None }
+        match s.symbol.clone() {
+            .None => seeds.push(s.clone()),
+            .Some(_) => {
+                if !whole.contains(s.path.clone()) { seeds.push(s.clone()) }
+            },
+        }
+    }
+    seeds.sort_by { a, b => sched_seed_cmp(a.clone(), b.clone()) }
+    let uks = unresolved.keys()
+    uks.sort()
+    (seeds, uks)
+}
+
+// ---- plan ----
+
+fn sched_node_name(paths: Vec<str>) -> str {
+    let common: Option<Vec<str>> = Option.None
+    for p in paths.clone() {
+        let dir = sched_parent(p.clone())
+        let comps = dir.split("/").filter { s => !s.is_empty() && s != "." }
+        match common {
+            .None => common = Option.Some(comps),
+            .Some(prev) => {
+                let next: Vec<str> = Vec.new()
+                let n = if prev.len() < comps.len() { prev.len() } else { comps.len() }
+                let k: u64 = 0
+                while k < n {
+                    if prev[k] != comps[k] { break }
+                    next.push(prev[k].clone())
+                    k += 1
+                }
+                common = Option.Some(next)
+            },
+        }
+    }
+    let raw = ""
+    let have = false
+    match common {
+        .Some(c) => {
+            if c.len() > 0 {
+                let last = c[c.len() - 1].clone()
+                if !last.is_empty() && last != "src" {
+                    raw = last.clone()
+                    have = true
+                }
+            }
+        },
+        .None => (),
+    }
+    if !have {
+        if paths.len() > 0 {
+            raw = sched_stem(paths[0].clone())
+            have = true
+        }
+    }
+    if !have { raw = "work".clone() }
+    let lowered = ""
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            lowered.push(byte_str(c + 32))
+        } else {
+            lowered.push(byte_str(c))
+        }
+    }
+    let mapped = ""
+    for i in 0..lowered.len() {
+        let c = lowered.byte(i)
+        if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') { mapped.push(byte_str(c)) }
+        else { mapped.push("-".clone()) }
+    }
+    let name = mapped.clone()
+    while name.starts_with("-") { name = name[1..].clone() }
+    while name.ends_with("-") { name = name[0..name.len() - 1].clone() }
+    if name.len() > 36 { name = name[0..36].clone() }
+    if name.is_empty() { "work".clone() } else { name }
+}
+
+pub fn sched_plan(g: SGraph, seeds: Vec<SSeed>) -> SPlan {
+    let comm = sched_refine(g.files.len(), g.edges.clone(), sched_louvain(g.files.len(), g.edges.clone()))
+    let hub = sched_hubs(g.clone())
+    let contract_seeds: Vec<SSeed> = Vec.new()
+    let comm_groups: Map<u64, Vec<SSeed>> = Map.new()
+    for s in seeds.clone() {
+        match sched_index(g.files.clone(), s.path.clone()) {
+            .Some(i) => {
+                if hub.contains(i) {
+                    contract_seeds.push(s.clone())
+                } else {
+                    let c = comm[i]
+                    match comm_groups.lookup(c) {
+                        .Some(v) => {
+                            let nv = v.clone()
+                            nv.push(s.clone())
+                            comm_groups.insert(c, nv)
+                        },
+                        .None => {
+                            let nv: Vec<SSeed> = Vec.new()
+                            nv.push(s.clone())
+                            comm_groups.insert(c, nv)
+                        },
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    let raw_contract: Vec<bool> = Vec.new()
+    let raw_seeds: Vec<Vec<SSeed>> = Vec.new()
+    if contract_seeds.len() > 0 {
+        raw_contract.push(true)
+        raw_seeds.push(contract_seeds.clone())
+    }
+    let cks = comm_groups.keys()
+    cks.sort()
+    for c in cks {
+        raw_contract.push(false)
+        raw_seeds.push((comm_groups.lookup(c) ?? Vec.new()).clone())
+    }
+    // Sort non-contract groups by their first seed; the contract group is
+    // already first and there is at most one.
+    if raw_seeds.len() > 1 {
+        let start: u64 = if raw_contract[0] { 1 } else { 0 }
+        let idxs: Vec<u64> = Vec.new()
+        let i2: u64 = start
+        while i2 < raw_seeds.len() { idxs.push(i2); i2 += 1 }
+        idxs.sort_by { a, b => sched_seed_cmp(raw_seeds[a][0].clone(), raw_seeds[b][0].clone()) }
+        let nc: Vec<bool> = Vec.new()
+        let ns: Vec<Vec<SSeed>> = Vec.new()
+        let j0: u64 = 0
+        while j0 < start {
+            nc.push(raw_contract[j0])
+            ns.push(raw_seeds[j0].clone())
+            j0 += 1
+        }
+        for k in idxs {
+            nc.push(raw_contract[k])
+            ns.push(raw_seeds[k].clone())
+        }
+        raw_contract = nc.clone()
+        raw_seeds = ns.clone()
+    }
+    let ng = raw_seeds.len()
+    let edge_set: Map<str, bool> = Map.new()
+    for (a, b, _) in g.edges.clone() {
+        edge_set.insert("$a:$b".clone(), true)
+    }
+    let sets: Vec<Vec<u64>> = Vec.new()
+    for grp in raw_seeds.clone() {
+        let ms: Map<u64, bool> = Map.new()
+        for s in grp {
+            match sched_index(g.files.clone(), s.path.clone()) {
+                .Some(i) => ms.insert(i, true),
+                .None => (),
+            }
+        }
+        let ks = ms.keys()
+        ks.sort()
+        sets.push(ks)
+    }
+    let deps: Vec<Vec<u64>> = Vec.new()
+    for a in 0..ng {
+        let ds: Vec<u64> = Vec.new()
+        for b in 0..ng {
+            if a == b { continue }
+            let imports = false
+            for i in sets[a].clone() {
+                for j in sets[b].clone() {
+                    if edge_set.contains("$i:$j".clone()) { imports = true; break }
+                }
+                if imports { break }
+            }
+            if imports || (raw_contract[b] && !raw_contract[a]) {
+                ds.push(b)
+            }
+        }
+        deps.push(ds)
+    }
+    let order: Vec<u64> = Vec.new()
+    let placed: Vec<bool> = Vec.new()
+    for _ in 0..ng { placed.push(false) }
+    while order.len() < ng {
+        let ready: Option<u64> = Option.None
+        for cand in 0..ng {
+            if placed[cand] { continue }
+            let ok = true
+            for d in deps[cand].clone() {
+                if !placed[d] { ok = false; break }
+            }
+            if ok { ready = Option.Some(cand); break }
+        }
+        let gidx: u64 = match ready {
+            .Some(x) => x,
+            .None => {
+                let first: u64 = 0
+                let found = false
+                for cand in 0..ng {
+                    if !placed[cand] { first = cand; found = true; break }
+                }
+                if found {
+                    let kept: Vec<u64> = Vec.new()
+                    for d in deps[first].clone() {
+                        if placed[d] { kept.push(d) }
+                    }
+                    deps[first] = kept.clone()
+                }
+                first
+            },
+        }
+        placed[gidx] = true
+        order.push(gidx)
+    }
+    let position: Map<u64, u64> = Map.new()
+    for p in 0..order.len() {
+        position.insert(order[p], p)
+    }
+    let nodes: Vec<SPlanNode> = Vec.new()
+    let used: Map<str, u64> = Map.new()
+    for p in 0..order.len() {
+        let gidx = order[p]
+        let contract = raw_contract[gidx]
+        let claims = raw_seeds[gidx].clone()
+        let base = if contract {
+            "contract".clone()
+        } else {
+            let paths: Vec<str> = Vec.new()
+            for c in claims.clone() { paths.push(c.path.clone()) }
+            sched_node_name(paths)
+        }
+        let count = (used.lookup(base.clone()) ?? 0) + 1
+        used.insert(base.clone(), count)
+        let name = if count == 1 { base.clone() } else { "$base-$count".clone() }
+        let d: Vec<u64> = Vec.new()
+        for x in deps[gidx].clone() {
+            d.push(position.lookup(x) ?? 0)
+        }
+        d.sort()
+        let level: u64 = 0
+        for di in d.clone() {
+            let cand = nodes[di].level + 1
+            if cand > level { level = cand }
+        }
+        nodes.push(SPlanNode { index: p, name: name.clone(), contract: contract, claims: claims.clone(), deps: d.clone(), level: level })
+    }
+    let per_level: Map<u64, u64> = Map.new()
+    for nd in nodes.clone() {
+        let cnt = (per_level.lookup(nd.level) ?? 0) + 1
+        per_level.insert(nd.level, cnt)
+    }
+    let width: u64 = 0
+    for k in per_level.keys() {
+        let v = per_level.lookup(k) ?? 0
+        if v > width { width = v }
+    }
+    SPlan { nodes: nodes, width: width }
+}
+
+// ---- JSON, text and the CLI command ----
+
+fn byte_str(c: u8) -> str {
+    let b: Vec<u8> = Vec.new()
+    b.push(c)
+    std.text.from_utf8_slice(b.view_of()) ?? ""
+}
+
+pub fn sched_esc(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 { out.push("\\\"") }
+        else if c == 92 { out.push("\\\\") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else if c == 9 { out.push("\\t") }
+        else { out.push(byte_str(c)) }
+    }
+    out
+}
+
+pub fn sched_jstr(s: str) -> str {
+    "\"${sched_esc(s)}\""
+}
+
+pub fn sched_seed_json(s: SSeed) -> str {
+    let sym = match s.symbol.clone() {
+        .Some(x) => sched_jstr(x),
+        .None => "null".clone(),
+    }
+    "{\"path\":${sched_jstr(s.path.clone())},\"symbol\":$sym}"
+}
+
+pub fn sched_plan_json(id: str, base: str, p: SPlan, unresolved: Vec<str>) -> str {
+    let nodes = ""
+    let first = true
+    for nd in p.nodes.clone() {
+        if !first { nodes.push(",") }
+        first = false
+        let claims = ""
+        let cf = true
+        for c in nd.claims.clone() {
+            if !cf { claims.push(",") }
+            cf = false
+            claims.push(sched_seed_json(c))
+        }
+        let deps = ""
+        let df = true
+        for d in nd.deps.clone() {
+            if !df { deps.push(",") }
+            df = false
+            deps.push("$d")
+        }
+        let contr = if nd.contract { "true" } else { "false" }
+        nodes.push("{\"claims\":[$claims],\"contract\":$contr,\"deps\":[$deps],\"index\":${nd.index},\"level\":${nd.level},\"name\":${sched_jstr(nd.name.clone())}}")
+    }
+    let un = ""
+    let uf = true
+    for u in unresolved {
+        if !uf { un.push(",") }
+        uf = false
+        un.push(sched_jstr(u))
+    }
+    "{\"base\":${sched_jstr(base)},\"nodes\":[$nodes],\"plan\":${sched_jstr(id)},\"unresolved\":[$un],\"width\":${p.width}}"
+}
+
+pub fn sched_seed_text(s: SSeed) -> str {
+    match s.symbol.clone() {
+        .Some(x) => "${s.path}::$x".clone(),
+        .None => s.path.clone(),
+    }
+}
+
+pub fn sched_plan_text(p: SPlan) -> str {
+    let s = ""
+    if p.nodes.len() == 0 {
+        s.push("The task names no files or symbols of this repository.\n")
+        return s
+    }
+    s.push("${p.nodes.len()} node(s), width ${p.width}:\n")
+    for nd in p.nodes.clone() {
+        let after = ""
+        if nd.deps.len() > 0 {
+            let names: Vec<str> = Vec.new()
+            for d in nd.deps.clone() {
+                names.push(p.nodes[d].name.clone())
+            }
+            after = " after ${std.text.join(names, ", ")}".clone()
+        }
+        let tag = if nd.contract { " (contract)" } else { "" }
+        s.push("${nd.index + 1}. ${nd.name}$tag$after\n")
+        for c in nd.claims.clone() {
+            s.push("     ${sched_seed_text(c)}\n")
+        }
+    }
+    s
+}
+
+pub fn sched_tree_at(repo: Repo, head: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs, std.sys.Stdio } {
+    let out: Vec<(str, Vec<u8>)> = Vec.new()
+    let db = open_object_db(repo)
+    let tree = commit_tree_db(db, head) ?? return out
+    for tf in flatten_tree_db(db, tree) {
+        let p = tf.path.clone()
+        let code = lang_of(p.clone()).is_some()
+        if !code && p != "go.mod" { continue }
+        match db_read_object(db, tf.sha.clone()) {
+            .Some(obj) => out.push((p.clone(), obj.data)),
+            .None => (),
+        }
+    }
+    out
+}
+
+fn sched_landed(db_path: str, name: str) -> bool needs { std.sys.Fs } {
+    let db = open_store(db_path.clone()) ?? return false
+    let rec = (find_graft(mut db, name.clone())).ok() ?? Option.None
+    match rec {
+        .Some(g) => {
+            if g.state == "integrated" { db.close(); return true }
+        },
+        .None => (),
+    }
+    let ints = (list_integrations(mut db)).ok() ?? Vec.new()
+    db.close()
+    for it in ints {
+        if it.graft_name == name && it.state == "landed" { return true }
+    }
+    false
+}
+
+fn sched_insert_plan_claim(mut db: bsqlite.Database, graft_id: str, path: str, symbol: str, plan_id: str, order: i64) -> Result<(), str> needs { std.sys.Fs } {
+    let sql = "INSERT INTO claims (graft_id, path, symbol, scope, plan, plan_order) VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT (graft_id, path, symbol) DO UPDATE SET scope = CASE WHEN excluded.scope = 'prefix' THEN 'prefix' ELSE claims.scope END"
+    exec_params(mut db, sql, [
+        bsqlite.OwnedVal.text(graft_id),
+        bsqlite.OwnedVal.text(path),
+        bsqlite.OwnedVal.text(symbol),
+        bsqlite.OwnedVal.text("file"),
+        bsqlite.OwnedVal.text(plan_id),
+        bsqlite.OwnedVal.Int(order),
+    ])?
+    .Ok(())
+}
+
+pub fn sched_plan_id(head: str, task: str) -> str {
+    let h = std.hash.Blake3.derive_key("graft plan v1")
+    h.update(std.bytes.of_str(head).view_of())
+    h.update(std.bytes.of_str(task).view_of())
+    hex_lower(h.finish())[0..16].clone()
+}
+
+pub fn cmd_plan_sched(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, RawFs, std.sys.Random, std.sys.Process } {
+    let pos = positionals(args.clone(), va3("--root".clone(), "--backend".clone(), "--task".clone()))
+    if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft plan <task.md>") }
+    let task = read_text_file(pos[0].clone()) ?? return fail_code("failed", "reading ${pos[0]}: No such file or directory")
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let head = match resolve_head(root.repo.clone()) {
+        .Some(h) => h,
+        .None => return fail_code("failed", "Root has no commits"),
+    }
+    let tree = sched_tree_at(root.repo.clone(), head.clone())
+    let graph = sched_build_graph(tree)
+    let (found, unresolved) = sched_seeds_and_unresolved(task.clone(), graph.clone())
+    let p = sched_plan(graph.clone(), found.clone())
+    let id = sched_plan_id(head.clone(), task.clone())
+    let json = flag_present(args.clone(), "--json")
+    if json {
+        let j = sched_plan_json(id.clone(), head.clone(), p.clone(), unresolved.clone())
+        std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
+    } else {
+        let out = "Plan $id at ${cr_short(head.clone(), 7)} (${graph.files.len()} files in the graph)\n"
+        if unresolved.len() > 0 {
+            out.push("Not placed (no such file, directory or symbol yet): ${std.text.join(unresolved.clone(), ", ")}\n")
+        }
+        out.push(sched_plan_text(p.clone()))
+        std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    }
+    if flag_present(args.clone(), "--apply") {
+        if p.nodes.len() == 0 {
+            return fail_code("failed", "nothing to apply: the task names no files or symbols of this repository")
+        }
+        let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+        let live = (list_live_claims(mut db)).ok() ?? Vec.new()
+        db.close()
+        let live_here: Map<str, bool> = Map.new()
+        for c in live {
+            let pl = c.1.plan.clone()
+            match pl {
+                .Some(pid) => { if pid == id { live_here.insert(c.0.clone(), true) } },
+                .None => (),
+            }
+        }
+        let running = live_here.len()
+        for node in p.nodes.clone() {
+            let db0 = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+            let existing = (find_graft(mut db0, node.name.clone())).ok() ?? Option.None
+            db0.close()
+            let is_landed = match existing {
+                .Some(_) => true,
+                .None => sched_landed(root.db_path.clone(), node.name.clone()),
+            }
+            if is_landed { continue }
+            let waiting: Vec<str> = Vec.new()
+            for d in node.deps.clone() {
+                let dep_name = p.nodes[d].name.clone()
+                if !sched_landed(root.db_path.clone(), dep_name.clone()) {
+                    waiting.push(dep_name.clone())
+                }
+            }
+            if waiting.len() > 0 {
+                std.sys.Stdio.write_out("waiting  ${node.name} (after ${std.text.join(waiting, ", ")})\n") catch { _ => return 1 }
+                continue
+            }
+            if running >= p.width {
+                std.sys.Stdio.write_out("waiting  ${node.name} (width ${p.width} reached)\n") catch { _ => return 1 }
+                continue
+            }
+            let newargs: Vec<str> = Vec.new()
+            newargs.push(node.name.clone())
+            newargs.push("--quiet".clone())
+            match flag_value(args.clone(), "--backend") {
+                .Some(b) => {
+                    newargs.push("--backend".clone())
+                    newargs.push(b)
+                },
+                .None => (),
+            }
+            let rc = cmd_new(ctx.clone(), newargs)
+            if rc != 0 { return rc }
+            let db1 = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+            let rec = (find_graft(mut db1, node.name.clone())).ok() ?? Option.None
+            match rec {
+                .Some(g) => {
+                    for c in node.claims.clone() {
+                        let sym = match c.symbol.clone() { .Some(x) => x, .None => "".clone() }
+                        if sched_insert_plan_claim(mut db1, g.id.clone(), c.path.clone(), sym, id.clone(), node.index.to_i64()).is_err() {
+                            db1.close()
+                            return fail_code("failed", "cannot record the claim")
+                        }
+                    }
+                },
+                .None => {
+                    db1.close()
+                    return fail_code("failed", "cannot find graft ${node.name}")
+                },
+            }
+            db1.close()
+            let count: u64 = node.claims.len()
+            running += 1
+            std.sys.Stdio.write_out("created  ${node.name} ($count claim(s))\n") catch { _ => return 1 }
+            count += 0
+        }
+    }
+    0
+}
