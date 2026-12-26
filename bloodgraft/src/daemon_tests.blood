@@ -1,0 +1,61 @@
+namespace bloodgraft
+
+test "rpc shapes: ping, stats, mounts, errors and shutdown" {
+    provide { std.sys.Host } {
+        let state = DaemonState { home: "/tmp/bgdaemon-test-home", started_ms: now_ms(), mounts: Vec.new(), stopping: false }
+        let (ping, stop1) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{}}")
+        assert !stop1
+        assert ping.starts_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"pid\":")
+        assert ping.contains("\"version\":\"$VERSION\"")
+        let (stats, stop2) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"stats\",\"params\":{}}")
+        assert !stop2
+        assert stats.contains("\"cache_hits\":0")
+        assert stats.contains("\"mounts\":0")
+        let (mounts, _s3) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"mounts\",\"params\":{}}")
+        assert mounts == "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":[]}"
+        let (bogus, _s4) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"bogus\",\"params\":{}}")
+        assert bogus.contains("\"code\":-32601")
+        assert bogus.contains("no method \\\"bogus\\\"")
+        let (badroot, _s5) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"mount\",\"params\":{\"root\":\"bad\",\"graft\":\"a\"}}")
+        assert badroot.contains("\"code\":-32602")
+        assert badroot.contains("bad Root ID")
+        let (missing, _s6) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"mount\",\"params\":{}}")
+        assert missing.contains("missing field `root`")
+        let (badjson, _s7) = dispatch(mut state, "not json")
+        assert badjson.contains("\"code\":-32700")
+        let (wrongver, _s8) = dispatch(mut state, "{\"jsonrpc\":\"1.0\",\"id\":8,\"method\":\"ping\"}")
+        assert wrongver.contains("jsonrpc must be")
+        let (gc, _s9) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"gc\",\"params\":{\"root\":\"00000000000000000000000000000000\"}}")
+        assert gc == "{\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"blobs\":0,\"bytes\":0}}"
+        let (unmount, _s10) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"unmount\",\"params\":{\"root\":\"00000000000000000000000000000000\",\"graft\":\"a\"}}")
+        assert unmount == "{\"jsonrpc\":\"2.0\",\"id\":10,\"result\":{\"lazy\":false,\"was_mounted\":false}}"
+        let (shut, stop) = dispatch(mut state, "{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"shutdown\",\"params\":{}}")
+        assert shut == "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":null}"
+        assert stop
+    }
+}
+
+test "daemon paths use the documented run directory and short sockets" {
+    provide { std.sys.Host } {
+        let i: u64 = 0
+        let deep = "x".clone()
+        while i < 20 { deep.push("0123456789") ; i += 1 }
+        let home = "/tmp/$deep"
+        assert run_dir(home.clone()) == "/tmp/$deep/run"
+        assert lock_file(home.clone()) == "/tmp/$deep/run/graftd.lock"
+        assert log_file(home.clone()) == "/tmp/$deep/run/graftd.log"
+        let snap = socket_path(home.clone())
+        assert snap.starts_with("/tmp/graft-")
+        assert snap.ends_with(".sock")
+        assert snap.len() <= 100
+        let short = "/tmp/bg-home"
+        assert socket_path(short.clone()) == "/tmp/bg-home/run/graftd.sock"
+    }
+}
+
+test "client reports not running when no socket exists" {
+    provide { std.sys.Host } {
+        let c = connect("/tmp/bg-no-such-home".clone())
+        assert c.is_none()
+    }
+}

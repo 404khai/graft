@@ -1,0 +1,51 @@
+namespace bloodgraft
+
+test "finds the repository top and detects reflink support" {
+    provide { std.sys.Host, std.os.Libc, RawFs } {
+        let base = "/tmp/bgdoctor-test-${std.os.current_pid()}"
+        std.sys.Fs.make_dir_all(base.clone()) catch { _ => () }
+        let gitdir = path_join(base.clone(), ".git".clone())
+        std.sys.Fs.make_dir_all(gitdir.clone()) catch { _ => () }
+        let sub = path_join(base.clone(), "src/deep".clone())
+        std.sys.Fs.make_dir_all(sub.clone()) catch { _ => () }
+        let t = find_doc_target(sub.clone())
+        match t {
+            .Some(tv) => {
+                assert tv.is_git
+                assert tv.top == base
+                assert tv.probe_dir == gitdir
+            },
+            .None => assert false,
+        }
+        let fs = fs_type_of(base.clone())
+        assert fs.is_some()
+        match probe_reflink_dir(gitdir.clone()) {
+            .Ok(_) => (),
+            .Err(e) => { dbg(e); assert false },
+        }
+        // the probe leaves nothing behind
+        let entries: Vec<std.sys.DirEntry> = try { std.sys.Fs.list(gitdir.clone())? } catch { _ => Vec.new() }
+        assert entries.len() == 0
+        std.sys.Fs.remove_tree(base.clone()) catch { _ => () }
+    }
+}
+
+test "fs type names map to graft's vocabulary" {
+    assert map_fs_name("ext4".clone()) == "ext4"
+    assert map_fs_name("ext3".clone()) == "ext4"
+    assert map_fs_name("nfs4".clone()) == "nfs"
+    assert map_fs_name("fuse.sshfs".clone()) == "fuse"
+}
+
+test "space accounting walks a small tree" {
+    provide { std.sys.Host, std.os.Libc } {
+        let base = "/tmp/bgspace-test-${std.os.current_pid()}"
+        std.sys.Fs.make_dir_all(base.clone()) catch { _ => () }
+        match write_bytes(path_join(base.clone(), "a.txt".clone()), std.bytes.of_str("hello world"), 420) { .Ok(_) => (), .Err(_) => assert false }
+        match tree_usage(base.clone()) {
+            .Some(u) => assert u.allocated >= 11,
+            .None => assert false,
+        }
+        std.sys.Fs.remove_tree(base.clone()) catch { _ => () }
+    }
+}

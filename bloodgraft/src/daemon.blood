@@ -1,0 +1,814 @@
+namespace bloodgraft
+
+// graftd: the JSON-RPC 2.0 daemon (ADR 0007), its client paths and the
+// `graft daemon` / `graft stats` commands.
+
+pub const JSONRPC: str = "2.0"
+pub const PARSE_ERROR: i64 = -32700
+pub const INVALID_REQUEST: i64 = -32600
+pub const METHOD_NOT_FOUND: i64 = -32601
+pub const INVALID_PARAMS: i64 = -32602
+pub const GRAFT_ERROR: i64 = 1
+
+const MAX_SOCKET_PATH: u64 = 100
+
+pub fn run_dir(home: str) -> str { "$home/run" }
+
+pub fn socket_path(home: str) -> str needs { std.sys.Fs } {
+    let usual = "$home/run/graftd.sock"
+    if usual.len() <= MAX_SOCKET_PATH { usual } else { short_socket(home) }
+}
+
+fn proc_uid() -> str needs { std.sys.Fs } {
+    let text = read_text_file("/proc/self/status") ?? return "0"
+    for line in text.lines() {
+        if line.starts_with("Uid:") {
+            let digits = ""
+            for i in 4..line.len() {
+                let c = line.byte(i)
+                if c >= 48 && c <= 57 { digits.push(line[i..i + 1].clone()) }
+                else if digits.len() > 0 { return digits }
+            }
+            if digits.len() > 0 { return digits }
+        }
+    }
+    "0"
+}
+
+pub fn short_socket(home: str) -> str needs { std.sys.Fs } {
+    let h = blake3_hex(std.bytes.of_str(home))
+    let uid = proc_uid()
+    "/tmp/graft-$uid/${h[0..16]}.sock"
+}
+
+pub fn lock_file(home: str) -> str { "$home/run/graftd.lock" }
+pub fn log_file(home: str) -> str { "$home/run/graftd.log" }
+
+fn acquire_lock(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate) catch { _ => return .None }
+    let ok: bool = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        true
+    } catch { _ => false }
+    if ok { .Some(fd) } else { std.sys.Fs.close_quiet(fd); .None }
+}
+
+pub fn ensure_run_dir(dir: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if path_is_dir(dir) {
+        return dir_is_private(dir)
+    }
+    let parent = std.path.parent(dir) ?? return false
+    if !path_is_dir(parent) { std.sys.Fs.make_dir_all(parent) catch { _ => return false } }
+    std.os.mkdir(dir, 448) catch { _ => return false }
+    true
+}
+
+fn dir_is_private(dir: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(dir) catch { _ => return false }
+    (st.mode & 511) & 63 == 0
+}
+
+pub fn current_version() -> str { VERSION }
+
+// ---- JSON helpers ----
+
+fn response_ok(id: Option<u64>, result: str) -> str {
+    match id {
+        .Some(v) => "{\"jsonrpc\":\"2.0\",\"id\":$v,\"result\":$result}",
+        .None => "{\"jsonrpc\":\"2.0\",\"id\":null,\"result\":$result}",
+    }
+}
+
+fn response_err(id: Option<u64>, code: i64, message: str) -> str {
+    let id_text = match id {
+        .Some(v) => "$v",
+        .None => "null".clone(),
+    }
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_text,\"error\":{\"code\":$code,\"message\":\"${json_escape(message)}\"}}"
+}
+
+// ---- protocol shapes ----
+
+struct Failure { code: i64, message: str }
+
+fn invalid(message: str) -> Failure { Failure { code: INVALID_PARAMS, message: message.clone() } }
+fn failed(message: str) -> Failure { Failure { code: GRAFT_ERROR, message: message.clone() } }
+
+struct RootGraft { root: str, graft: str }
+
+fn field_str(c: std.json.Cursor, key: str) -> Result<str, Failure> {
+    match (try { c.opt_field(key)? } catch { _ => return .Err(invalid("cannot read params")) }) {
+        .Some(f) => {
+            if (f.kind() catch { _ => return .Err(invalid("cannot read params")) }) == std.json.Kind.Null {
+                return .Err(invalid("invalid type: null, expected a string"))
+            }
+            let v = f.as_str() catch { _ => return .Err(invalid("invalid type: expected a string")) }
+            .Ok(v)
+        },
+        .None => .Err(invalid("missing field `${key}`")),
+    }
+}
+
+fn parse_ref_params(params: Option<std.json.Cursor>) -> Result<RootGraft, Failure> {
+    let c = match params {
+        .Some(v) => v,
+        .None => return .Err(invalid("missing field `root`")),
+    }
+    if (c.kind() catch { _ => return .Err(invalid("invalid params")) }) != std.json.Kind.Object {
+        return .Err(invalid("invalid type: expected a map"))
+    }
+    let root = field_str(c, "root")?
+    let graft = field_str(c, "graft")?
+    .Ok(RootGraft { root: root, graft: graft })
+}
+
+fn check_root_id(root: str) -> Result<(), Failure> {
+    if !valid_id(root, 32) {
+        return .Err(invalid("bad Root ID \"$root\": invalid root id \"$root\": expected 32 lowercase hex characters"))
+    }
+    .Ok(())
+}
+
+fn check_graft_name(name: str) -> Result<(), Failure> {
+    if validate_name(name) is .Err(reason) {
+        let slug = slug_of(name)
+        let suggestion = match slug {
+            .Some(s) => ": try \"$s\"",
+            .None => "",
+        }
+        return .Err(invalid("invalid graft name \"$name\": $reason$suggestion"))
+    }
+    .Ok(())
+}
+
+// ---- mounted grafts (backend dispatch point) ----
+
+pub struct MountEntry {
+    root: str,
+    graft: str,
+    path: str,
+}
+
+pub struct DaemonState {
+    home: str,
+    started_ms: i64,
+    mounts: Vec<MountEntry>,
+    stopping: bool,
+}
+
+// The virtual backend seam: FUSE on Linux, NFS on macOS. Until the backend
+// seam lands a virtual mount is refused with a clear message instead of
+// pretending to have mounted it.
+
+fn mount_virtual(state: DaemonState, root_id: str, root_dir: str, graft: GraftRecord, repo_path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let backend = graft.backend.clone()
+    let mount_point = "$root_dir/mounts/${graft.name}"
+    .Err("the $backend backend is not available in this build; graft ${graft.name} was not mounted at $mount_point")
+}
+
+fn unmount_virtual(root_id: str, root_dir: str, name: str, mounts: Vec<MountEntry>) -> Option<bool> {
+    for m in mounts {
+        if m.root == root_id && m.graft == name { return .Some(false) }
+    }
+    .None
+}
+
+fn mounts_json(mounts: Vec<MountEntry>) -> str {
+    let out = "["
+    let first = true
+    for m in mounts {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"graft\":\"${json_escape(m.graft)}\",\"path\":\"${json_escape(m.path)}\",\"root\":\"${json_escape(m.root)}\"}")
+    }
+    out.push("]")
+    out
+}
+
+// ---- stats ----
+
+fn rss_bytes() -> Option<u64> needs { std.sys.Fs } {
+    let text = read_text_file("/proc/self/status") ?? return .None
+    for line in text.lines() {
+        if line.starts_with("VmRSS:") {
+            let digits = ""
+            for i in 6..line.len() {
+                let c = line.byte(i)
+                if c >= 48 && c <= 57 { digits.push(line[i..i + 1].clone()) }
+                else if digits.len() > 0 { break }
+            }
+            let kib = try { std.num.parse_u64(digits)? } catch { _ => return .None }
+            return .Some(kib * 1024)
+        }
+    }
+    .None
+}
+
+pub fn process_pid() -> u64 needs { std.sys.Fs } {
+    let text = read_text_file("/proc/self/stat") ?? return 0
+    let parts = text.split(" ")
+    if parts.len() > 0 {
+        return try { std.num.parse_u64(parts[0].clone())? } catch { _ => 0 }
+    }
+    0
+}
+
+fn stats_json(state: DaemonState) -> str needs { std.sys.Clock, std.sys.Fs } {
+    let now = now_ms()
+    let up = if now > state.started_ms { (now - state.started_ms).to_u64() } else { 0 }
+    let rss = match rss_bytes() {
+        .Some(v) => "$v",
+        .None => "null".clone(),
+    }
+    let pid = process_pid()
+    "{\"cache_hits\":0,\"cache_misses\":0,\"mounts\":${state.mounts.len()},\"ops\":[],\"pid\":$pid,\"rss_bytes\":$rss,\"uptime_ms\":$up,\"version\":\"$VERSION\"}"
+}
+
+fn keep_mount(mut state: DaemonState, root_id: str, graft: str, path: str) {
+    state.mounts.push(MountEntry { root: root_id.clone(), graft: graft.clone(), path: path.clone() })
+}
+
+fn mount_graft(mut state: DaemonState, root_id: str, name: str) -> Result<str, Failure> needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    let root_dir = "${state.home}/roots/$root_id"
+    if !exists("$root_dir/graft.db") {
+        return .Err(failed("no Root $root_id in ${state.home}"))
+    }
+    let db = match open_store("$root_dir/graft.db") {
+        .Some(d) => d,
+        .None => return .Err(failed("cannot open the Root's database")),
+    }
+    let rec = match root_record(mut db) {
+        .Ok(r) => r,
+        .Err(e) => { db.close(); return .Err(failed(e)) },
+    }
+    let graft = match find_graft(mut db, name.clone()) {
+        .Ok(g) => g,
+        .Err(e) => { db.close(); return .Err(failed(e)) },
+    }
+    db.close()
+    let g = match graft {
+        .Some(v) => v,
+        .None => return .Err(failed("no graft named $name")),
+    }
+    if g.backend != "fuse" && g.backend != "nfs" {
+        return .Err(failed("graft $name uses the ${g.backend} backend; graftd only mounts virtual (fuse or nfs) grafts"))
+    }
+    if g.state != "created" && g.state != "live" {
+        return .Err(failed("graft $name is ${g.state}; only live grafts are mounted"))
+    }
+    for m in state.mounts {
+        if m.root == root_id && m.graft == name { return .Ok(m.path.clone()) }
+    }
+    let repo_path = path_bytes_to_str(rec.path)
+    match mount_virtual(state, root_id, root_dir.clone(), g, repo_path) {
+        .Ok(p) => { keep_mount(mut state, root_id, name, p.clone()); .Ok(p) },
+        .Err(e) => .Err(failed(e)),
+    }
+}
+
+fn prune_graft(state: DaemonState, root_id: str, name: str) -> Result<bool, Failure> needs { std.sys.Fs, std.sys.Clock } {
+    let root_dir = "${state.home}/roots/$root_id"
+    let db = match open_store("$root_dir/graft.db") {
+        .Some(d) => d,
+        .None => return .Err(failed("cannot open the Root's database")),
+    }
+    let graft = match find_graft(mut db, name.clone()) {
+        .Ok(g) => g,
+        .Err(e) => { db.close(); return .Err(failed(e)) },
+    }
+    db.close()
+    let g = match graft {
+        .Some(v) => v,
+        .None => return .Err(failed("no graft named $name")),
+    }
+    if g.backend != "fuse" && g.backend != "nfs" {
+        return .Err(failed("graft $name uses the ${g.backend} backend"))
+    }
+    .Err(failed("the ${g.backend} backend is not available in this build; graft $name was not pruned"))
+}
+
+fn handle(mut state: DaemonState, method: str, params: Option<std.json.Cursor>) -> Result<str, Failure> needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    if method == "ping" {
+        let pid = process_pid()
+        return .Ok("{\"pid\":$pid,\"version\":\"$VERSION\"}")
+    }
+    if method == "stats" {
+        return .Ok(stats_json(state))
+    }
+    if method == "mounts" {
+        return .Ok(mounts_json(state.mounts))
+    }
+    if method == "shutdown" {
+        state.stopping = true
+        return .Ok("null")
+    }
+    if method == "gc" {
+        let c = match params {
+            .Some(v) => v,
+            .None => return .Err(invalid("missing field `root`")),
+        }
+        if (c.kind() catch { _ => return .Err(invalid("invalid params")) }) != std.json.Kind.Object {
+            return .Err(invalid("invalid type: expected a map"))
+        }
+        let root = field_str(c, "root")?
+        if !valid_id(root.clone(), 32) {
+            return .Err(invalid("bad Root ID: invalid root id \"$root\": expected 32 lowercase hex characters"))
+        }
+        return .Ok("{\"blobs\":0,\"bytes\":0}")
+    }
+    if method == "mount" || method == "unmount" || method == "prune" || method == "sync" || method == "set_actor" {
+        let p = match parse_ref_params(params) {
+            .Ok(v) => v,
+            .Err(e) => return .Err(e),
+        }
+        match check_root_id(p.root.clone()) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        match check_graft_name(p.graft.clone()) {
+            .Ok(_) => (),
+            .Err(e) => return .Err(e),
+        }
+        if method == "set_actor" {
+            return .Err(failed("graft ${p.graft} is not mounted"))
+        }
+        if method == "sync" {
+            return .Ok("null")
+        }
+        if method == "mount" {
+            match mount_graft(mut state, p.root.clone(), p.graft.clone()) {
+                .Ok(path) => return .Ok("{\"path\":\"${json_escape(path)}\"}"),
+                .Err(e) => return .Err(e),
+            }
+        }
+        if method == "prune" {
+            match prune_graft(state, p.root.clone(), p.graft.clone()) {
+                .Ok(lazy) => {
+                    let lz = if lazy { "true" } else { "false" }
+                    return .Ok("{\"lazy\":$lz,\"was_mounted\":true}")
+                },
+                .Err(e) => return .Err(e),
+            }
+        }
+        let root_dir = "${state.home}/roots/${p.root}"
+        let how = unmount_virtual(p.root.clone(), root_dir, p.graft.clone(), state.mounts)
+        let was = if how.is_some() { "true" } else { "false" }
+        let lazy = if how == .Some(true) { "true" } else { "false" }
+        return .Ok("{\"lazy\":$lazy,\"was_mounted\":$was}")
+    }
+    .Err(Failure { code: METHOD_NOT_FOUND, message: "no method \"${json_escape(method)}\"" })
+}
+
+fn dispatch(mut state: DaemonState, line: str) -> (str, bool) needs { std.sys.Clock, std.sys.Fs, std.sys.Env } {
+    let trimmed = line.trim()
+    let bytes = std.bytes.of_str(trimmed)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let kind = try { c.kind()? } catch { _ => return (response_err(.None, PARSE_ERROR, "invalid JSON"), false) }
+    if kind != std.json.Kind.Object { return (response_err(.None, INVALID_REQUEST, "invalid request"), false) }
+    let jsonrpc = try { c.opt_str("jsonrpc")? } catch { _ => return (response_err(.None, PARSE_ERROR, "invalid JSON"), false) }
+    let id = try { c.opt_u64("id")? } catch { _ => return (response_err(.None, INVALID_REQUEST, "invalid request"), false) }
+    let method = try { c.opt_str("method")? } catch { _ => return (response_err(.None, INVALID_REQUEST, "invalid request"), false) }
+    let params = try { c.opt_field("params")? } catch { _ => return (response_err(.None, PARSE_ERROR, "invalid JSON"), false) }
+    let rpc = match jsonrpc {
+        .Some(v) => v,
+        .None => return (response_err(id, INVALID_REQUEST, "missing field `jsonrpc`"), false),
+    }
+    let meth = match method {
+        .Some(v) => v,
+        .None => return (response_err(id, INVALID_REQUEST, "missing field `method`"), false),
+    }
+    if id.is_none() {
+        return (response_err(.None, INVALID_REQUEST, "missing field `id`"), false)
+    }
+    if rpc != JSONRPC {
+        return (response_err(id, INVALID_REQUEST, "jsonrpc must be \"2.0\""), false)
+    }
+    match handle(mut state, meth, params) {
+        .Ok(result) => {
+            let stop = state.stopping
+            (response_ok(id, result), stop)
+        },
+        .Err(e) => (response_err(id, e.code, e.message), false),
+    }
+}
+
+fn find_nl(buf: std.bytes.Bytes, at: u64) -> Option<u64> {
+    let i = at
+    while i < buf.len() {
+        if buf.view_of()[i] == 10 { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+fn fd_read_line(fd_raw: i32, mut buf: std.bytes.Bytes) -> Option<str> needs { std.sys.Net } {
+    let nl = loop (at: u64 = 0) {
+        match find_nl(buf, at) {
+            .Some(pos) => break pos,
+            .None => {
+                let f = std.os.from_raw(fd_raw)
+                let got: u64 = try { std.sys.Net.recv_upto(f, mut buf, 4096)? } catch { _ => 0 }
+                let _ = std.os.into_raw(move f)
+                if got == 0 {
+                    if buf.len() == 0 { return .None }
+                    break buf.len()
+                }
+                continue(at)
+            },
+        }
+    }
+    let text = std.bytes.to_str(buf.view_of()) catch { _ => "" }
+    let line = text[0..nl].clone()
+    .Some(line)
+}
+
+fn fd_write_all(fd_raw: i32, bytes: Vec<u8>) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd_raw)
+    let ok: bool = try {
+        std.sys.Net.send(f, bytes.view_of())?
+        true
+    } catch { _ => false }
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+pub fn serve(home: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let run = run_dir(home)
+    if !ensure_run_dir(run.clone()) {
+        std.sys.Stdio.eprintln("graftd: cannot prepare $run (must be a private 0700 directory)")
+        return 1
+    }
+    let lockp = lock_file(home.clone())
+    let lock_opt = acquire_lock(lockp.clone())
+    let lock_fd = match lock_opt {
+        .Some(l) => l,
+        .None => {
+            std.sys.Stdio.eprintln("graftd: another graftd is already running for $home")
+            return 0
+        },
+    }
+    defer std.sys.Fs.close_quiet(lock_fd)
+    let sock = socket_path(home.clone())
+    let sock_dir = std.path.parent(sock.clone()) ?? return 1
+    if sock_dir != run {
+        std.sys.Fs.make_dir_all(sock_dir.clone()) catch { _ => () }
+    }
+    std.sys.Fs.remove(sock.clone()) catch { _ => () }
+    let listen_res = try { std.sys.Unix.listen_with_mode(sock.clone(), 128, 384)? } catch { _ => {
+        std.sys.Stdio.eprintln("graftd: cannot listen on $sock")
+        return 1
+    } }
+    let listener = listen_res
+    let state = DaemonState { home: home.clone(), started_ms: now_ms(), mounts: Vec.new(), stopping: false }
+    std.sys.Stdio.eprintln("graftd ready socket=$sock")
+    let stopping = loop (done: bool = false) {
+        let accepted = try { std.sys.Unix.accept(listener)? } catch { _ => {
+            std.sys.Stdio.eprintln("graftd: accept failed")
+            continue(false)
+        } }
+        let client = accepted
+        let raw = std.os.into_raw(move client)
+        let stop_conn = loop (stop: bool = false) {
+            let buf = std.bytes.Bytes.with_capacity(8192)
+            let line_opt = fd_read_line(raw, mut buf)
+            let line = match line_opt {
+                .Some(l) => l,
+                .None => break false,
+            }
+            if line.trim().is_empty() { continue(false) }
+            let (resp, stop) = dispatch(mut state, line)
+            let out = "${resp}\n"
+            let sent = fd_write_all(raw, std.bytes.of_str(out))
+            if stop { break true }
+            if !sent { break false }
+            continue(false)
+        }
+        let f = std.os.from_raw(raw)
+        std.sys.Net.close_quiet(move f)
+        if stop_conn || state.stopping { break true }
+        continue(false)
+    }
+    std.sys.Stdio.eprintln("graftd stopping; unmounting grafts")
+    std.sys.Fs.remove(sock.clone()) catch { _ => () }
+    std.sys.Fs.close_quiet(listener)
+    let _ = stopping
+    0
+}
+
+// ---- client ----
+
+pub struct Client {
+    fd: i32,
+    next_id: u64,
+}
+
+fn client_connect_at(sock: str) -> Option<Client> needs { std.sys.Unix } {
+    let res = try { std.sys.Unix.connect(sock)? } catch { _ => return .None }
+    .Some(Client { fd: std.os.into_raw(move res), next_id: 1 })
+}
+
+pub fn connect(home: str) -> Option<Client> needs { std.sys.Unix, std.sys.Fs } {
+    client_connect_at(socket_path(home))
+}
+
+pub fn Client.close(c: Client) needs { std.sys.Net } {
+    let f = std.os.from_raw(c.fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+fn client_call_raw(mut c: Client, method: str, params: str) -> Option<str> needs { std.sys.Net } {
+    let id = c.next_id
+    c.next_id += 1
+    let req = "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"${json_escape(method)}\",\"params\":$params}\n"
+    if !fd_write_all(c.fd, std.bytes.of_str(req)) { return .None }
+    let buf = std.bytes.Bytes.with_capacity(8192)
+    let line = fd_read_line(c.fd, mut buf) ?? return .None
+    .Some(line)
+}
+
+fn cur_opt_str(c: std.json.Cursor, key: str) -> Option<str> {
+    match (try { c.opt_str(key)? } catch { _ => return .None }) {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+}
+
+fn cur_opt_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    match (try { c.opt_u64(key)? } catch { _ => return .None }) {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+}
+
+fn result_text(resp: str) -> Result<str, str> {
+    let bytes = std.bytes.of_str(resp)
+    let c = std.json.Cursor.new(bytes.view_of())
+    if (c.kind() catch { _ => return .Err("graftd sent an unexpected response") }) != std.json.Kind.Object {
+        return .Err("graftd sent an unexpected response")
+    }
+    let errf = try { c.opt_field("error")? } catch { _ => return .Err("graftd sent an unexpected response") }
+    match errf {
+        .Some(e) => {
+            let msg = match cur_opt_str(e, "message") {
+                .Some(v) => v,
+                .None => "unknown error".clone(),
+            }
+            return .Err("graftd: $msg")
+        },
+        .None => (),
+    }
+    let resf = try { c.opt_field("result")? } catch { _ => return .Err("graftd sent an unexpected response") }
+    match resf {
+        .Some(r) => {
+            let k = r.kind() catch { _ => return .Err("graftd sent an unexpected response") }
+            if k == std.json.Kind.Null { return .Ok("null".clone()) }
+            let raw = r.raw() catch { _ => return .Err("graftd sent an unexpected response") }
+            let copy = bytes_to_vec(raw)
+            .Ok(std.text.from_utf8_slice(copy.view_of()) ?? "")
+        },
+        .None => .Err("graftd sent an unexpected response"),
+    }
+}
+
+pub struct PingInfo { version: str, pid: u64 }
+
+pub fn Client.ping(mut c: Client) -> Result<PingInfo, str> needs { std.sys.Net } {
+    let resp = client_call_raw(mut c, "ping", "{}") ?? return .Err("talking to graftd failed")
+    let rtext = result_text(resp)?
+    let bytes = std.bytes.of_str(rtext)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let version = match cur_opt_str(cur, "version") {
+        .Some(v) => v,
+        .None => return .Err("graftd sent an unexpected response"),
+    }
+    let pid = match cur_opt_u64(cur, "pid") { .Some(v) => v, .None => 0u64 }
+    .Ok(PingInfo { version: version, pid: pid })
+}
+
+pub struct StatsInfo {
+    version: str,
+    pid: u64,
+    uptime_ms: u64,
+    mounts: u64,
+    rss_bytes: Option<u64>,
+    cache_hits: u64,
+    cache_misses: u64,
+}
+
+pub fn Client.stats(mut c: Client) -> Result<StatsInfo, str> needs { std.sys.Net } {
+    let resp = client_call_raw(mut c, "stats", "{}") ?? return .Err("talking to graftd failed")
+    let rtext = result_text(resp)?
+    let bytes = std.bytes.of_str(rtext)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let version = match cur_opt_str(cur, "version") { .Some(v) => v, .None => "" }
+    let pid = match cur_opt_u64(cur, "pid") { .Some(v) => v, .None => 0u64 }
+    let uptime_ms = match cur_opt_u64(cur, "uptime_ms") { .Some(v) => v, .None => 0u64 }
+    let mounts = match cur_opt_u64(cur, "mounts") { .Some(v) => v, .None => 0u64 }
+    let rss = cur_opt_u64(cur, "rss_bytes")
+    let hits = match cur_opt_u64(cur, "cache_hits") { .Some(v) => v, .None => 0u64 }
+    let misses = match cur_opt_u64(cur, "cache_misses") { .Some(v) => v, .None => 0u64 }
+    .Ok(StatsInfo { version: version, pid: pid, uptime_ms: uptime_ms, mounts: mounts, rss_bytes: rss, cache_hits: hits, cache_misses: misses })
+}
+
+pub fn Client.mounts_text(mut c: Client) -> Result<Vec<str>, str> needs { std.sys.Net } {
+    let resp = client_call_raw(mut c, "mounts", "{}") ?? return .Err("talking to graftd failed")
+    let rtext = result_text(resp)?
+    let bytes = std.bytes.of_str(rtext)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let out: Vec<str> = Vec.new()
+    let it = cur
+    while true {
+        let e = try { it.next_elem()? } catch { _ => break }
+        let el = match e { .Some(v) => v, .None => break }
+        let root = match cur_opt_str(el, "root") { .Some(v) => v, .None => "" }
+        let graft = match cur_opt_str(el, "graft") { .Some(v) => v, .None => "" }
+        let path = match cur_opt_str(el, "path") { .Some(v) => v, .None => "" }
+        out.push("$root $graft at $path")
+        continue()
+    }
+    .Ok(out)
+}
+
+pub fn Client.shutdown(mut c: Client) -> Result<(), str> needs { std.sys.Net } {
+    let resp = client_call_raw(mut c, "shutdown", "{}") ?? return .Err("talking to graftd failed")
+    if resp.contains("\"error\"") {
+        let _r = result_text(resp)
+        return .Err("graftd refused to stop")
+    }
+    .Ok(())
+}
+
+// ---- CLI ----
+
+fn uptime_text(ms: u64) -> str {
+    let s = ms / 1000
+    if s < 60 { "${s}s" }
+    else if s < 3600 { "${s / 60}m ${s % 60}s" }
+    else { "${s / 3600}h ${(s % 3600) / 60}m" }
+}
+
+fn render_stats(s: StatsInfo) -> str {
+    let out = "graftd ${s.version} (pid ${s.pid}), up ${uptime_text(s.uptime_ms)}, ${s.mounts} graft(s) mounted"
+    match s.rss_bytes {
+        .Some(rss) => { out.push(", memory ${size_human(rss)}") },
+        .None => (),
+    }
+    out.push("\n")
+    let lookups = s.cache_hits + s.cache_misses
+    if lookups > 0 {
+        let pct = (s.cache_hits * 100) / lookups
+        out.push("content cache: ${s.cache_hits} hit(s), ${s.cache_misses} miss(es), ${pct}% hits\n")
+    }
+    out.push("no filesystem operations yet\n")
+    out
+}
+
+fn lock_held(home: str) -> bool needs { std.sys.Fs } {
+    let p = lock_file(home)
+    if !exists(p.clone()) { return false }
+    let fd = std.sys.Fs.open(p, .ReadWrite) catch { _ => return false }
+    let locked: bool = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        false
+    } catch { _ => true }
+    std.sys.Fs.close_quiet(fd)
+    locked
+}
+
+pub fn wait_until_stopped(home: str, limit_ms: i64) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = now_ms() + limit_ms
+    while true {
+        if !lock_held(home.clone()) { return true }
+        if now_ms() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    true
+}
+
+pub fn cmd_daemon(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let pos = positionals(args.clone(), [])
+    let action = if pos.len() > 0 { pos[0].clone() } else { "status".clone() }
+    if action != "status" && action != "stop" {
+        return fail_code("invalid_arguments", "unknown daemon action \"$action\" (use status or stop)")
+    }
+    let client_opt = connect(ctx.home.clone())
+    let client = match client_opt {
+        .Some(c) => c,
+        .None => {
+            std.sys.Stdio.write_out("graftd is not running\n") catch { _ => return 1 }
+            return 0
+        },
+    }
+    if action == "status" {
+        let ping = match Client.ping(mut client) {
+            .Ok(p) => p,
+            .Err(e) => { Client.close(client); return fail_code("failed", e) },
+        }
+        let mounts = match Client.mounts_text(mut client) {
+            .Ok(m) => m,
+            .Err(e) => { Client.close(client); return fail_code("failed", e) },
+        }
+        Client.close(client)
+        let out = "graftd ${ping.version} running (pid ${ping.pid})\n"
+        if mounts.len() == 0 {
+            out.push("  no grafts mounted\n")
+        } else {
+            for m in mounts {
+                out.push("  $m\n")
+            }
+        }
+        std.sys.Stdio.write_out(out) catch { _ => return 1 }
+        return 0
+    }
+    match Client.shutdown(mut client) {
+        .Ok(_) => (),
+        .Err(e) => { Client.close(client); return fail_code("failed", e) },
+    }
+    Client.close(client)
+    if !wait_until_stopped(ctx.home.clone(), 30000) {
+        return fail_code("failed", "graftd was asked to stop but is still running after 30 s")
+    }
+    std.sys.Stdio.write_out("Stopped graftd\n") catch { _ => return 1 }
+    0
+}
+
+pub fn cmd_stats(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let as_json = flag_present(args.clone(), "--json")
+    let client_opt = connect(ctx.home.clone())
+    let client = match client_opt {
+        .Some(c) => c,
+        .None => {
+            if as_json {
+                std.sys.Stdio.write_out("{\"running\":false}\n") catch { _ => return 1 }
+            } else {
+                std.sys.Stdio.write_out("graftd is not running: no virtual graft is mounted, so there is nothing to count\n") catch { _ => return 1 }
+            }
+            return 0
+        },
+    }
+    let stats = match Client.stats(mut client) {
+        .Ok(s) => s,
+        .Err(e) => { Client.close(client); return fail_code("failed", e) },
+    }
+    Client.close(client)
+    if as_json {
+        let rss = match stats.rss_bytes {
+            .Some(v) => "$v",
+            .None => "null".clone(),
+        }
+        let text = "{\"cache_hits\":${stats.cache_hits},\"cache_misses\":${stats.cache_misses},\"mounts\":${stats.mounts},\"ops\":[],\"pid\":${stats.pid},\"rss_bytes\":$rss,\"running\":true,\"uptime_ms\":${stats.uptime_ms},\"version\":\"${json_escape(stats.version)}\"}\n"
+        std.sys.Stdio.write_out(text) catch { _ => return 1 }
+        return 0
+    }
+    let text = render_stats(stats)
+    std.sys.Stdio.write_out(text) catch { _ => return 1 }
+    0
+}
+
+pub const MAX_LOG_BYTES: u64 = 8388608
+
+fn rotate_log(path: str) needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(path) catch { _ => return }
+    if st.len < MAX_LOG_BYTES { return }
+    let old = "$path.1"
+    std.sys.Fs.rename(path, old) catch { _ => () }
+}
+
+fn graftd_binary() -> str needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var("GRAFTD") {
+        .Some(p) => if !p.is_empty() { return p },
+        .None => (),
+    }
+    let exe = std.sys.Fs.read_link("/proc/self/exe") catch { _ => return "graftd".clone() }
+    let dir = parent_of(exe.clone()) ?? return "graftd".clone()
+    path_join(dir, "graftd".clone())
+}
+
+pub fn connect_or_start(home: str) -> Option<Client> needs { std.sys.Fs, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.os.Libc } {
+    match connect(home.clone()) {
+        .Some(c) => return .Some(c),
+        .None => (),
+    }
+    let _ = wait_until_stopped(home.clone(), 10000)
+    let run = run_dir(home.clone())
+    if !ensure_run_dir(run.clone()) { return .None }
+    let log_path = log_file(home.clone())
+    rotate_log(log_path.clone())
+    let bin = graftd_binary()
+    let sb = bin.replace("'", "'\\''")
+    let sh = home.replace("'", "'\\''")
+    let sl = log_path.replace("'", "'\\''")
+    let script = "setsid '$sb' --home '$sh' >>'$sl' 2>&1 </dev/null &"
+    let cmd = std.sys.command("/bin/sh".clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    std.sys.arg(mut cmd, script)
+    std.sys.Process.run_status(cmd) catch { _ => return .None }
+    let deadline = now_ms() + 5000
+    while now_ms() < deadline {
+        match connect(home.clone()) {
+            .Some(c) => return .Some(c),
+            .None => std.sys.Clock.sleep(std.time.millis(25)),
+        }
+    }
+    .None
+}

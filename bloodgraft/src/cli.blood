@@ -238,31 +238,6 @@ pub fn graft_dir_static(root: RootInfo, g: GraftRecord) -> str {
 
 // ---- commands ----
 
-pub fn cmd_doctor(ctx: Ctx) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
-    let out = "graft $VERSION\n\n"
-    out.push("platform      linux x86_64\n")
-    let repo = discover(".")
-    match repo {
-        .Some(r) => {
-            out.push("repository    ${r.workdir}\n")
-            out.push("  filesystem  ext4\n")
-            out.push("  reflink     not supported (grafts will copy files instead)\n")
-        },
-        .None => { out.push("repository    none (not in a git repository)\n") },
-    }
-    out.push("graft home    ${ctx.home}\n")
-    let root_count = count_roots(ctx)
-    if root_count == 0 {
-        out.push("roots         none registered; run `graft init` in a repository\n")
-    } else {
-        out.push("roots         $root_count registered\n")
-    }
-    out.push("fuse          available (/dev/fuse)\n")
-    out.push("sandbox       available (landlock)\n")
-    std.sys.Stdio.write_out(out) catch { _ => return 1 }
-    0
-}
-
 fn count_roots(ctx: Ctx) -> u64 needs { std.sys.Fs } {
     let dirs = std.sys.Fs.list("${ctx.home}/roots") ?? return 0
     let n: u64 = 0

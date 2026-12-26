@@ -1,0 +1,983 @@
+namespace bloodgraft
+
+// `graft doctor`: real host probes for filesystem type, reflink support,
+// FUSE/NFS availability, sandbox mechanism, schema state and space use.
+
+pub struct DocReport {
+    text: str,
+    keys: Vec<str>,
+    vals: Vec<str>,
+}
+
+pub fn doc_new() -> DocReport {
+    DocReport { text: "graft $VERSION\n\n".clone(), keys: Vec.new(), vals: Vec.new() }
+}
+
+pub fn doc_add(mut r: DocReport, key: str, label: str, plain: str, json_value: str) {
+    r.text.push(doc_pad_label(label.clone()))
+    r.text.push(plain.clone())
+    r.text.push("\n")
+    r.keys.push(key.clone())
+    r.vals.push(json_value.clone())
+}
+
+fn doc_pad_label(label: str) -> str {
+    let out = label.clone()
+    let w = if label.len() > 14 { label.len() } else { 14 }
+    while out.len() < w { out.push(" ") }
+    out
+}
+
+fn doc_set(mut r: DocReport, key: str, json_value: str) {
+    r.keys.push(key.clone())
+    r.vals.push(json_value.clone())
+}
+
+fn doc_add_str(mut r: DocReport, key: str, label: str, plain: str) {
+    let j = "\"${json_escape(plain.clone())}\""
+    doc_add(mut r, key, label, plain, j)
+}
+
+fn doc_add_num(mut r: DocReport, key: str, label: str, plain: str, num: str) {
+    doc_add(mut r, key, label, plain, num)
+}
+
+fn doc_json_string(v: str) -> str { "\"${json_escape(v)}\"" }
+
+fn doc_json_opt(v: Option<str>) -> str {
+    match v {
+        .Some(s) => doc_json_string(s),
+        .None => "null".clone(),
+    }
+}
+
+fn doc_json_opt_u64(v: Option<u64>) -> str {
+    match v {
+        .Some(n) => "$n",
+        .None => "null".clone(),
+    }
+}
+
+pub fn doc_fields_json(r: DocReport) -> str {
+    let keys = r.keys
+    let vals = r.vals
+    // insertion sort by key so keys come out alphabetically like Rust's serde_json::Value
+    let idx: Vec<u64> = Vec.new()
+    for i in 0..keys.len() { idx.push(i) }
+    idx.sort_by { a, b => if keys[a] < keys[b] { .Less } else if keys[a] > keys[b] { .Greater } else { .Equal } }
+    let out = "{"
+    let first = true
+    for i in idx {
+        if !first { out.push(",") }
+        first = false
+        out.push("\"${json_escape(keys[i].clone())}\":${vals[i]}")
+    }
+    out.push("}")
+    out
+}
+
+// ---- filesystem probes ----
+
+pub struct DocTarget {
+    top: str,
+    is_git: bool,
+    probe_dir: str,
+}
+
+fn is_dot_git(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.lstat(path) catch { _ => return false }
+    true
+}
+
+fn find_doc_target(start: str) -> Option<DocTarget> needs { std.sys.Fs, std.sys.Env } {
+    let abs = canonical_abs(start) ?? return .None
+    let walked = loop (cur: str = abs.clone()) {
+        let dot = path_join(cur.clone(), ".git".clone())
+        if is_dot_git(dot.clone()) {
+            let probe = if path_is_dir(dot.clone()) { dot.clone() } else { cur.clone() }
+            break DocTarget { top: cur.clone(), is_git: true, probe_dir: probe }
+        }
+        match parent_of(cur.clone()) {
+            .Some(p) => {
+                if p == cur || p.len() == 0 { break DocTarget { top: abs.clone(), is_git: false, probe_dir: abs.clone() } }
+                continue(p)
+            },
+            .None => break DocTarget { top: abs.clone(), is_git: false, probe_dir: abs.clone() },
+        }
+    }
+    .Some(walked)
+}
+
+fn parent_of(path: str) -> Option<str> {
+    let r = try { std.path.parent(path)? } catch { _ => return .None }
+    .Some(r)
+}
+
+fn canonical_abs(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let r = try { std.sys.Fs.resolve(path)? } catch { _ => return .None }
+    let vv = r.clone()
+    while vv.len() > 1 && vv.ends_with("/") { vv = vv[0..vv.len() - 1].clone() }
+    .Some(vv)
+}
+
+pub fn fs_type_of(path: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let target = match canonical_abs(path) {
+        .Some(p) => p,
+        .None => path.clone(),
+    }
+    let best_mp = ""
+    let best_fs = ""
+    let mounts = read_text_file("/proc/mounts") ?? return .None
+    for line in mounts.lines() {
+        let parts = line.split(" ")
+        if parts.len() < 3 { continue }
+        let mp = unescape_mount(parts[1].clone())
+        if !path_under(target.clone(), mp.clone()) { continue }
+        if mp.len() >= best_mp.len() {
+            best_mp = mp.clone()
+            best_fs = map_fs_name(parts[2].clone())
+        }
+    }
+    if best_mp.is_empty() { .None } else { .Some(best_fs.clone()) }
+}
+
+fn unescape_mount(s: str) -> str {
+    s.replace("\\040", " ")
+}
+
+fn path_under(path: str, mp: str) -> bool {
+    if path == mp { return true }
+    if mp == "/" { return path.starts_with("/") }
+    if path.starts_with(mp.clone()) && path.len() > mp.len() {
+        return path.byte(mp.len()) == 47
+    }
+    false
+}
+
+fn map_fs_name(name: str) -> str {
+    if name == "ext2" || name == "ext3" || name == "ext4" { "ext4".clone() }
+    else if name == "nfs" || name == "nfs4" { "nfs".clone() }
+    else if name == "cifs" || name == "smb3" || name == "smbfs" { "smb".clone() }
+    else if name == "hfsplus" || name == "hfs" { "hfs".clone() }
+    else if name.starts_with("fuse") { "fuse".clone() }
+    else { name.clone() }
+}
+
+pub fn existing_ancestor(path: str) -> Option<str> needs { std.sys.Fs } {
+    let cur = path.clone()
+    let i = cur
+    let _ = i
+    if path_exists_nofollow(cur.clone()) { return .Some(cur) }
+    match parent_of(cur.clone()) {
+        .Some(p) => {
+            if p == cur || p.len() == 0 { .None } else { existing_ancestor(p) }
+        },
+        .None => .None,
+    }
+}
+
+pub fn same_filesystem(a: str, b: str) -> Option<bool> needs { std.sys.Fs } {
+    let sa = std.sys.Fs.stat(a) catch { _ => return .None }
+    let sb = std.sys.Fs.stat(b) catch { _ => return .None }
+    .Some(sa.dev == sb.dev && sa.dev != 0)
+}
+
+pub fn probe_reflink_dir(dir: str) -> Result<bool, str> needs { std.sys.Fs, std.os.Libc, RawFs, std.sys.Clock, std.sys.Random } {
+    let suffix = match random_id() { .Some(s) => s, .None => "${now_ms()}" }
+    let scratch = path_join(dir.clone(), ".graft-reflink-probe-$suffix".clone())
+    std.sys.Fs.make_dir_all(scratch.clone()) catch { _ => return .Err("cannot create the probe directory in $dir") }
+    let src = path_join(scratch.clone(), "src".clone())
+    let dst = path_join(scratch.clone(), "dst".clone())
+    let contents = "graft reflink probe\n"
+    if write_bytes(src.clone(), std.bytes.of_str(contents), 420).is_err() {
+        std.sys.Fs.remove_tree(scratch.clone()) catch { _ => () }
+        return .Err("cannot write the probe file")
+    }
+    let sfd = std.sys.Fs.open(src.clone(), .Read) catch { _ => return .Err("cannot open the probe file") }
+    let dfd = std.sys.Fs.open(dst.clone(), .CreateNew) catch { _ => {
+        std.sys.Fs.close_quiet(sfd)
+        return .Err("cannot create the probe target")
+    } }
+    let d_raw: i32 = dfd.borrow().raw_fd()
+    let s_raw: i32 = sfd.borrow().raw_fd()
+    let rc = RawFs.ioctl(d_raw, 0x40049409, s_raw)
+    std.sys.Fs.close_quiet(sfd)
+    std.sys.Fs.close_quiet(dfd)
+    let result: Result<bool, str> = if rc == 0 {
+        let data = read_text_file(dst.clone()) ?? ""
+        if data != contents { .Err("reflinked file has different contents") } else { .Ok(true) }
+    } else {
+        .Ok(false)
+    }
+    std.sys.Fs.remove_tree(scratch.clone()) catch { _ => () }
+    result
+}
+
+fn fuse_available() -> str needs { std.sys.Fs, std.sys.Env } {
+    if !path_exists_nofollow("/dev/fuse".clone()) {
+        return "unavailable (/dev/fuse is missing; is the fuse kernel module loaded?)".clone()
+    }
+    let h1 = find_program("fusermount3", "/usr/bin")
+    let helper = if h1.is_some() { h1 } else { find_program("fusermount", "/bin") }
+    match helper {
+        .Some(p) => "available (/dev/fuse, $p)".clone(),
+        .None => "unavailable (/dev/fuse exists but fusermount3 was not found; install fuse3)".clone(),
+    }
+}
+
+fn nfs_available() -> str needs { std.sys.Fs, std.sys.Env } {
+    let m1 = find_program("mount.nfs", "/usr/sbin")
+    let found = if m1.is_some() { m1 } else { find_program("mount.nfs", "/sbin") }
+    match found {
+        .Some(p) => "available ($p)".clone(),
+        .None => "unavailable (mount.nfs not found; install nfs-common or nfs-utils)".clone(),
+    }
+}
+
+fn is_exec(p: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat(p) catch { _ => return false }
+    st.kind == std.sys.FileKind.File && (st.mode & 73) != 0
+}
+
+fn find_program(name: str, extra: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    for d in path_env.split(":") {
+        if d.is_empty() { continue }
+        let cand = path_join(d.clone(), name.clone())
+        if is_exec(cand.clone()) { return .Some(cand) }
+    }
+    let cand = path_join(extra, name.clone())
+    if is_exec(cand.clone()) { .Some(cand) } else { .None }
+}
+
+fn sandbox_probe() -> (str, str) needs { std.sys.Fs } {
+    if std.os.linux() {
+        let lsm = read_text_file("/sys/kernel/security/lsm") ?? return ("landlock".clone(), "unavailable (landlock: cannot read /sys/kernel/security/lsm)".clone())
+        for m in lsm.trim().split(",") {
+            if m == "landlock" { return ("landlock".clone(), "available (landlock)".clone()) }
+        }
+        ("landlock".clone(), "unavailable (landlock: landlock is not in the active LSMs (${lsm.trim()}))".clone())
+    } else {
+        ("seatbelt".clone(), "unavailable (seatbelt: not supported on this platform)".clone())
+    }
+}
+
+// ---- dependency trees ----
+
+struct DepTree {
+    path: str,
+    manager: Option<str>,
+    version: Option<str>,
+    store: Option<str>,
+    trusted: bool,
+}
+
+fn dep_scan(top: str) -> Vec<DepTree> needs { std.sys.Fs } {
+    let found: Vec<DepTree> = Vec.new()
+    let level: Vec<str> = Vec.new()
+    level.push(top.clone())
+    let depth: u64 = 0
+    let cur_level = level
+    while depth <= 3 {
+        let next: Vec<str> = Vec.new()
+        for dir in cur_level.clone() {
+            let modules = path_join(dir.clone(), "node_modules".clone())
+            if path_is_dir(modules.clone()) {
+                found.push(dep_read(modules.clone(), top.clone()))
+            }
+            let entries = std.sys.Fs.list(dir.clone()) catch { _ => continue }
+            for e in entries {
+                if e.name == "node_modules" || e.name == ".git" { continue }
+                let ep = path_join(dir.clone(), e.name.clone())
+                if path_is_dir(ep.clone()) { next.push(ep.clone()) }
+            }
+        }
+        cur_level = next
+        depth += 1
+    }
+    found
+}
+
+fn rel_path(root: str, p: str) -> str {
+    if p == root { return "".clone() }
+    if p.starts_with(root.clone()) && p.len() > root.len() && p.byte(root.len()) == 47 {
+        return p[root.len() + 1..].clone()
+    }
+    p.clone()
+}
+
+fn dep_read(modules: str, root: str) -> DepTree needs { std.sys.Fs } {
+    let rel = rel_path(root, modules.clone())
+    let pnpm_marker = path_join(modules.clone(), ".modules.yaml".clone())
+    if exists(pnpm_marker.clone()) {
+        let text = read_text_file(pnpm_marker) ?? ""
+        let store = marker_value(text.clone(), "storeDir")
+        let version = marker_value(text.clone(), "packageManager")
+        let trusted = match store {
+            .Some(s) => path_is_dir(s.clone()),
+            .None => false,
+        }
+        return DepTree { path: rel, manager: .Some("pnpm".clone()), version: version, store: store, trusted: trusted }
+    }
+    let yarn1 = path_join(modules.clone(), ".yarn-integrity".clone())
+    let yarn2 = path_join(modules.clone(), ".yarn-state.yml".clone())
+    let npm = path_join(modules.clone(), ".package-lock.json".clone())
+    let mgr: Option<str> = if exists(yarn1) || exists(yarn2) { Option.Some("yarn".clone()) }
+        else if exists(npm) { Option.Some("npm".clone()) }
+        else { Option.None }
+    DepTree { path: rel, manager: mgr, version: .None, store: .None, trusted: false }
+}
+
+fn marker_value(text: str, key: str) -> Option<str> {
+    for line in text.lines() {
+        let t = line.trim()
+        let l = if t.starts_with("- ") { t[2..].trim().clone() } else { t.clone() }
+        if l.starts_with(key.clone()) && l.len() > key.len() && l.byte(key.len()) == 58 {
+            let v = l[key.len() + 1..].trim().clone()
+            if v.ends_with(",") { v = v[0..v.len() - 1].clone() }
+            if v.starts_with("\"") && v.ends_with("\"") && v.len() >= 2 { v = v[1..v.len() - 1].clone() }
+            if !v.is_empty() { return .Some(v) }
+        }
+    }
+    .None
+}
+
+fn deps_describe(trees: Vec<DepTree>) -> str {
+    if trees.len() == 0 {
+        return "none (no node_modules with a package-manager marker within 3 levels)".clone()
+    }
+    let parts: Vec<str> = Vec.new()
+    for t in trees {
+        let s = t.path.clone()
+        s.push(": ")
+        match t.manager {
+            .Some(m) => {
+                s.push(m.clone())
+                match t.version {
+                    .Some(v) => s.push(" ($v)"),
+                    .None => (),
+                }
+            },
+            .None => s.push("node_modules with no marker"),
+        }
+        match t.store {
+            .Some(store) => {
+                let state = if t.trusted { "trusted" } else { "store not here: pnpm would reinstall" }
+                s.push(", store $store ($state)")
+            },
+            .None => {
+                if t.manager == .Some("pnpm".clone()) { s.push(", store not recorded: pnpm would reinstall") }
+            },
+        }
+        parts.push(s)
+    }
+    std.text.join(parts, "; ")
+}
+
+fn deps_json(trees: Vec<DepTree>) -> str {
+    let out = "["
+    let first = true
+    for t in trees {
+        if !first { out.push(",") }
+        first = false
+        let trusted = if t.trusted { "true" } else { "false" }
+        out.push("{\"manager\":${doc_json_opt(t.manager)},\"path\":${doc_json_string(t.path)},\"store\":${doc_json_opt(t.store)},\"trusted\":$trusted,\"version\":${doc_json_opt(t.version)}}")
+    }
+    out.push("]")
+    out
+}
+
+// ---- space accounting ----
+
+fn blocks_of(path: str) -> u64 needs { std.sys.Fs, std.os.Libc } {
+    let st = std.os.lstat(path) catch { _ => return 0 }
+    let blocks = std.sys.stat_blocks(st)
+    if blocks <= 0 { 0 } else { (blocks * 512).to_u64() }
+}
+
+struct TreeUse {
+    allocated: u64,
+    newest: Option<i64>,
+}
+
+fn tree_usage(path: str) -> Option<TreeUse> needs { std.sys.Fs, std.os.Libc } {
+    let st = std.sys.Fs.lstat(path) catch { _ => return .None }
+    let own = blocks_of(path.clone())
+    let total = own
+    let newest: Option<i64> = mtime_ms(st)
+    if st.kind != std.sys.FileKind.Dir { return .Some(TreeUse { allocated: total, newest: newest }) }
+    let stack: Vec<str> = Vec.new()
+    stack.push(path.clone())
+    while stack.len() > 0 {
+        let dir = stack.pop() ?? break
+        let entries = std.sys.Fs.list(dir.clone()) catch { _ => return .None }
+        for e in entries {
+            let p = path_join(dir.clone(), e.name.clone())
+            let est = std.sys.Fs.lstat(p.clone()) catch { _ => continue }
+            total += blocks_of(p.clone())
+            match mtime_ms(est) {
+                .Some(t) => {
+                    match newest {
+                        .Some(old) => if t > old { newest = .Some(t) },
+                        .None => newest = .Some(t),
+                    }
+                },
+                .None => (),
+            }
+            if est.kind == std.sys.FileKind.Dir { stack.push(p.clone()) }
+        }
+    }
+    .Some(TreeUse { allocated: total, newest: newest })
+}
+
+fn mtime_ms(st: std.sys.Stat) -> Option<i64> {
+    let ns = st.modified.ns
+    if ns == 0 { .Some(0) } else { .Some(ns / 1000000) }
+}
+
+pub struct GraftSpace {
+    name: str,
+    state: str,
+    backend: Option<str>,
+    path: str,
+    on_disk: Option<u64>,
+    freed: Option<u64>,
+    shared: Option<u64>,
+    newest_write: Option<i64>,
+    note: Option<str>,
+}
+
+pub struct RootSpace {
+    worktree: Option<u64>,
+    git_dir: Option<u64>,
+    database: u64,
+    blobs: u64,
+    layers: u64,
+    other: u64,
+    grafts: Vec<GraftSpace>,
+    note: Option<str>,
+}
+
+pub struct RootInfoDoc {
+    id: Option<str>,
+    path: Option<str>,
+    dir: str,
+    found: Option<u64>,
+    standing: str,
+    written_by: Option<str>,
+    written_at: Option<str>,
+    error: Option<str>,
+}
+
+pub fn root_space_graft_data(s: RootSpace) -> u64 { s.database + s.blobs + s.layers + s.other }
+
+pub fn root_space_grafts_on_disk(s: RootSpace) -> Option<u64> {
+    let total: u64 = 0
+    let any = false
+    for g in s.grafts {
+        match g.on_disk {
+            .Some(v) => { total += v; any = true },
+            .None => (),
+        }
+    }
+    if any { .Some(total) } else { .None }
+}
+
+pub fn root_space_freed(s: RootSpace) -> Option<u64> {
+    let total: u64 = 0
+    let any = false
+    for g in s.grafts {
+        match g.freed {
+            .Some(v) => { total += v; any = true },
+            .None => (),
+        }
+    }
+    if any { .Some(total) } else { .None }
+}
+
+fn root_space_shared(s: RootSpace) -> Option<u64> {
+    match (root_space_grafts_on_disk(s.clone()), root_space_freed(s)) {
+        (.Some(a), .Some(b)) => .Some(a - b),
+        _ => .None,
+    }
+}
+
+fn root_space_total(s: RootSpace) -> u64 {
+    let t = s.database + s.blobs + s.layers + s.other
+    match s.worktree { .Some(v) => t += v, .None => () }
+    match s.git_dir { .Some(v) => t += v, .None => () }
+    match root_space_grafts_on_disk(s) { .Some(v) => t += v, .None => () }
+    t
+}
+
+fn root_space_unmeasured(s: RootSpace) -> u64 {
+    let n: u64 = 0
+    for g in s.grafts {
+        if g.on_disk.is_none() { n += 1 }
+    }
+    n
+}
+
+fn space_measure(dir: str, root_path: Option<str>) -> RootSpace needs { std.sys.Fs, std.os.Libc } {
+    let s = RootSpace { worktree: .None, git_dir: .None, database: 0, blobs: 0, layers: 0, other: 0, grafts: Vec.new(), note: .None }
+    let entries = std.sys.Fs.list(dir.clone()) catch { _ => {
+        s.note = .Some("cannot read $dir")
+        return s
+    } }
+    for e in entries {
+        let p = path_join(dir.clone(), e.name.clone())
+        if e.name == "mounts" { continue }
+        let b = match tree_usage(p.clone()) {
+            .Some(u) => u.allocated,
+            .None => 0,
+        }
+        if e.name == "blobs" { s.blobs = b }
+        else if e.name == "layers" { s.layers = b }
+        else if e.name.starts_with("graft.db") { s.database += b }
+        else { s.other += b }
+    }
+    match root_path {
+        .Some(rp) => {
+            if path_is_dir(rp.clone()) {
+                let whole = match tree_usage(rp.clone()) { .Some(u) => u.allocated, .None => 0 }
+                let git = path_join(rp.clone(), ".git".clone())
+                if path_is_dir(git.clone()) {
+                    let gb = match tree_usage(git.clone()) { .Some(u) => u.allocated, .None => 0 }
+                    s.git_dir = .Some(gb)
+                    s.worktree = .Some(if whole >= gb { whole - gb } else { 0 })
+                } else {
+                    s.worktree = .Some(whole)
+                }
+            }
+        },
+        .None => (),
+    }
+    let dbp = path_join(dir.clone(), "graft.db".clone())
+    match open_store(dbp) {
+        .Some(db) => {
+            let grafts = list_grafts(mut db, false)
+            db.close()
+            match grafts {
+                .Ok(gs) => {
+                    for g in gs {
+                        s.grafts.push(measure_graft(dir.clone(), g))
+                    }
+                },
+                .Err(e) => { s.note = .Some(e) },
+            }
+        },
+        .None => { s.note = .Some("cannot open $dir/graft.db".clone()) },
+    }
+    s.grafts.sort_by { a, b => {
+        let av = match a.on_disk { .Some(v) => v, .None => 0 }
+        let bv = match b.on_disk { .Some(v) => v, .None => 0 }
+        if bv > av { .Less } else if bv < av { .Greater } else if a.name < b.name { .Less } else if a.name > b.name { .Greater } else { .Equal }
+    } }
+    s
+}
+
+fn measure_graft(dir: str, g: GraftRecord) -> GraftSpace needs { std.sys.Fs, std.os.Libc } {
+    let path = path_join(path_join(dir.clone(), "mounts".clone()), g.name.clone())
+    let sp = GraftSpace { name: g.name.clone(), state: g.state.clone(), backend: .Some(g.backend.clone()), path: path.clone(), on_disk: .None, freed: .None, shared: .None, newest_write: .None, note: .None }
+    if g.backend == "fuse" || g.backend == "nfs" {
+        sp.note = .Some("${g.backend} graft, not walked")
+        return sp
+    }
+    match tree_usage(path.clone()) {
+        .Some(u) => {
+            sp.on_disk = .Some(u.allocated)
+            sp.freed = .Some(u.allocated)
+            sp.shared = .Some(0)
+            sp.newest_write = u.newest
+        },
+        .None => { sp.note = .Some("cannot measure $path".clone()) },
+    }
+    sp
+}
+
+fn ago(then: i64, now: i64) -> str {
+    let secs = (now - then) / 1000
+    if secs < 0 { secs = 0 }
+    if secs < 60 { "just now".clone() }
+    else if secs < 3600 { "${secs / 60}m ago" }
+    else if secs < 86400 { "${secs / 3600}h ago" }
+    else if secs < 2592000 { "${secs / 86400}d ago" }
+    else if secs < 31536000 { "${secs / 604800}w ago" }
+    else { "${secs / 31536000}y ago" }
+}
+
+fn graft_line(g: GraftSpace, now: i64) -> str {
+    let freed = match g.freed {
+        .Some(f) => {
+            let s = "pruning frees ${size_human(f)}"
+            match g.shared {
+                .Some(sh) => if sh > 0 { s.push(", ${size_human(sh)} shared with Root and layers") },
+                .None => (),
+            }
+            s
+        },
+        .None => match g.note { .Some(n) => n.clone(), .None => "unknown".clone() },
+    }
+    let when = match g.newest_write {
+        .Some(at) => "last written ${ago(at, now)}",
+        .None => "last write unknown".clone(),
+    }
+    let backend = match g.backend {
+        .Some(b) => if b == "reflink" { "" } else { " $b" },
+        .None => "",
+    }
+    let on = match g.on_disk { .Some(v) => size_human(v), .None => "unmeasured".clone() }
+    "${g.name}  ${g.state}$backend: $on on disk, $freed; $when"
+}
+
+fn space_text(name: str, space: RootSpace, now: i64) -> str {
+    let out = ""
+    let total = "${size_human(root_space_total(space.clone()))} in all"
+    if space.grafts.len() > 1 { total.push(", ${space.grafts.len()} grafts") }
+    out.push(doc_pad_label("space".clone()))
+    out.push("$name: $total\n")
+    let parts: Vec<str> = Vec.new()
+    match space.worktree { .Some(t) => parts.push("root tree ${size_human(t)}"), .None => () }
+    match space.git_dir { .Some(g) => parts.push("root .git ${size_human(g)}"), .None => () }
+    let data = root_space_graft_data(space.clone())
+    if data > 0 {
+        let inner = "database ${size_human(space.database)}"
+        if space.blobs > 0 { inner.push(", delta blobs ${size_human(space.blobs)}") }
+        if space.layers > 0 { inner.push(", layers ${size_human(space.layers)}") }
+        if space.other > 0 { inner.push(", logs and other ${size_human(space.other)}") }
+        parts.push("graft data ${size_human(data)} ($inner)")
+    }
+    if parts.len() > 0 {
+        out.push("              ")
+        out.push(std.text.join(parts, " + "))
+        out.push("\n")
+    }
+    if space.worktree.is_some() || space.git_dir.is_some() {
+        out.push("              root tree and .git are Root's own: a graft copies or reflinks them, and pruning a graft frees none of these bytes\n")
+    }
+    let on_disk = root_space_grafts_on_disk(space.clone())
+    let freed = root_space_freed(space.clone())
+    match (on_disk, freed) {
+        (.Some(od), .Some(fr)) => {
+            out.push(doc_pad_label("  grafts".clone()))
+            out.push("${size_human(od)} on disk in ${space.grafts.len()} graft(s); pruning them all frees ${size_human(fr)}, the rest (${size_human(od - fr)}) is shared with Root and the layer cache\n")
+        },
+        (.Some(od), .None) => {
+            out.push(doc_pad_label("  grafts".clone()))
+            out.push("${size_human(od)} on disk in ${space.grafts.len()} graft(s); none of it could be split into shared and unshared bytes, so pruning's gain is unknown\n")
+        },
+        _ => {
+            out.push(doc_pad_label("  grafts".clone()))
+            out.push("no graft's working tree could be measured\n")
+        },
+    }
+    for g in space.grafts.clone() {
+        out.push("                ")
+        out.push(graft_line(g, now))
+        out.push("\n")
+    }
+    match space.note {
+        .Some(note) => { out.push("                $note\n") },
+        .None => (),
+    }
+    out
+}
+
+fn space_json(root: RootInfoDoc, space: RootSpace) -> str {
+    let parts = "{\"directory\":${doc_json_string(root.dir.clone())}"
+    parts.push(",\"freed_by_prune_bytes\":${doc_json_opt_u64(root_space_freed(space.clone()))}")
+    parts.push(",\"git_dir_bytes\":${doc_json_opt_u64(space.git_dir)}")
+    parts.push(",\"graft_data_bytes\":${root_space_graft_data(space.clone())}")
+    parts.push(",\"graft_data_parts\":{\"database\":${space.database},\"delta_blobs\":${space.blobs},\"layers\":${space.layers},\"logs_and_other\":${space.other}}")
+    parts.push(",\"grafts\":[")
+    let firstg = true
+    for g in space.grafts.clone() {
+        if !firstg { parts.push(",") }
+        firstg = false
+        parts.push("{\"backend\":${doc_json_opt(g.backend)},\"freed_by_prune_bytes\":${doc_json_opt_u64(g.freed)},\"name\":${doc_json_string(g.name)},\"newest_write_at\":${doc_json_opt(match g.newest_write { .Some(t) => .Some(rfc3339(t)), .None => .None })},\"note\":${doc_json_opt(g.note)},\"on_disk_bytes\":${doc_json_opt_u64(g.on_disk)},\"path\":${doc_json_string(g.path)},\"shared_bytes\":${doc_json_opt_u64(g.shared)},\"state\":${doc_json_string(g.state)}}")
+    }
+    parts.push("]")
+    parts.push(",\"grafts_on_disk_bytes\":${doc_json_opt_u64(root_space_grafts_on_disk(space.clone()))}")
+    parts.push(",\"id\":${doc_json_opt(root.id)}")
+    parts.push(",\"path\":${doc_json_opt(root.path)}")
+    parts.push(",\"shared_bytes\":${doc_json_opt_u64(root_space_shared(space.clone()))}")
+    parts.push(",\"total_bytes\":${root_space_total(space.clone())}")
+    parts.push(",\"unmeasured_grafts\":${root_space_unmeasured(space.clone())}")
+    parts.push(",\"worktree_bytes\":${doc_json_opt_u64(space.worktree)}")
+    parts.push("}")
+    parts
+}
+
+// ---- roots ----
+
+fn written_by_of(rdir: str) -> (Option<str>, Option<str>) needs { std.sys.Fs } {
+    let p = path_join(rdir.clone(), "written-by".clone())
+    if !exists(p.clone()) { return (.None, .None) }
+    let text = read_text_file(p) ?? return (.None, .None)
+    let version: Option<str> = .None
+    let opened: Option<str> = .None
+    for line in text.lines() {
+        if line.starts_with("version=") { version = .Some(line[8..].trim().clone()) }
+        if line.starts_with("opened=") { opened = .Some(line[7..].trim().clone()) }
+    }
+    (version, opened)
+}
+
+fn inspect_root(dir: str) -> RootInfoDoc needs { std.sys.Fs } {
+    let dbp = path_join(dir.clone(), "graft.db".clone())
+    let (wb, wa) = written_by_of(dir.clone())
+    let doc = RootInfoDoc { id: .None, path: .None, dir: dir.clone(), found: .None, standing: "unreadable".clone(), written_by: wb, written_at: wa, error: .None }
+    match open_store(dbp) {
+        .None => {
+            doc.error = .Some("cannot open ${dbp}".clone())
+            return doc
+        },
+        .Some(db) => {
+            let ver = query_one_i64(mut db, "PRAGMA user_version")
+            match ver {
+                .Ok(v) => {
+                    if v >= 0 {
+                        doc.found = .Some(v.to_u64())
+                    }
+                },
+                .Err(e) => { doc.error = .Some(e.clone()) },
+            }
+            match root_record(mut db) {
+                .Ok(r) => {
+                    doc.id = .Some(r.id.clone())
+                    doc.path = .Some(path_bytes_to_str(r.path))
+                },
+                .Err(_) => {
+                    if doc.error.is_none() { doc.error = .Some("no root row".clone()) }
+                },
+            }
+            db.close()
+        },
+    }
+    doc.standing = match doc.found {
+        .Some(v) => if v == 14 { "current".clone() } else if v < 14 { "older".clone() } else { "newer".clone() },
+        .None => "unreadable".clone(),
+    }
+    doc
+}
+
+fn describe_root_doc(root: RootInfoDoc) -> str {
+    let name = match root.path { .Some(p) => p.clone(), .None => root.dir.clone() }
+    let writer = match root.written_by {
+        .Some(v) => "written by graft $v",
+        .None => "no writing graft recorded".clone(),
+    }
+    match root.written_at {
+        .Some(opened) => writer.push(", last opened $opened"),
+        .None => (),
+    }
+    if root.standing == "current" {
+        "$name: schema v14, current ($writer)".clone()
+    } else if root.standing == "older" {
+        let found = match root.found { .Some(v) => "$v", .None => "14".clone() }
+        let loses = match root.written_by {
+            .Some(v) => if v != VERSION { "graft $v will no longer be able to open it" } else { "older grafts will no longer be able to open it".clone() },
+            .None => "older grafts will no longer be able to open it".clone(),
+        }
+        "$name: schema v$found, older than this graft's v14; the next command that opens it migrates it, one way ($loses): $writer".clone()
+    } else if root.standing == "newer" {
+        let found = match root.found { .Some(v) => "$v", .None => "14".clone() }
+        "$name: schema v$found, newer than this graft's v14; this graft cannot open it ($writer); upgrade graft".clone()
+    } else {
+        let err = match root.error { .Some(e) => e.clone(), .None => "unknown error".clone() }
+        "$name: cannot read ${root.dir}/graft.db: $err".clone()
+    }
+}
+
+fn root_json(root: RootInfoDoc) -> str {
+    let found_j = match root.found { .Some(v) => "$v", .None => "null".clone() }
+    let dbp = path_join(root.dir.clone(), "graft.db".clone())
+    "{\"database\":${doc_json_string(dbp)},\"error\":${doc_json_opt(root.error)},\"id\":${doc_json_opt(root.id)},\"path\":${doc_json_opt(root.path)},\"schema_version\":$found_j,\"standing\":${doc_json_string(root.standing)},\"supported_schema_version\":14,\"written_at\":${doc_json_opt(root.written_at)},\"written_by\":${doc_json_opt(root.written_by)}}"
+}
+
+fn has_whitespace(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 32 || c == 9 || c == 10 { return true }
+    }
+    false
+}
+
+fn copy_warning_text(mode: str) -> str {
+    if mode == "once" { "once per Root and reason, then only in `graft new`'s counts ([fs] copy_warning)".clone() }
+    else if mode == "always" { "on every graft that copies files ([fs] copy_warning)".clone() }
+    else { "off; `graft new`'s counts still show copies ([fs] copy_warning)".clone() }
+}
+
+fn list_root_dirs(home: str) -> Vec<RootInfoDoc> needs { std.sys.Fs } {
+    let out: Vec<RootInfoDoc> = Vec.new()
+    let base = path_join(home.clone(), "roots".clone())
+    if !path_is_dir(base.clone()) { return out }
+    let entries = std.sys.Fs.list(base.clone()) catch { _ => return out }
+    for e in entries {
+        if e.name.len() != 32 { continue }
+        let dir = path_join(base.clone(), e.name.clone())
+        let dbp = path_join(dir.clone(), "graft.db".clone())
+        if !exists(dbp.clone()) { continue }
+        out.push(inspect_root(dir))
+    }
+    out
+}
+
+pub fn doctor_cmd(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, RawFs, std.sys.Random } {
+    let as_json = flag_present(args.clone(), "--json")
+    let no_space = flag_present(args.clone(), "--no-space")
+    let pos = positionals(args.clone(), [])
+    let start = if pos.len() > 0 { pos[0].clone() } else { ".".clone() }
+    let r = doc_new()
+    let healthy = true
+    let arch = match std.os.host_arch() {
+        .Some(a) => if a == std.os.CpuArch.Aarch64 { "aarch64" } else { "x86_64" },
+        .None => "x86_64",
+    }
+    let platform = if std.os.linux() { "linux $arch" } else if std.os.macos() { "macos $arch" } else { "unknown $arch" }
+    doc_add_str(mut r, "platform", "platform", platform.clone())
+
+    let target_opt = find_doc_target(start.clone())
+    let target_top: Option<str> = .None
+    let repo_fs: Option<str> = .None
+    match target_opt {
+        .Some(t) => {
+            target_top = .Some(t.top.clone())
+            let kind = if t.is_git { "" } else { " (not a git repository; checked this directory)" }
+            doc_add_str(mut r, "repository", "repository", "${t.top}$kind")
+            let fs = fs_type_of(t.top.clone())
+            match fs {
+                .Some(f) => {
+                    doc_add_str(mut r, "repository_filesystem", "  filesystem", f.clone())
+                    repo_fs = .Some(f.clone())
+                },
+                .None => {
+                    doc_add_str(mut r, "repository_filesystem", "  filesystem", "unknown")
+                },
+            }
+            let reflink_text = match probe_reflink_dir(t.probe_dir.clone()) {
+                .Ok(true) => "supported (FICLONE)".clone(),
+                .Ok(false) => "not supported (grafts will copy files instead)".clone(),
+                .Err(e) => {
+                    let hint = ""
+                    match repo_fs {
+                        .Some(f) => if f == "apfs" || f == "btrfs" || f == "bcachefs" { hint = "; ${f} normally supports reflinks" },
+                        .None => (),
+                    }
+                    "unknown (probe failed: $e$hint)".clone()
+                },
+            }
+            doc_add_str(mut r, "reflink", "  reflink", reflink_text)
+            let trees = dep_scan(t.top.clone())
+            let dj = deps_json(trees.clone())
+            doc_add_str(mut r, "deps", "deps", deps_describe(trees))
+            doc_set(mut r, "dependency_trees", dj)
+        },
+        .None => {
+            healthy = false
+            doc_add_str(mut r, "repository", "repository", "error: cannot inspect $start")
+        },
+    }
+
+    // graft home
+    let home_path = ctx.home.clone()
+    let source_text = if ctx.home_source == "env" { "from $$GRAFT_HOME" } else { "default" }
+    let exists_text = if path_is_dir(home_path.clone()) { "exists" } else { "not created yet" }
+    doc_add_str(mut r, "graft_home", "graft home", "$home_path ($source_text, $exists_text)")
+    if has_whitespace(home_path.clone()) {
+        doc_add_str(mut r, "graft_home_spaces", "  spaces", "graft paths contain a space: quote them in scripts (cd \"$(graft path NAME)\"), or set GRAFT_HOME to a path without one")
+    }
+    match existing_ancestor(home_path.clone()) {
+        .Some(ex) => {
+            match fs_type_of(ex.clone()) {
+                .Some(f) => {
+                    doc_add_str(mut r, "graft_home_filesystem", "  filesystem", f)
+                },
+                .None => {
+                    doc_add_str(mut r, "graft_home_filesystem", "  filesystem", "unknown (no existing ancestor)")
+                },
+            }
+            match target_top.clone() {
+                .Some(tp) => {
+                    match same_filesystem(ex, tp) {
+                        .Some(true) => doc_add_str(mut r, "same_filesystem", "  same fs", "yes"),
+                        .Some(false) => doc_add_str(mut r, "same_filesystem", "  same fs", "no (reflinks cannot cross filesystems; grafts will copy files)"),
+                        .None => doc_add_str(mut r, "same_filesystem", "  same fs", "unknown"),
+                    }
+                },
+                .None => (),
+            }
+        },
+        .None => {
+            doc_add_str(mut r, "graft_home_filesystem", "  filesystem", "unknown (no existing ancestor)")
+        },
+    }
+
+    // config
+    let cfg_path = path_join(home_path.clone(), "config.toml".clone())
+    let cfg_status = if exists(cfg_path.clone()) { "loaded" } else { "not present, using defaults" }
+    doc_add_str(mut r, "config", "config", "$cfg_path ($cfg_status)")
+    doc_add_str(mut r, "copy_warning", "  copy warn", copy_warning_text(ctx.config.copy_warning.clone()))
+
+    // roots + space
+    let roots = list_root_dirs(home_path.clone())
+    let roots_plain = if roots.len() == 0 { "none registered; run `graft init` in a repository".clone() }
+        else if roots.len() == 1 { "1 registered; this graft writes schema v14".clone() }
+        else { "${roots.len()} registered; this graft writes schema v14" }
+    let roots_json = "["
+    for i in 0..roots.len() {
+        if i > 0 { roots_json.push(",") }
+        roots_json.push(root_json(roots[i].clone()))
+    }
+    roots_json.push("]")
+    doc_add(mut r, "roots", "roots", roots_plain, roots_json)
+    for root in roots.clone() {
+        r.text.push(doc_pad_label("  root".clone()))
+        r.text.push(describe_root_doc(root))
+        r.text.push("\n")
+    }
+    if no_space {
+        doc_add_str(mut r, "space", "space", "not measured (--no-space); `graft ls` shows each graft's disk use")
+    } else {
+        if roots.len() == 0 {
+            doc_add(mut r, "space", "space", "no Root registered, so no graft data", "[]")
+        } else {
+            let space_json = "["
+            let now = now_ms()
+            for i in 0..roots.len() {
+                let root = roots[i].clone()
+                let sp = space_measure(root.dir.clone(), root.path.clone())
+                r.text.push(space_text(match root.path { .Some(p) => p.clone(), .None => root.dir.clone() }, sp.clone(), now))
+                if i > 0 { space_json.push(",") }
+                space_json.push(space_json_of(root.clone(), sp))
+            }
+            space_json.push("]")
+            doc_set(mut r, "space", space_json)
+        }
+    }
+
+    // capabilities
+    doc_add_str(mut r, "fuse", "fuse", fuse_available())
+    let backing = if std.sys.Env.var("GRAFT_FS_BACKING") == .Some("off".clone()) {
+        "off (GRAFT_FS_BACKING): every file comes from the object store"
+    } else {
+        "root's working tree, when the file hashes to its blob (GRAFT_FS_BACKING=off disables)"
+    }
+    doc_add_str(mut r, "backing", "graft reads", backing)
+    doc_add_str(mut r, "nfs_client", "nfs client", nfs_available())
+    let sb = sandbox_probe()
+    doc_add_str(mut r, "sandbox", "sandbox", sb.1.clone())
+    doc_set(mut r, "version", "\"${VERSION}\"")
+    if healthy { doc_set(mut r, "healthy", "true") } else { doc_set(mut r, "healthy", "false") }
+
+    if as_json {
+        let text = "${doc_fields_json(r)}\n"
+        std.sys.Stdio.write_out(text) catch { _ => return 1 }
+    } else {
+        std.sys.Stdio.write_out(r.text) catch { _ => return 1 }
+    }
+    if healthy { 0 } else { 1 }
+}
+
+fn space_json_of(root: RootInfoDoc, sp: RootSpace) -> str { space_json(root, sp) }

@@ -1,0 +1,28 @@
+namespace bloodgraft.graftd
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.os.Libc } {
+    let args = std.os.args()
+    let home = find_home_arg(args)
+    match home {
+        .Some(h) => bloodgraft.serve(h),
+        .None => {
+            match bloodgraft.resolve_home() {
+                .Ok(g) => bloodgraft.serve(g.path.clone()),
+                .Err(_) => {
+                    std.sys.Stdio.eprintln("graftd: cannot resolve $$GRAFT_HOME")
+                    1
+                },
+            }
+        },
+    }
+}
+
+fn find_home_arg(args: Vec<str>) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--home" && i + 1 < args.len() { return .Some(args[i + 1].clone()) }
+        if args[i].starts_with("--home=") { return .Some(args[i][7..].clone()) }
+        i += 1
+    }
+    .None
+}
