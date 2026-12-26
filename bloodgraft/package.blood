@@ -2,7 +2,17 @@ Package {
     name: "bloodgraft"
     version: "0.1.0"
     entry: "bloodgraft.main"
-    ffi: Ffi { symbols: ["ioctl"] }
+    ffi: Ffi {
+        symbols: [
+            "ioctl",
+            "graft_fuse_mount", "graft_fuse_unmount",
+            "graft_pread", "graft_pwrite", "graft_ftruncate", "graft_fsync",
+            "graft_open_rw", "graft_close", "graft_pread_path", "graft_readlink",
+            "graft_uid", "graft_gid", "graft_now_ms", "graft_file_size_path",
+            "graft_self_exe", "graft_usleep", "graft_spawn_fuse_serve"
+        ]
+        linux: Link { c_sources: ["src/fuse_helper.c"] }
+    }
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] },
         Dep { name: "toml", source: .Blood }

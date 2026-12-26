@@ -7,7 +7,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
     if cmd == "dump" || cmd == "scan" || cmd == "defslist" || cmd == "overlaps" {
         return run_spike(all)
     }
-    provide { RawFs } {
+    provide { RawFs, RawFuse } {
         run_graft(cmd, all)
     }
 }
@@ -18,7 +18,7 @@ fn usage() -> u8 needs { std.sys.Stdio } {
     0
 }
 
-fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, RawFs } {
+fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, RawFs, RawFuse } {
     let rest: Vec<str> = Vec.new()
     let i: u64 = 1
     while i < all.len() {
@@ -37,6 +37,7 @@ fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
         return fail_code("failed", "cannot load Graft's configuration")
     }
     let ctx = ctx_res.ok() ?? return fail_code("failed", "cannot load configuration")
+    if cmd == "fuse" { return cmd_fuse(ctx, rest) }
     if cmd == "doctor" { return cmd_doctor(ctx) }
     if cmd == "init" { return cmd_init(ctx, rest) }
     if cmd == "root" { return cmd_root(ctx, rest) }

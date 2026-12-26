@@ -1,0 +1,3204 @@
+namespace bloodgraft
+
+// The virtual graft backend (Linux FUSE): a GraftView over the base commit's
+// git objects, optional layers, and a private per-graft delta journaled in
+// schema v14, plus the /dev/fuse protocol server and mount lifecycle. This is
+// the Blood port of crates/graft-fs (fuse.rs, view.rs, write.rs, lower.rs).
+
+extern service RawFuse {
+    fn mount_fuse(opts: [u8], mnt: [u8]) -> i32 = "graft_fuse_mount"
+    fn unmount_fuse(mnt: [u8], lazy: i32) -> i32 = "graft_fuse_unmount"
+    fn pread(fd: i32, mut buf: [u8], off: i64) -> i64 = "graft_pread"
+    fn pwrite(fd: i32, buf: [u8], off: i64) -> i64 = "graft_pwrite"
+    fn ftruncate(fd: i32, len: i64) -> i32 = "graft_ftruncate"
+    fn fsync(fd: i32) -> i32 = "graft_fsync"
+    fn open_rw(path: [u8], create_new: i32, flags: i32) -> i32 = "graft_open_rw"
+    fn close(fd: i32) -> i32 = "graft_close"
+    fn pread_path(path: [u8], mut buf: [u8], off: i64) -> i64 = "graft_pread_path"
+    fn readlink(path: [u8], mut buf: [u8]) -> i64 = "graft_readlink"
+    fn uid() -> i32 = "graft_uid"
+    fn gid() -> i32 = "graft_gid"
+    fn fuse_now_ms() -> i64 = "graft_now_ms"
+    fn file_size_path(path: [u8]) -> i64 = "graft_file_size_path"
+    fn self_exe(mut buf: [u8]) -> i64 = "graft_self_exe"
+    fn usleep(micros: i64) = "graft_usleep"
+    fn spawn_serve(exe: [u8], name: [u8]) -> i32 = "graft_spawn_fuse_serve"
+}
+
+const ROOT_INO: u64 = 1
+
+// POSIX errno values (Linux).
+const EPERM: i32 = 1
+const ENOENT: i32 = 2
+const EIO: i32 = 5
+const EBADF: i32 = 9
+const EACCES: i32 = 13
+const EEXIST: i32 = 17
+const EXDEV: i32 = 18
+const ENOTDIR: i32 = 20
+const EISDIR: i32 = 21
+const EINVAL: i32 = 22
+const ENAMETOOLONG: i32 = 36
+const ENOTEMPTY: i32 = 39
+const EROFS: i32 = 30
+const ENOTSUP: i32 = 95
+const EAGAIN: i32 = 11
+
+const S_IFMT: u32 = 0o170000
+const S_IFDIR: u32 = 0o040000
+const S_IFREG: u32 = 0o100000
+const S_IFLNK: u32 = 0o120000
+
+@derive(Copy, std.Eq)
+pub struct FsErr {
+    pub code: i32,
+}
+
+pub fn ferr(code: i32) -> FsErr {
+    FsErr { code: code }
+}
+
+pub struct Layer {
+    pub path: str,
+    pub source: str,
+}
+
+pub enum Content {
+    Blob(str),
+    Lower(str),
+}
+
+pub enum Entry {
+    File { content: Content, mode: u32, mtime: Option<i64> },
+    Symlink { target: str, mtime: Option<i64> },
+    Dir { mode: u32, opaque: bool, mtime: Option<i64> },
+    Tombstone,
+}
+
+pub enum Node {
+    File { content: Content, mode: u32, mtime: Option<i64> },
+    Symlink { target: str, mtime: Option<i64> },
+    Dir { mode: u32, mtime: Option<i64> },
+}
+
+@derive(Copy, std.Eq)
+pub enum Kind {
+    File,
+    Dir,
+    Symlink,
+}
+
+@derive(Copy)
+pub struct Attr {
+    pub ino: u64,
+    pub kind: Kind,
+    pub size: u64,
+    pub perm: u32,
+    pub mtime: i64,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+pub enum Src {
+    Bytes(Vec<u8>),
+    Blob(str),
+    Lower(str),
+    Staged,
+    Real(str),
+    Dir,
+}
+
+pub struct ListEntry {
+    pub name: str,
+    pub ino: u64,
+    pub kind: Kind,
+}
+
+pub struct Handle {
+    pub ino: u64,
+    pub write: bool,
+    pub staged_id: u64,
+    pub src: Src,
+    pub listing: Vec<ListEntry>,
+}
+
+pub struct Staged {
+    pub id: u64,
+    pub ino: u64,
+    pub path: str,
+    pub mode: u32,
+    pub fd: i32,
+    pub dirty: bool,
+    pub opens: u64,
+    pub orphan: bool,
+    pub kind: str,
+}
+
+pub struct View {
+    pub repo: Repo,
+    pub db_objects: ObjectDb,
+    pub base_commit: str,
+    pub base_tree: str,
+    pub base_time_ms: i64,
+    pub root_dir: str,
+    pub store_path: str,
+    pub blobs_dir: str,
+    pub graft_id: str,
+    pub graft_name: str,
+    pub graft_dir: str,
+    pub work_dir: str,
+    pub uid: u32,
+    pub gid: u32,
+    pub layers: Vec<Layer>,
+    pub delta: Map<str, Entry>,
+    pub inodes: Map<str, u64>,
+    pub paths: Map<u64, str>,
+    pub orphans: Map<u64, Attr>,
+    pub handles: Map<u64, Handle>,
+    pub staged: Map<u64, Staged>,
+    pub tree_cache: Map<str, Vec<TreeEntry>>,
+    pub blob_sizes: Map<str, u64>,
+    pub next_ino: u64,
+    pub next_fh: u64,
+    pub next_staged: u64,
+    pub read_only: bool,
+    pub db: bsqlite.Database,
+}
+
+fn now_ms_free() -> i64 {
+    // Replaced by the RawFuse helper in callers that provide it.
+    0
+}
+
+pub fn path_parent(p: str) -> str {
+    let i = p.rfind("/") ?? return ""
+    p[0..i].clone()
+}
+
+pub fn path_base(p: str) -> str {
+    let i: Option<u64> = try { .Some(p.rfind("/")?) } catch { _ => .None }
+    match i {
+        .Some(k) => p[k + 1..].clone(),
+        .None => p.clone(),
+    }
+}
+
+pub fn path_child(dir: str, name: str) -> str {
+    if dir.is_empty() { name.clone() } else { "$dir/$name" }
+}
+
+pub fn path_starts(p: str, prefix: str) -> bool {
+    if prefix.is_empty() { return !p.is_empty() }
+    if !p.starts_with(prefix.clone()) { return false }
+    if p.len() == prefix.len() { return true }
+    p.byte(prefix.len()) == 47
+}
+
+pub fn valid_rel_path(p: str) -> bool {
+    if p.is_empty() { return false }
+    if p.byte(0) == 47 { return false }
+    for part in p.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+fn rd_u16(b: [u8], off: u64) -> u32 {
+    if off + 2 > b.len() { return 0 }
+    b[off].to_u64().to_u32() | (b[off + 1].to_u64().to_u32() << 8)
+}
+
+fn rd_u32(b: [u8], off: u64) -> u32 {
+    if off + 4 > b.len() { return 0 }
+    let v: u64 = b[off].to_u64()
+        | (b[off + 1].to_u64() << 8)
+        | (b[off + 2].to_u64() << 16)
+        | (b[off + 3].to_u64() << 24)
+    v.to_u32()
+}
+
+fn rd_u64(b: [u8], off: u64) -> u64 {
+    if off + 8 > b.len() { return 0 }
+    let lo = rd_u32(b, off).to_u64()
+    let hi = rd_u32(b, off + 4).to_u64()
+    lo | (hi << 32)
+}
+
+fn wr_u32(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xff).to_u8())
+    v.push(((x >> 8) & 0xff).to_u8())
+    v.push(((x >> 16) & 0xff).to_u8())
+    v.push(((x >> 24) & 0xff).to_u8())
+}
+
+fn wr_u64(mut v: Vec<u8>, x: u64) {
+    wr_u32(mut v, (x & 0xffffffff).to_u32())
+    wr_u32(mut v, ((x >> 32) & 0xffffffff).to_u32())
+}
+
+fn wr_u16(mut v: Vec<u8>, x: u32) {
+    v.push((x & 0xff).to_u8())
+    v.push(((x >> 8) & 0xff).to_u8())
+}
+
+fn set_u32(mut v: Vec<u8>, at: u64, x: u32) {
+    v[at] = (x & 0xff).to_u8()
+    v[at + 1] = ((x >> 8) & 0xff).to_u8()
+    v[at + 2] = ((x >> 16) & 0xff).to_u8()
+    v[at + 3] = ((x >> 24) & 0xff).to_u8()
+}
+
+fn blake3_hash_bytes(data: [u8]) -> str {
+    blake3_hex(data)
+}
+
+fn bytes_of_str(s: str) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    v.push_bytes(std.bytes.of_str(s.clone()).view_of())
+    v
+}
+
+fn raw_pread_all(path: str, off: u64, len: u64) -> Vec<u8> needs { RawFuse } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let got: u64 = 0
+    while got < len {
+        let chunk_len = if len - got > 65536 { 65536 } else { len - got }
+        let buf: Vec<u8> = Vec.with_capacity<u8>(chunk_len)
+        let i: u64 = 0
+        while i < chunk_len { buf.push(0); i += 1 }
+        let pb = bytes_of_str(path.clone())
+        let n = RawFuse.pread_path(pb.view_of(), mut buf, (off + got).to_i64())
+        if n <= 0 { break }
+        let take = if n.to_u64() > chunk_len { chunk_len } else { n.to_u64() }
+        let k: u64 = 0
+        while k < take {
+            out.push(buf[k])
+            k += 1
+        }
+        got += take
+        if take < chunk_len { break }
+    }
+    out
+}
+
+fn raw_read_fd(fd: i32, off: u64, len: u64) -> Vec<u8> needs { RawFuse } {
+    let out: Vec<u8> = Vec.with_capacity<u8>(len)
+    let got: u64 = 0
+    while got < len {
+        let chunk_len = if len - got > 65536 { 65536 } else { len - got }
+        let buf: Vec<u8> = Vec.with_capacity<u8>(chunk_len)
+        let i: u64 = 0
+        while i < chunk_len { buf.push(0); i += 1 }
+        let n = RawFuse.pread(fd, mut buf, (off + got).to_i64())
+        if n <= 0 { break }
+        let take = if n.to_u64() > chunk_len { chunk_len } else { n.to_u64() }
+        let k: u64 = 0
+        while k < take {
+            out.push(buf[k])
+            k += 1
+        }
+        got += take
+        if take < chunk_len { break }
+    }
+    out
+}
+
+fn raw_pwrite_all(fd: i32, off: u64, data: [u8]) -> Result<(), FsErr> needs { RawFuse } {
+    let done: u64 = 0
+    while done < data.len() {
+        let n = RawFuse.pwrite(fd, data[done..], (off + done).to_i64())
+        if n <= 0 { return .Err(ferr(EIO)) }
+        done += n.to_u64()
+    }
+    .Ok(())
+}
+
+fn raw_open_new(path: str, create_new: bool, flags: i32) -> Result<i32, FsErr> needs { RawFuse } {
+    let pb = bytes_of_str(path.clone())
+    let cn = if create_new { 1 } else { 0 }
+    let fd = RawFuse.open_rw(pb.view_of(), cn, flags)
+    if fd < 0 { return .Err(ferr(EIO)) }
+    .Ok(fd)
+}
+
+fn raw_close(fd: i32) needs { RawFuse } {
+    if fd >= 0 { let _ = RawFuse.close(fd) }
+}
+
+fn raw_uid() -> u32 needs { RawFuse } {
+    RawFuse.uid().to_u32()
+}
+
+fn raw_gid() -> u32 needs { RawFuse } {
+    RawFuse.gid().to_u32()
+}
+
+pub fn fuse_now_ms() -> i64 needs { RawFuse } {
+    RawFuse.fuse_now_ms()
+}
+
+fn real_kind(st: std.sys.Stat) -> Kind {
+    if st.kind == std.sys.FileKind.Dir { Kind.Dir }
+    else if st.kind == std.sys.FileKind.Symlink { Kind.Symlink }
+    else { Kind.File }
+}
+
+fn real_perm(st: std.sys.Stat, kind: Kind) -> u32 {
+    if kind == Kind.Symlink { return 0o777 }
+    let m = st.mode.to_u32()
+    let masked = m & 0o7777
+    if kind == Kind.Dir { 0o755 } else if masked == 0 { 0o644 } else { masked }
+}
+
+// ---- git object reading with a directory cache ----
+
+fn git_tree_entries(mut v: View, tree_sha: str) -> Vec<TreeEntry> needs { std.sys.Fs } {
+    match v.tree_cache.lookup(tree_sha.clone()) {
+        .Some(e) => e.clone(),
+        .None => {
+            let obj = db_read_object(v.db_objects, tree_sha.clone()) ?? return Vec.new()
+            if obj.kind != "tree" { return Vec.new() }
+            let entries = parse_tree(obj.data.view_of())
+            let owned: Vec<TreeEntry> = Vec.with_capacity(entries.len())
+            for e in entries { owned.push(e.clone()) }
+            v.tree_cache.insert(tree_sha.clone(), owned.clone())
+            owned
+        },
+    }
+}
+
+fn commit_tree_owned(db: ObjectDb, sha: str) -> Option<str> needs { std.sys.Fs } {
+    let obj = db_read_object(db, sha.clone()) ?? return .None
+    if obj.kind != "commit" { return .None }
+    let text = std.text.from_utf8_slice(obj.data.view_of()) ?? return .None
+    for line in text.lines() {
+        if line.is_empty() { break }
+        if line.starts_with("tree ") {
+            let s = "${line[5..].trim()}"
+            if valid_commit_id(s.clone()) { return .Some(s) }
+        }
+    }
+    .None
+}
+
+fn commit_time_ms(db: ObjectDb, sha: str) -> i64 needs { std.sys.Fs } {
+    let obj = db_read_object(db, sha.clone()) ?? return 0
+    let text = std.text.from_utf8_slice(obj.data.view_of()) ?? return 0
+    for line in text.lines() {
+        if line.starts_with("committer ") {
+            let parts = line.split(" ")
+            if parts.len() >= 2 {
+                let last = parts[parts.len() - 2].clone()
+                let secs = std.num.parse_i64(last) ?? 0
+                return secs * 1000
+            }
+        }
+    }
+    0
+}
+
+fn git_entry_node(mut v: View, path: str) -> Option<Node> needs { std.sys.Fs } {
+    if path.is_empty() { return .Some(Node.Dir { mode: 0o755, mtime: .None }) }
+    let comps = path.split("/")
+    let tree_sha = v.base_tree.clone()
+    let i: u64 = 0
+    while i < comps.len() {
+        let comp = comps[i].clone()
+        let entries = git_tree_entries(mut v, tree_sha.clone())
+        let found = false
+        let next_mode = "".clone()
+        let next_sha = "".clone()
+        for e in entries {
+            if e.name == comp {
+                found = true
+                next_mode = e.mode.clone()
+                next_sha = e.sha.clone()
+                break
+            }
+        }
+        if !found { return .None }
+        let last = i + 1 == comps.len()
+        if last {
+            if next_mode == "40000" || next_mode == "040000" || next_mode == "160000" {
+                return .Some(Node.Dir { mode: 0o755, mtime: .None })
+            }
+            if next_mode == "120000" {
+                let obj = db_read_object(v.db_objects, next_sha.clone()) ?? return .None
+                let target = std.text.from_utf8_slice(obj.data.view_of()) ?? ""
+                return .Some(Node.Symlink { target: target, mtime: .None })
+            }
+            let perm: u32 = if next_mode == "100755" { 0o755 } else { 0o644 }
+            return .Some(Node.File { content: Content.Lower(path.clone()), mode: perm, mtime: .None })
+        }
+        if next_mode != "40000" && next_mode != "040000" { return .None }
+        tree_sha = next_sha
+        i += 1
+    }
+    .None
+}
+
+fn git_blob_for_path(mut v: View, path: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if path.is_empty() { return .None }
+    let comps = path.split("/")
+    let tree_sha = v.base_tree.clone()
+    let i: u64 = 0
+    while i < comps.len() {
+        let comp = comps[i].clone()
+        let entries = git_tree_entries(mut v, tree_sha.clone())
+        let found = false
+        let next_mode = "".clone()
+        let next_sha = "".clone()
+        for e in entries {
+            if e.name == comp {
+                found = true
+                next_mode = e.mode.clone()
+                next_sha = e.sha.clone()
+                break
+            }
+        }
+        if !found { return .None }
+        let last = i + 1 == comps.len()
+        if last {
+            if next_mode == "40000" || next_mode == "040000" || next_mode == "160000" { return .None }
+            return .Some((next_sha, next_mode))
+        }
+        if next_mode != "40000" && next_mode != "040000" { return .None }
+        tree_sha = next_sha
+        i += 1
+    }
+    .None
+}
+
+fn git_dir_children(mut v: View, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let comps = if dir.is_empty() { Vec.new() } else { dir.split("/") }
+    let tree_sha = v.base_tree.clone()
+    let i: u64 = 0
+    while i < comps.len() {
+        let comp = comps[i].clone()
+        let entries = git_tree_entries(mut v, tree_sha.clone())
+        let found = false
+        for e in entries {
+            if e.name == comp {
+                found = true
+                tree_sha = e.sha.clone()
+                break
+            }
+        }
+        if !found { return out }
+        i += 1
+    }
+    let entries = git_tree_entries(mut v, tree_sha.clone())
+    for e in entries {
+        out.push(e.name.clone())
+    }
+    out
+}
+
+// ---- layers ----
+
+fn layer_lookup(v: View, path: str) -> Option<Node> needs { std.sys.Fs, RawFuse } {
+    for l in v.layers.clone() {
+        if path == l.path || path_starts(path.clone(), l.path.clone()) {
+            let suffix = if path == l.path { "".clone() } else { path[l.path.len() + 1..].clone() }
+            let real = if suffix.is_empty() { l.source.clone() } else { path_join(l.source.clone(), suffix) }
+            let st = try { std.sys.Fs.lstat(real.clone())? } catch { _ => return .None }
+            let kind = real_kind(st)
+            if kind == Kind.Dir { return .Some(Node.Dir { mode: 0o755, mtime: .None }) }
+            if kind == Kind.Symlink {
+                let buf: Vec<u8> = Vec.with_capacity<u8>(4096)
+                let i: u64 = 0
+                while i < 4096 { buf.push(0); i += 1 }
+                let n = RawFuse.readlink(bytes_of_str(real.clone()).view_of(), mut buf)
+                if n <= 0 { return .Some(Node.Symlink { target: "".clone(), mtime: .None }) }
+                let target = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+                return .Some(Node.Symlink { target: target, mtime: .None })
+            }
+            return .Some(Node.File { content: Content.Lower(path.clone()), mode: 0o644, mtime: .None })
+        }
+    }
+    .None
+}
+
+fn layer_children(v: View, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    for l in v.layers.clone() {
+        if path_starts(l.path.clone(), dir.clone()) && l.path != dir {
+            let rest = if dir.is_empty() { l.path.clone() } else { l.path[dir.len() + 1..].clone() }
+            let first = rest.split("/")[0].clone()
+            if !out.contains(first.clone()) { out.push(first) }
+        } else if l.path == dir || path_starts(l.path.clone(), dir.clone()) {
+            let suffix = if l.path == dir { "".clone() } else { l.path[dir.len() + 1..].clone() }
+            let real = if suffix.is_empty() { l.source.clone() } else { path_join(l.source.clone(), suffix) }
+            let entries = std.sys.Fs.list(real.clone()) ?? Vec.new()
+            for e in entries {
+                if !out.contains(e.name.clone()) { out.push(e.name.clone()) }
+            }
+        }
+    }
+    out
+}
+
+fn lower_node(mut v: View, path: str) -> Option<Node> needs { std.sys.Fs, RawFuse } {
+    if layer_lookup(v, path.clone()) is .Some(n) { return .Some(n) }
+    if path.is_empty() { return .Some(Node.Dir { mode: 0o755, mtime: .None }) }
+    git_entry_node(mut v, path)
+}
+
+fn lower_children(mut v: View, dir: str) -> Vec<str> needs { std.sys.Fs, RawFuse } {
+    let names: Vec<str> = Vec.new()
+    for n in layer_children(v, dir.clone()) {
+        if !names.contains(n.clone()) { names.push(n.clone()) }
+    }
+    for n in git_dir_children(mut v, dir.clone()) {
+        if !names.contains(n.clone()) { names.push(n.clone()) }
+    }
+    names
+}
+
+fn lower_size(mut v: View, path: str) -> Option<u64> needs { std.sys.Fs, RawFuse } {
+    if layer_lookup(v, path.clone()) is .Some(n) {
+        match n {
+            .File { .. } => {
+                for l in v.layers.clone() {
+                    if path == l.path || path_starts(path.clone(), l.path.clone()) {
+                        let suffix = if path == l.path { "".clone() } else { path[l.path.len() + 1..].clone() }
+                        let real = if suffix.is_empty() { l.source.clone() } else { path_join(l.source.clone(), suffix) }
+                        let st = try { std.sys.Fs.lstat(real.clone())? } catch { _ => return .None }
+                        return .Some(st.len)
+                    }
+                }
+                .None
+            },
+            .Dir { .. } => .Some(0),
+            .Symlink { target, .. } => .Some(target.len()),
+        }
+    } else {
+        match git_blob_for_path(mut v, path.clone()) {
+            .Some((sha, _mode)) => {
+                let obj = db_read_object(v.db_objects, sha) ?? return .None
+                .Some(obj.data.len())
+            },
+            .None => .None,
+        }
+    }
+}
+
+fn lower_bytes(mut v: View, path: str) -> Result<Vec<u8>, FsErr> needs { std.sys.Fs, RawFuse } {
+    if layer_lookup(v, path.clone()) is .Some(n) {
+        match n {
+            .File { .. } => {
+                for l in v.layers.clone() {
+                    if path == l.path || path_starts(path.clone(), l.path.clone()) {
+                        let suffix = if path == l.path { "".clone() } else { path[l.path.len() + 1..].clone() }
+                        let real = if suffix.is_empty() { l.source.clone() } else { path_join(l.source.clone(), suffix) }
+                        let data = read_bytes_file(real) ?? return .Err(ferr(ENOENT))
+                        return .Ok(data)
+                    }
+                }
+                return .Err(ferr(ENOENT))
+            },
+            .Symlink { target, .. } => return .Ok(bytes_of_str(target.clone())),
+            .Dir { .. } => return .Err(ferr(EISDIR)),
+        }
+    }
+    match git_blob_for_path(mut v, path.clone()) {
+        .Some((sha, _)) => {
+            let obj = db_read_object(v.db_objects, sha) ?? return .Err(ferr(EIO))
+            .Ok(obj.data)
+        },
+        .None => .Err(ferr(ENOENT)),
+    }
+}
+
+fn lower_mtime(mut v: View, path: str) -> Option<i64> needs { std.sys.Fs, RawFuse } {
+    if layer_lookup(v, path.clone()) is .Some(n) {
+        match n {
+            .File { .. } => {
+                for l in v.layers.clone() {
+                    if path == l.path || path_starts(path.clone(), l.path.clone()) {
+                        let suffix = if path == l.path { "".clone() } else { path[l.path.len() + 1..].clone() }
+                        let real = if suffix.is_empty() { l.source.clone() } else { path_join(l.source.clone(), suffix) }
+                        let st = try { std.sys.Fs.lstat(real)? } catch { _ => return .None }
+                        return .Some(st.modified.ns / 1000000)
+                    }
+                }
+                .None
+            },
+            .Dir { .. } => .None,
+            .Symlink { .. } => .None,
+        }
+    } else {
+        .None
+    }
+}
+
+// ---- delta model ----
+
+fn delta_get(v: View, path: str) -> Option<Entry> {
+    v.delta.lookup(path.clone())
+}
+
+fn lower_visible(v: View, path: str) -> bool {
+    let comps = path.split("/")
+    if comps.len() <= 1 { return true }
+    let prefix = "".clone()
+    let i: u64 = 0
+    while i + 1 < comps.len() {
+        let c = comps[i].clone()
+        prefix = if prefix.is_empty() { c } else { "$prefix/$c" }
+        match v.delta.lookup(prefix.clone()) {
+            .None => (),
+            .Some(Entry.Dir { opaque, .. }) => {
+                if opaque { return false }
+            },
+            .Some(_) => return false,
+        }
+        i += 1
+    }
+    true
+}
+
+pub fn resolve_node(mut v: View, path: str) -> Option<Node> needs { std.sys.Fs, RawFuse } {
+    match v.delta.lookup(path.clone()) {
+        .Some(Entry.Tombstone) => return .None,
+        .Some(Entry.File { content, mode, mtime }) => {
+            return .Some(Node.File { content: content.clone(), mode: mode, mtime: mtime })
+        },
+        .Some(Entry.Symlink { target, mtime }) => {
+            return .Some(Node.Symlink { target: target.clone(), mtime: mtime })
+        },
+        .Some(Entry.Dir { mode, mtime, .. }) => {
+            return .Some(Node.Dir { mode: mode, mtime: mtime })
+        },
+        .None => (),
+    }
+    if !lower_visible(v, path.clone()) { return .None }
+    lower_node(mut v, path)
+}
+
+fn delta_children(v: View, dir: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let keys = v.delta.keys()
+    for k in keys {
+        if k == dir { continue }
+        if dir.is_empty() {
+            let first = k.split("/")[0].clone()
+            if !out.contains(first.clone()) { out.push(first) }
+        } else if path_starts(k.clone(), dir.clone()) {
+            let rest = k[dir.len() + 1..].clone()
+            let first = rest.split("/")[0].clone()
+            if !out.contains(first.clone()) { out.push(first) }
+        }
+    }
+    out
+}
+
+pub fn children_names(mut v: View, dir: str) -> Vec<str> needs { std.sys.Fs, RawFuse } {
+    let names: Vec<str> = Vec.new()
+    let opaque = match v.delta.lookup(dir.clone()) {
+        .Some(Entry.Dir { opaque, .. }) => opaque,
+        _ => false,
+    }
+    if !opaque && lower_visible(v, dir.clone()) {
+        for n in lower_children(mut v, dir.clone()) {
+            if !names.contains(n.clone()) { names.push(n.clone()) }
+        }
+    }
+    for kk in v.delta.keys() {
+        let k = kk.clone()
+        if k == dir { continue }
+        let first: Option<str> = if dir.is_empty() {
+            .Some(k.split("/")[0].clone())
+        } else if path_starts(k.clone(), dir.clone()) {
+            let rest = k.replace("$dir/".clone(), "")
+            .Some(rest.split("/")[0].clone())
+        } else {
+            .None
+        }
+        match first {
+            .Some(name) => {
+                let full = path_child(dir.clone(), name.clone())
+                match v.delta.lookup(full) {
+                    .Some(Entry.Tombstone) => {
+                        let idx: Option<u64> = .None
+                        let i: u64 = 0
+                        while i < names.len() {
+                            if names[i] == name { idx = .Some(i); break }
+                            i += 1
+                        }
+                        if idx is .Some(ii) { try { names.remove(ii)?; () } catch { _ => () } }
+                    },
+                    .Some(_) => {
+                        if !names.contains(name.clone()) { names.push(name) }
+                    },
+                    .None => {
+                        if !names.contains(name.clone()) { names.push(name) }
+                    },
+                }
+            },
+            .None => (),
+        }
+    }
+    names.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    names
+}
+
+fn entry_for_node(n: Node) -> Entry {
+    match n {
+        .File { content, mode, mtime } => Entry.File { content: content.clone(), mode: mode, mtime: mtime },
+        .Symlink { target, mtime } => Entry.Symlink { target: target.clone(), mtime: mtime },
+        .Dir { mode, mtime } => Entry.Dir { mode: mode, opaque: true, mtime: mtime },
+    }
+}
+
+fn resolve_entry_at(mut v: View, path: str) -> Option<Entry> needs { std.sys.Fs, RawFuse } {
+    resolve_node(mut v, path.clone()).map { move n => entry_for_node(n.clone()) }
+}
+
+fn delta_subtree(mut v: View, path: str) -> Vec<(str, Entry)> needs { std.sys.Fs, RawFuse } {
+    let out: Vec<(str, Entry)> = Vec.new()
+    let n = resolve_node(mut v, path.clone()) ?? return out
+    let stack: Vec<(str, Node)> = Vec.new()
+    stack.push(("".clone(), n))
+    while stack.len() > 0 {
+        let item = stack.pop() ?? break
+        let rel = item.0
+        let node = item.1
+        if match node {
+            .Dir { .. } => true,
+            _ => false,
+        } {
+            let abs = if rel.is_empty() { path.clone() } else { path_child(path.clone(), rel.clone()) }
+            let names = children_names(mut v, abs.clone())
+            let idx = names.len()
+            while idx > 0 {
+                idx -= 1
+                let name = names[idx].clone()
+                let childpath = path_child(abs.clone(), name.clone())
+                if resolve_node(mut v, childpath.clone()) is .Some(child) {
+                    stack.push((path_child(rel.clone(), name), child))
+                }
+            }
+        }
+        out.push((rel, entry_for_node(node)))
+    }
+    out
+}
+
+fn delta_remove_tree(mut v: View, path: str, mut changes: Vec<(str, Option<Entry>, Option<Entry>)>) needs { std.sys.Fs, RawFuse } {
+    let below: Vec<str> = Vec.new()
+    for k in v.delta.keys() {
+        if path_starts(k.clone(), path.clone()) {
+            below.push(k.clone())
+        }
+    }
+    for k in below {
+        let old = v.delta.lookup(k.clone())
+        match old {
+            .Some(e) => {
+                v.delta.remove(k.clone())
+                changes.push((k.clone(), .Some(e), .None))
+            },
+            .None => (),
+        }
+    }
+    let shadowed = lower_visible(v, path.clone()) && lower_node(mut v, path.clone()).is_some()
+    if shadowed {
+        let old = v.delta.lookup(path.clone())
+        v.delta.insert(path.clone(), move Entry.Tombstone)
+        changes.push((path.clone(), old, .Some(Entry.Tombstone)))
+    } else {
+        let old = v.delta.lookup(path.clone())
+        if old is .Some(o) {
+            v.delta.remove(path.clone())
+            changes.push((path.clone(), .Some(o), .None))
+        }
+    }
+}
+
+fn delta_set(mut v: View, path: str, val: Entry, mut changes: Vec<(str, Option<Entry>, Option<Entry>)>) {
+    let old = v.delta.lookup(path.clone())
+    v.delta.insert(path.clone(), val.clone())
+    changes.push((path.clone(), old, .Some(val.clone())))
+}
+
+fn delta_restat(mut v: View, path: str, mode: Option<u32>, mtime: Option<i64>) -> Option<Entry> needs { std.sys.Fs, RawFuse } {
+    let opaque = match v.delta.lookup(path.clone()) {
+        .Some(Entry.Dir { opaque, .. }) => opaque,
+        _ => false,
+    }
+    match resolve_node(mut v, path.clone())? {
+        .File { content, mode: m, mtime: t } => .Some(Entry.File {
+            content: content,
+            mode: mode ?? m,
+            mtime: match mtime { .Some(v) => .Some(v), .None => t },
+        }),
+        .Symlink { target, mtime: t } => match mtime {
+            .Some(mm) => .Some(Entry.Symlink { target: target, mtime: .Some(mm) }),
+            .None => .Some(Entry.Symlink { target: target, mtime: t }),
+        },
+        .Dir { mode: m, mtime: t } => .Some(Entry.Dir {
+            mode: mode ?? m,
+            opaque: opaque,
+            mtime: match mtime { .Some(v) => .Some(v), .None => t },
+        }),
+    }
+}
+
+// ---- store: delta rows, blobs, op log, staging ----
+
+fn val_str(c: Option<view bsqlite.OwnedVal>) -> Option<str> {
+    match c {
+        .Some(v) => match v.as_str() {
+            .Some(s) => .Some(s.clone()),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn val_blob_str(c: Option<view bsqlite.OwnedVal>) -> Option<str> {
+    match c {
+        .Some(v) => match v.as_blob() {
+            .Some(b) => .Some(std.text.from_utf8_slice(b) ?? ""),
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+fn val_i64(c: Option<view bsqlite.OwnedVal>) -> Option<i64> {
+    match c {
+        .Some(v) => v.as_i64(),
+        .None => .None,
+    }
+}
+
+fn load_delta(mut db: bsqlite.Database, gid: str) -> Result<Map<str, Entry>, FsErr> needs { std.sys.Fs } {
+    let out: Map<str, Entry> = Map.new()
+    let rs = try { db.query_params("SELECT path, kind, blob, lower, target, mode, mtime, opaque FROM delta WHERE graft_id = ?1", [bsqlite.OwnedVal.text(gid.clone())])? } catch { _ => return .Err(ferr(EIO)) }
+    let i: u64 = 0
+    while i < rs.len() {
+        let path = (val_blob_str(rs.cell(i, 0)) ?? "").clone()
+        let kind = (val_str(rs.cell(i, 1)) ?? "").clone()
+        let blob = val_str(rs.cell(i, 2))
+        let lower = val_blob_str(rs.cell(i, 3))
+        let target = val_blob_str(rs.cell(i, 4))
+        let mode = val_i64(rs.cell(i, 5))
+        let mtime = val_i64(rs.cell(i, 6))
+        let opaque_i = val_i64(rs.cell(i, 7)) ?? 0
+        let mode_u = (mode ?? 0o644).to_u32()
+        if kind == "file" {
+            if blob is .Some(b) {
+                out.insert(path, Entry.File { content: Content.Blob(b), mode: mode_u, mtime: mtime })
+            } else if lower is .Some(l) {
+                out.insert(path, Entry.File { content: Content.Lower(l), mode: mode_u, mtime: mtime })
+            }
+        } else if kind == "symlink" {
+            out.insert(path, Entry.Symlink { target: target ?? "", mtime: mtime })
+        } else if kind == "dir" {
+            if opaque_i != 0 {
+                out.insert(path, Entry.Dir { mode: mode_u, opaque: true, mtime: mtime })
+            } else {
+                out.insert(path, Entry.Dir { mode: mode_u, opaque: false, mtime: mtime })
+            }
+        } else if kind == "tombstone" {
+            out.insert(path, Entry.Tombstone)
+        }
+        i += 1
+    }
+    .Ok(out)
+}
+
+fn blob_path(v: View, hash: str) -> str {
+    let shard = hash[0..2].clone()
+    let rest = hash[2..].clone()
+    path_join(path_join(v.blobs_dir.clone(), shard), rest)
+}
+
+fn blob_size(mut v: View, hash: str) -> Result<u64, FsErr> needs { std.sys.Fs } {
+    match v.blob_sizes.lookup(hash.clone()) {
+        .Some(s) => return .Ok(s),
+        .None => (),
+    }
+    let p = blob_path(v, hash.clone())
+    let st = try { std.sys.Fs.lstat(p)? } catch { _ => return .Err(ferr(ENOENT)) }
+    v.blob_sizes.insert(hash.clone(), st.len)
+    .Ok(st.len)
+}
+
+fn put_blob(mut v: View, data: [u8], sync: bool) -> Result<str, FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let hash = blake3_hash_bytes(data)
+    let target = blob_path(v, hash.clone())
+    if exists(target.clone()) { return .Ok(hash) }
+    let tmp_dir = path_join(v.blobs_dir.clone(), "tmp")
+    std.sys.Fs.make_dir_all(tmp_dir.clone()) catch { _ => return .Err(ferr(EIO)) }
+    let tmp = path_join(tmp_dir, "${std.os.current_pid()}-${RawFuse.fuse_now_ms()}")
+    let wrote = write_bytes(tmp.clone(), bytes_of_vec(data), 420)
+    if wrote.is_err() { return .Err(ferr(EIO)) }
+    if sync {
+        let fd = match raw_open_new(tmp.clone(), false, 0) { .Ok(f) => f, .Err(_) => return .Err(ferr(EIO)) }
+        RawFuse.fsync(fd)
+        raw_close(fd)
+    }
+    let shard = hash[0..2].clone()
+    let shard_dir = path_join(v.blobs_dir.clone(), shard)
+    std.sys.Fs.make_dir_all(shard_dir.clone()) catch { _ => return .Err(ferr(EIO)) }
+    std.os.rename(tmp, target) catch { _ => return .Err(ferr(EIO)) }
+    v.blob_sizes.insert(hash.clone(), data.len())
+    .Ok(hash)
+}
+
+fn bytes_of_vec(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(data.len())
+    out.push_bytes(data)
+    out
+}
+
+fn entry_cols(e: Entry) -> (str, Option<str>, Option<str>, Option<str>, Option<i64>, Option<i64>, i64) {
+    match e {
+        .File { content, mode, mtime } => match content {
+            .Blob(b) => ("file".clone(), .Some(b.clone()), .None, .None, .Some(mode.to_i64()), mtime, 0),
+            .Lower(l) => ("file".clone(), .None, .Some(l.clone()), .None, .Some(mode.to_i64()), mtime, 0),
+        },
+        .Symlink { target, mtime } => ("symlink".clone(), .None, .None, .Some(target.clone()), .None, mtime, 0),
+        .Dir { mode, opaque, mtime } => {
+            let op_i: i64 = if opaque { 1 } else { 0 }
+            ("dir".clone(), .None, .None, .None, .Some(mode.to_i64()), mtime, op_i)
+        },
+        .Tombstone => ("tombstone".clone(), .None, .None, .None, .None, .None, 0),
+    }
+}
+
+fn op_kind_of_path_op(kind: str) -> bool {
+    kind == "write" || kind == "create" || kind == "truncate"
+}
+
+// Records one operation and its delta changes in one transaction.
+fn record_op(
+    mut v: View,
+    op_kind: str,
+    path: str,
+    path_to: Option<str>,
+    blob: Option<str>,
+    mode: Option<u32>,
+    mtime: Option<i64>,
+    target: Option<str>,
+    changes: Vec<(str, Option<Entry>, Option<Entry>)>,
+    staged_drops: Vec<u64>,
+    staged_moves: Vec<(u64, str)>,
+    sync: bool,
+) -> Result<(), FsErr> needs { std.sys.Fs, RawFuse } {
+    if sync {
+        if exec_db(mut v.db, "PRAGMA synchronous=FULL").is_err() { return .Err(ferr(EIO)) }
+    }
+    if exec_db(mut v.db, "BEGIN IMMEDIATE").is_err() { return .Err(ferr(EIO)) }
+    let seq_r = query_one_i64(mut v.db, "SELECT COALESCE(MAX(seq), 0) + 1 FROM op_log WHERE graft_id = '${v.graft_id}'")
+    if seq_r.is_err() {
+        rollback_quiet(mut v.db)
+        return .Err(ferr(EIO))
+    }
+    let seq = seq_r.ok() ?? 1
+    let at = fuse_now_ms()
+    let path_blob = bytes_of_str(path.clone())
+    let path_to_val: bsqlite.OwnedVal = match path_to {
+        .Some(p) => bsqlite.OwnedVal.blob(bytes_of_str(p.clone()).view_of()),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let blob_val = match blob.clone() {
+        .Some(b) => bsqlite.OwnedVal.text(b),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let mode_val = match mode {
+        .Some(m) => bsqlite.OwnedVal.Int(m.to_i64()),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let mtime_val = match mtime {
+        .Some(m) => bsqlite.OwnedVal.Int(m),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let target_val = match target {
+        .Some(t) => bsqlite.OwnedVal.blob(bytes_of_str(t.clone()).view_of()),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let ins = exec_params(mut v.db, "INSERT INTO op_log (graft_id, seq, at, kind, path, path_to, blob, actor, mode, mtime, target, to_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, NULL)", [
+        bsqlite.OwnedVal.text(v.graft_id.clone()),
+        bsqlite.OwnedVal.Int(seq),
+        bsqlite.OwnedVal.Int(at),
+        bsqlite.OwnedVal.text(op_kind.clone()),
+        bsqlite.OwnedVal.blob(path_blob.view_of()),
+        path_to_val,
+        blob_val,
+        mode_val,
+        mtime_val,
+        target_val,
+    ])
+    if ins.is_err() {
+        rollback_quiet(mut v.db)
+        return .Err(ferr(EIO))
+    }
+    for ch in changes {
+        let cp = ch.0
+        let ce = ch.2
+        match ce {
+            .Some(e) => {
+                let cols = entry_cols(e)
+                let blob_c = match cols.1 {
+                    .Some(b) => bsqlite.OwnedVal.text(b),
+                    .None => bsqlite.OwnedVal.Null,
+                }
+                let lower_c = match cols.2 {
+                    .Some(l) => bsqlite.OwnedVal.blob(bytes_of_str(l.clone()).view_of()),
+                    .None => bsqlite.OwnedVal.Null,
+                }
+                let target_c = match cols.3 {
+                    .Some(t) => bsqlite.OwnedVal.blob(bytes_of_str(t.clone()).view_of()),
+                    .None => bsqlite.OwnedVal.Null,
+                }
+                let mode_c = match cols.4 {
+                    .Some(m) => bsqlite.OwnedVal.Int(m),
+                    .None => bsqlite.OwnedVal.Null,
+                }
+                let mtime_c = match cols.5 {
+                    .Some(m) => bsqlite.OwnedVal.Int(m),
+                    .None => bsqlite.OwnedVal.Null,
+                }
+                let up = exec_params(mut v.db, "INSERT OR REPLACE INTO delta (graft_id, path, kind, blob, lower, target, mode, mtime, opaque) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)", [
+                    bsqlite.OwnedVal.text(v.graft_id.clone()),
+                    bsqlite.OwnedVal.blob(bytes_of_str(cp.clone()).view_of()),
+                    bsqlite.OwnedVal.text(cols.0.clone()),
+                    blob_c,
+                    lower_c,
+                    target_c,
+                    mode_c,
+                    mtime_c,
+                    bsqlite.OwnedVal.Int(cols.6),
+                ])
+                if up.is_err() {
+                    rollback_quiet(mut v.db)
+                    return .Err(ferr(EIO))
+                }
+            },
+            .None => {
+                let del = exec_params(mut v.db, "DELETE FROM delta WHERE graft_id = ?1 AND path = ?2", [
+                    bsqlite.OwnedVal.text(v.graft_id.clone()),
+                    bsqlite.OwnedVal.blob(bytes_of_str(cp.clone()).view_of()),
+                ])
+                if del.is_err() {
+                    rollback_quiet(mut v.db)
+                    return .Err(ferr(EIO))
+                }
+            },
+        }
+    }
+    for id in staged_drops {
+        let _ = exec_params(mut v.db, "DELETE FROM staged WHERE graft_id = ?1 AND id = ?2", [
+            bsqlite.OwnedVal.text(v.graft_id.clone()),
+            bsqlite.OwnedVal.Int(id.to_i64()),
+        ])
+    }
+    for mv in staged_moves {
+        let _ = exec_params(mut v.db, "UPDATE staged SET path = ?3 WHERE graft_id = ?1 AND id = ?2", [
+            bsqlite.OwnedVal.text(v.graft_id.clone()),
+            bsqlite.OwnedVal.Int(mv.0.to_i64()),
+            bsqlite.OwnedVal.blob(bytes_of_str(mv.1.clone()).view_of()),
+        ])
+    }
+    if exec_db(mut v.db, "COMMIT").is_err() {
+        rollback_quiet(mut v.db)
+        return .Err(ferr(EIO))
+    }
+    if sync {
+        let _ = exec_db(mut v.db, "PRAGMA synchronous=NORMAL")
+    }
+    .Ok(())
+}
+
+fn revert_changes(mut v: View, changes: Vec<(str, Option<Entry>, Option<Entry>)>) {
+    let i = changes.len()
+    while i > 0 {
+        i -= 1
+        let ch = changes[i].clone()
+        let p = ch.0
+        match ch.1 {
+            .Some(old) => v.delta.insert(p, old),
+            .None => {
+                let _ = v.delta.remove(p)
+            },
+        }
+    }
+}
+
+fn stage_insert(mut v: View, id: u64, path: str, mode: u32) -> Result<(), FsErr> needs { std.sys.Fs } {
+    let r = exec_params(mut v.db, "INSERT OR REPLACE INTO staged (graft_id, id, path, mode) VALUES (?1, ?2, ?3, ?4)", [
+        bsqlite.OwnedVal.text(v.graft_id.clone()),
+        bsqlite.OwnedVal.Int(id.to_i64()),
+        bsqlite.OwnedVal.blob(bytes_of_str(path.clone()).view_of()),
+        bsqlite.OwnedVal.Int(mode.to_i64()),
+    ])
+    if r.is_err() { return .Err(ferr(EIO)) }
+    .Ok(())
+}
+
+fn stage_delete(mut v: View, id: u64) needs { std.sys.Fs } {
+    let _ = exec_params(mut v.db, "DELETE FROM staged WHERE graft_id = ?1 AND id = ?2", [
+        bsqlite.OwnedVal.text(v.graft_id.clone()),
+        bsqlite.OwnedVal.Int(id.to_i64()),
+    ])
+}
+
+fn stage_update_path(mut v: View, id: u64, path: str) needs { std.sys.Fs } {
+    let _ = exec_params(mut v.db, "UPDATE staged SET path = ?3 WHERE graft_id = ?1 AND id = ?2", [
+        bsqlite.OwnedVal.text(v.graft_id.clone()),
+        bsqlite.OwnedVal.Int(id.to_i64()),
+        bsqlite.OwnedVal.blob(bytes_of_str(path.clone()).view_of()),
+    ])
+}
+
+fn recover_staged(mut v: View) -> Result<(), FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let rows: Vec<(u64, str, u32)> = Vec.new()
+    let rs = try { v.db.query_params("SELECT id, path, mode FROM staged WHERE graft_id = ?1", [bsqlite.OwnedVal.text(v.graft_id.clone())])? } catch { _ => {
+        return .Err(ferr(EIO))
+    } }
+    let i: u64 = 0
+    while i < rs.len() {
+        let id = (val_i64(rs.cell(i, 0)) ?? 0).to_u64()
+        let path = (val_blob_str(rs.cell(i, 1)) ?? "").clone()
+        let mode = (val_i64(rs.cell(i, 2)) ?? 0o644).to_u32()
+        rows.push((id, path, mode))
+        i += 1
+    }
+    for row in rows {
+        let work = path_join(v.work_dir.clone(), "${row.0}")
+        let is_file = match resolve_node(mut v, row.1.clone()) {
+            .Some(Node.File { .. }) => true,
+            _ => false,
+        }
+        if is_file && exists(work.clone()) {
+            let data = read_bytes_file(work.clone()) ?? Vec.new()
+            let blob = match put_blob(mut v, data.view_of(), true) { .Ok(b) => b, .Err(_) => return .Err(ferr(EIO)) }
+            let mode_n = match resolve_node(mut v, row.1.clone()) {
+                .Some(Node.File { mode, .. }) => mode,
+                _ => row.2,
+            }
+            let changes: Vec<(str, Option<Entry>, Option<Entry>)> = Vec.new()
+            let now = fuse_now_ms()
+            delta_set(mut v, row.1.clone(), Entry.File { content: Content.Blob(blob.clone()), mode: mode_n, mtime: .Some(now) }, mut changes)
+            let drops: Vec<u64> = Vec.new()
+            drops.push(row.0)
+            let rec = record_op(mut v, "write", row.1.clone(), .None, .Some(blob), .Some(mode_n), .None, .None, changes.clone(), drops, Vec.new(), true)
+            if rec.is_err() { revert_changes(mut v, changes.clone()); return rec }
+        } else {
+            stage_delete(mut v, row.0)
+        }
+    }
+    let entries = std.sys.Fs.list(v.work_dir.clone()) ?? Vec.new()
+    for e in entries {
+        let p = path_join(v.work_dir.clone(), e.name.clone())
+        std.sys.Fs.remove(p) catch { _ => () }
+    }
+    v.next_staged = 1
+    .Ok(())
+}
+
+pub fn read_only_view(
+    root_dir: str,
+    store_path: str,
+    blobs_dir: str,
+    graft_id: str,
+    graft_name: str,
+    graft_dir: str,
+    repo: Repo,
+    base_commit: str,
+    layers: Vec<Layer>,
+) -> Result<View, FsErr> needs { std.sys.Fs, RawFuse } {
+    let dbj = open_object_db(repo.clone())
+    let tree = commit_tree_owned(dbj, base_commit.clone()) ?? return .Err(ferr(EIO))
+    let ctime = commit_time_ms(dbj, base_commit.clone())
+    let work = path_join(graft_dir.clone(), "work")
+    let open_db_r = open_db(store_path.clone())
+    let view_db = match open_db_r { .Ok(d) => d, .Err(_) => return .Err(ferr(EIO)) }
+    let v = View {
+        repo: repo.clone(),
+        db_objects: dbj,
+        base_commit: base_commit.clone(),
+        base_tree: tree,
+        base_time_ms: ctime,
+        root_dir: root_dir.clone(),
+        store_path: store_path.clone(),
+        blobs_dir: blobs_dir.clone(),
+        graft_id: graft_id.clone(),
+        graft_name: graft_name.clone(),
+        graft_dir: graft_dir.clone(),
+        work_dir: work,
+        uid: raw_uid(),
+        gid: raw_gid(),
+        layers: layers.clone(),
+        delta: Map.new(),
+        inodes: Map.new(),
+        paths: Map.new(),
+        orphans: Map.new(),
+        handles: Map.new(),
+        staged: Map.new(),
+        tree_cache: Map.new(),
+        blob_sizes: Map.new(),
+        next_ino: ROOT_INO + 1,
+        next_fh: 1,
+        next_staged: 1,
+        read_only: true,
+        db: view_db,
+    }
+    let vm = v
+    vm.inodes.insert("".clone(), ROOT_INO)
+    vm.paths.insert(ROOT_INO, "".clone())
+    .Ok(vm)
+}
+
+pub fn writable_view(
+    root_dir: str,
+    store_path: str,
+    blobs_dir: str,
+    graft_id: str,
+    graft_name: str,
+    graft_dir: str,
+    repo: Repo,
+    base_commit: str,
+    layers: Vec<Layer>,
+) -> Result<View, FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let dbj = open_object_db(repo.clone())
+    let tree = commit_tree_owned(dbj, base_commit.clone()) ?? return .Err(ferr(EIO))
+    let ctime = commit_time_ms(dbj, base_commit.clone())
+    let work = path_join(graft_dir.clone(), "work")
+    std.sys.Fs.make_dir_all(work.clone()) catch { _ => return .Err(ferr(EIO)) }
+    let db = match open_db(store_path.clone()) { .Ok(d) => d, .Err(_) => return .Err(ferr(EIO)) }
+    let delta = match load_delta(mut db, graft_id.clone()) { .Ok(d) => d, .Err(_) => { db.close(); return .Err(ferr(EIO)) } }
+    let v = View {
+        repo: repo.clone(),
+        db_objects: dbj,
+        base_commit: base_commit.clone(),
+        base_tree: tree,
+        base_time_ms: ctime,
+        root_dir: root_dir.clone(),
+        store_path: store_path.clone(),
+        blobs_dir: blobs_dir.clone(),
+        graft_id: graft_id.clone(),
+        graft_name: graft_name.clone(),
+        graft_dir: graft_dir.clone(),
+        work_dir: work,
+        uid: raw_uid(),
+        gid: raw_gid(),
+        layers: layers.clone(),
+        delta: delta,
+        inodes: Map.new(),
+        paths: Map.new(),
+        orphans: Map.new(),
+        handles: Map.new(),
+        staged: Map.new(),
+        tree_cache: Map.new(),
+        blob_sizes: Map.new(),
+        next_ino: ROOT_INO + 1,
+        next_fh: 1,
+        next_staged: 1,
+        read_only: false,
+        db: db,
+    }
+    v.inodes.insert("".clone(), ROOT_INO)
+    v.paths.insert(ROOT_INO, "".clone())
+    match recover_staged(mut v) {
+        .Ok(_) => .Ok(v),
+        .Err(e) => {
+            close_view(v)
+            .Err(e)
+        },
+    }
+}
+
+// ---- inodes and attributes ----
+
+fn ino_for(mut v: View, path: str) -> u64 {
+    match v.inodes.lookup(path.clone()) {
+        .Some(i) => i,
+        .None => {
+            let ino = v.next_ino
+            v.next_ino += 1
+            v.inodes.insert(path.clone(), ino)
+            v.paths.insert(ino, path.clone())
+            ino
+        },
+    }
+}
+
+fn ino_path(v: View, ino: u64) -> Option<str> {
+    v.paths.lookup(ino)
+}
+
+fn within_inodes(v: View, dir: str) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = Vec.new()
+    for k in v.paths.keys() {
+        let p = v.paths.lookup(k) ?? continue
+        if p == dir || path_starts(p.clone(), dir.clone()) {
+            out.push((p, k))
+        }
+    }
+    out
+}
+
+fn remove_inodes_below(mut v: View, dir: str) {
+    let gone: Vec<(str, u64)> = Vec.new()
+    for k in v.paths.keys() {
+        let p = v.paths.lookup(k) ?? continue
+        if p == dir || path_starts(p.clone(), dir.clone()) {
+            gone.push((p, k))
+        }
+    }
+    for item in gone.clone() {
+        let _ = v.paths.remove(item.1)
+        let _ = v.inodes.remove(item.0)
+    }
+}
+
+fn rename_inodes_below(mut v: View, from: str, to: str) {
+    let items: Vec<(str, u64)> = Vec.new()
+    for k in v.paths.keys() {
+        let p = v.paths.lookup(k) ?? continue
+        if p == from || path_starts(p.clone(), from.clone()) {
+            items.push((p, k))
+        }
+    }
+    for item in items {
+        let p = item.0
+        let ino = item.1
+        let suffix = if p == from { "".clone() } else { p[from.len()..].clone() }
+        let dest = "$to$suffix"
+        let _ = v.inodes.remove(p)
+        let _ = v.paths.remove(ino)
+        v.inodes.insert(dest.clone(), ino)
+        v.paths.insert(ino, dest)
+    }
+}
+
+fn has_handle_for(v: View, ino: u64) -> bool {
+    for k in v.handles.keys() {
+        match v.handles.lookup(k) {
+            .Some(h) => if h.ino == ino { return true },
+            .None => (),
+        }
+    }
+    false
+}
+
+fn kind_to_mode(k: Kind, perm: u32) -> u32 {
+    if k == Kind.Dir { S_IFDIR | (perm & 0o7777) }
+    else if k == Kind.Symlink { S_IFLNK | 0o777 }
+    else { S_IFREG | (perm & 0o7777) }
+}
+
+fn staged_for_ino(v: View, ino: u64) -> Option<u64> {
+    for k in v.staged.keys() {
+        match v.staged.lookup(k) {
+            .Some(s) => if s.ino == ino { return .Some(k) },
+            .None => (),
+        }
+    }
+    .None
+}
+
+fn stat_size_path(path: str) -> Option<u64> needs { RawFuse } {
+    let n = RawFuse.file_size_path(bytes_of_str(path.clone()).view_of())
+    if n < 0 { .None } else { .Some(n.to_u64()) }
+}
+
+fn attr_for(mut v: View, ino: u64, path: str) -> Result<Attr, FsErr> needs { std.sys.Fs, RawFuse , std.os.Libc } {
+    if is_git_path(path.clone()) {
+        ensure_git(mut v)
+        let real = git_real_path(v, path.clone())
+        let st = try { std.sys.Fs.lstat(real.clone())? } catch { _ => {
+            match v.orphans.lookup(ino) {
+                .Some(a) => return .Ok(a),
+                .None => return .Err(ferr(ENOENT)),
+            }
+        } }
+        let kind = real_kind(st)
+        return .Ok(Attr {
+            ino: ino,
+            kind: kind,
+            size: st.len,
+            perm: real_perm(st, kind),
+            mtime: st.modified.ns / 1000000,
+            uid: v.uid,
+            gid: v.gid,
+        })
+    }
+    let node = match resolve_node(mut v, path.clone()) {
+        .Some(n) => n,
+        .None => {
+            match v.orphans.lookup(ino) {
+                .Some(a) => return .Ok(a),
+                .None => return .Err(ferr(ENOENT)),
+            }
+        },
+    }
+    let now = fuse_now_ms()
+    match node {
+        .Dir { mode, mtime } => {
+            let mt = mtime ?? v.base_time_ms
+            if mtime is .None {
+                if lower_mtime(mut v, path.clone()) is .Some(lm) { mt = lm }
+            }
+            .Ok(Attr { ino: ino, kind: Kind.Dir, size: 0, perm: mode & 0o7777, mtime: mt, uid: v.uid, gid: v.gid })
+        },
+        .Symlink { target, mtime } => {
+            .Ok(Attr { ino: ino, kind: Kind.Symlink, size: target.len(), perm: 0o777, mtime: mtime ?? v.base_time_ms, uid: v.uid, gid: v.gid })
+        },
+        .File { content, mode, mtime } => {
+            let size: u64 = 0
+            let mt = mtime ?? v.base_time_ms
+            match staged_for_ino(v, ino) {
+                .Some(sid) => {
+                    let s = v.staged.lookup(sid) ?? return .Err(ferr(ENOENT))
+                    let work = path_join(v.work_dir.clone(), "${s.id}")
+                    size = stat_size_path(work) ?? 0
+                    if s.dirty { mt = now }
+                },
+                .None => {
+                    match content {
+                        .Blob(b) => size = blob_size(mut v, b)?,
+                        .Lower(l) => {
+                            size = lower_size(mut v, l.clone()) ?? 0
+                            if mtime is .None {
+                                if lower_mtime(mut v, l) is .Some(lm) { mt = lm }
+                            }
+                        },
+                    }
+                },
+            }
+            .Ok(Attr { ino: ino, kind: Kind.File, size: size, perm: mode & 0o7777, mtime: mt, uid: v.uid, gid: v.gid })
+        },
+    }
+}
+
+fn getattr_ino(mut v: View, ino: u64) -> Result<Attr, FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let p = match ino_path(v, ino) {
+        .Some(p) => p,
+        .None => match v.orphans.lookup(ino) {
+            .Some(a) => return .Ok(a),
+            .None => return .Err(ferr(ENOENT)),
+        },
+    }
+    attr_for(mut v, ino, p)
+}
+
+// ---- .git of a virtual graft (stub filled in below) ----
+
+pub fn is_git_path(path: str) -> bool {
+    path == ".git" || path.starts_with(".git/")
+}
+
+fn git_rel(path: str) -> str {
+    if path == ".git" { "".clone() }
+    else if path.starts_with(".git/") { path[5..].clone() }
+    else { "".clone() }
+}
+
+fn git_real_path(v: View, path: str) -> str {
+    let rel = git_rel(path)
+    let dir = path_join(v.graft_dir.clone(), "git")
+    if rel.is_empty() { dir } else { path_join(dir, rel) }
+}
+
+fn be32_push(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 24) & 0xff).to_u8())
+    buf.push(((v >> 16) & 0xff).to_u8())
+    buf.push(((v >> 8) & 0xff).to_u8())
+    buf.push((v & 0xff).to_u8())
+}
+
+fn be16_push(mut buf: Vec<u8>, v: u32) {
+    buf.push(((v >> 8) & 0xff).to_u8())
+    buf.push((v & 0xff).to_u8())
+}
+
+fn write_git_index(v: View, gitdir: str) needs { std.sys.Fs, std.os.Libc } {
+    let files = flatten_tree_db(v.db_objects, v.base_tree.clone())
+    let sorted: Vec<TreeFile> = files.clone()
+    sorted.sort_by { a, b => if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal } }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(4096)
+    buf.push_bytes(std.bytes.of_str("DIRC").view_of())
+    be32_push(mut buf, 2)
+    be32_push(mut buf, sorted.len().to_u32())
+    let secs = v.base_time_ms / 1000
+    for f in sorted {
+        let size: u64 = match db_read_object(v.db_objects, f.sha.clone()) {
+            .Some(o) => o.data.len(),
+            .None => 0,
+        }
+        be32_push(mut buf, secs.to_u32())
+        be32_push(mut buf, 0)
+        be32_push(mut buf, secs.to_u32())
+        be32_push(mut buf, 0)
+        be32_push(mut buf, 0)
+        be32_push(mut buf, 0)
+        let mode_oct: u32 = if f.mode == "100755" { 0o100755 } else if f.mode == "120000" { 0o120000 } else if f.mode == "160000" { 0o160000 } else { 0o100644 }
+        be32_push(mut buf, mode_oct)
+        be32_push(mut buf, 0)
+        be32_push(mut buf, 0)
+        be32_push(mut buf, size.to_u32())
+        let sha_bytes = to_hex_bytes(f.sha.clone()) ?? Vec.new()
+        buf.push_bytes(sha_bytes.view_of())
+        let name_len = if f.path.len() < 4095 { f.path.len() } else { 4095 }
+        be16_push(mut buf, name_len.to_u32())
+        buf.push_bytes(std.bytes.of_str(f.path.clone()).view_of())
+        buf.push(0)
+        let entry_len = 62 + f.path.len() + 1
+        let need = (8 - (entry_len % 8)) % 8
+        let k: u64 = 0
+        while k < need {
+            buf.push(0)
+            k += 1
+        }
+    }
+    let digest = std.crypto.sha1(buf.view_of())
+    buf.push_bytes(digest)
+    let idx_path = path_join(gitdir, "index")
+    let w = write_bytes(idx_path, buf, 420)
+    if w.is_err() { return }
+}
+
+fn ensure_git(mut v: View) needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let gitdir = path_join(v.graft_dir.clone(), "git")
+    if exists(path_join(gitdir.clone(), "index")) { return }
+    std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "objects/info")) catch { _ => return }
+    std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "refs/heads/graft")) catch { _ => return }
+    std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "refs/tags")) catch { _ => return }
+    let config_text = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n"
+    let _ = write_bytes(path_join(gitdir.clone(), "config"), bytes_of_str(config_text), 420)
+    let _ = write_bytes(path_join(gitdir.clone(), "description"), bytes_of_str("graft virtual workspace\n"), 420)
+    let branch = "graft/${v.graft_name}"
+    let _ = write_bytes(path_join(gitdir.clone(), "HEAD"), bytes_of_str("ref: refs/heads/$branch\n"), 420)
+    let _ = write_bytes(path_join(gitdir.clone(), "refs/heads/$branch"), bytes_of_str("${v.base_commit}\n"), 420)
+    let alt = "${v.repo.commondir}/objects\n"
+    let _ = write_bytes(path_join(gitdir.clone(), "objects/info/alternates"), bytes_of_str(alt), 420)
+    write_git_index(v, gitdir)
+}
+
+// ---- lookups, listings, handles ----
+
+fn handle_add(mut v: View, ino: u64, src: Src, write: bool, staged_id: u64) -> u64 {
+    let fh = v.next_fh
+    v.next_fh += 1
+    v.handles.insert(fh, Handle { ino: ino, write: write, staged_id: staged_id, src: src.clone(), listing: Vec.new() })
+    fh
+}
+
+pub fn lookup_name(mut v: View, parent: u64, name: str) -> Result<Attr, FsErr> needs { std.sys.Fs, RawFuse , std.os.Libc } {
+    let dir = ino_path(v, parent) ?? return .Err(ferr(ENOENT))
+    if !is_git_path(dir.clone()) {
+        match resolve_node(mut v, dir.clone()) {
+            .Some(Node.Dir { .. }) => (),
+            .Some(_) => return .Err(ferr(ENOTDIR)),
+            .None => return .Err(ferr(ENOENT)),
+        }
+    }
+    let path = path_child(dir.clone(), name.clone())
+    if is_git_path(path.clone()) {
+        ensure_git(mut v)
+        let real = git_real_path(v, path.clone())
+        let st = try { std.sys.Fs.lstat(real)? } catch { _ => return .Err(ferr(ENOENT)) }
+        let _ = st
+    } else if resolve_node(mut v, path.clone()).is_none() {
+        return .Err(ferr(ENOENT))
+    }
+    let ino = ino_for(mut v, path.clone())
+    attr_for(mut v, ino, path)
+}
+
+fn list_names(mut v: View, dir: str) -> Result<Vec<str>, FsErr> needs { std.sys.Fs, RawFuse , std.os.Libc } {
+    if is_git_path(dir.clone()) {
+        ensure_git(mut v)
+        let real = git_real_path(v, dir.clone())
+        let entries = try { std.sys.Fs.list(real)? } catch { _ => return .Err(ferr(ENOENT)) }
+        let out: Vec<str> = Vec.new()
+        for e in entries { out.push(e.name.clone()) }
+        out.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+        return .Ok(out)
+    }
+    match resolve_node(mut v, dir.clone()) {
+        .Some(Node.Dir { .. }) => (),
+        .Some(_) => return .Err(ferr(ENOTDIR)),
+        .None => return .Err(ferr(ENOENT)),
+    }
+    .Ok(children_names(mut v, dir))
+}
+
+fn open_dir_listing(mut v: View, ino: u64, fh: u64) -> Result<Vec<ListEntry>, FsErr> needs { std.sys.Fs, RawFuse , std.os.Libc } {
+    let dir = ino_path(v, ino) ?? return .Err(ferr(ENOENT))
+    let names = list_names(mut v, dir.clone())?
+    let out: Vec<ListEntry> = Vec.new()
+    for n in names {
+        let p = path_child(dir.clone(), n.clone())
+        let cino = ino_for(mut v, p)
+        let kind = match resolve_node(mut v, p.clone()) {
+            .Some(Node.Dir { .. }) => Kind.Dir,
+            .Some(Node.Symlink { .. }) => Kind.Symlink,
+            .Some(Node.File { .. }) => Kind.File,
+            .None => continue,
+        }
+        out.push(ListEntry { name: n.clone(), ino: cino, kind: kind })
+    }
+    .Ok(out)
+}
+
+// ---- staged files and view read/write operations ----
+
+fn bytes_of_content(mut v: View, content: Content) -> Result<Vec<u8>, FsErr> needs { std.sys.Fs, RawFuse } {
+    match content {
+        .Blob(b) => {
+            let p = blob_path(v, b.clone())
+            let data = read_bytes_file(p) ?? return .Err(ferr(EIO))
+            .Ok(data)
+        },
+        .Lower(l) => lower_bytes(mut v, l),
+    }
+}
+
+fn new_staged(mut v: View, path: str, ino: u64, mode: u32, content: Option<Content>, truncate: bool) -> Result<u64, FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let id = v.next_staged
+    v.next_staged += 1
+    let work = path_join(v.work_dir.clone(), "$id")
+    let _ = try { std.sys.Fs.remove(work.clone())?; () } catch { _ => () }
+    let fd = raw_open_new(work.clone(), true, 0)?
+    let filled: Result<(), FsErr> = if !truncate {
+        match content {
+            .Some(c) => {
+                let bytes = bytes_of_content(mut v, c)?
+                raw_pwrite_all(fd, 0, bytes.view_of())
+            },
+            .None => .Ok(()),
+        }
+    } else { .Ok(()) }
+    if filled.is_err() {
+        raw_close(fd)
+        let _ = try { std.sys.Fs.remove(work)?; () } catch { _ => () }
+        return .Err(ferr(EIO))
+    }
+    if stage_insert(mut v, id, path.clone(), mode).is_err() {
+        raw_close(fd)
+        let _ = try { std.sys.Fs.remove(work)?; () } catch { _ => () }
+        return .Err(ferr(EIO))
+    }
+    v.staged.insert(id, Staged {
+        id: id,
+        ino: ino,
+        path: path.clone(),
+        mode: mode,
+        fd: fd,
+        dirty: false,
+        opens: 0,
+        orphan: false,
+        kind: "write".clone(),
+    })
+    .Ok(id)
+}
+
+fn staged_set(mut v: View, s: Staged) {
+    v.staged.insert(s.id.clone(), s.clone())
+}
+
+fn open_staged(mut v: View, ino: u64, path: str, truncate: bool) -> Result<u64, FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    if staged_for_ino(v, ino) is .Some(sid) {
+        let s = v.staged.lookup(sid) ?? return .Err(ferr(EIO))
+        s.opens += 1
+        if truncate {
+            let _ = RawFuse.ftruncate(s.fd, 0)
+            s.dirty = true
+            s.kind = "truncate".clone()
+        }
+        staged_set(mut v, s)
+        return .Ok(sid)
+    }
+    let node = resolve_node(mut v, path.clone()) ?? return .Err(ferr(ENOENT))
+    let content: Content = Content.Lower("".clone())
+    let mode: u32 = 0
+    match node {
+        .File { content: c, mode: m, .. } => { content = c.clone(); mode = m }
+        .Dir { .. } => return .Err(ferr(EISDIR)),
+        .Symlink { .. } => return .Err(ferr(EINVAL)),
+    }
+    let id = new_staged(mut v, path.clone(), ino, mode, .Some(content), truncate)?
+    let s = v.staged.lookup(id) ?? return .Err(ferr(EIO))
+    let opens = s.opens + 1
+    let dirty = s.dirty || truncate
+    let kind = if truncate { "truncate".clone() } else { s.kind.clone() }
+    let s2 = s
+    s2.opens = opens
+    s2.dirty = dirty
+    s2.kind = kind
+    staged_set(mut v, s2)
+    .Ok(id)
+}
+
+fn staged_remove_file(v: View, s: Staged) needs { std.sys.Fs } {
+    let work = path_join(v.work_dir.clone(), "${s.id}")
+    std.sys.Fs.remove(work) catch { _ => () }
+}
+
+fn finalize(mut v: View, ino: u64, sid: u64, sync: bool, drop_last: bool) -> Result<(), FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let s = v.staged.lookup(sid) ?? return .Ok(())
+    let path = match ino_path(v, ino) {
+        .Some(p) => p,
+        .None => "".clone(),
+    }
+    if s.orphan || path.is_empty() && !ino_path(v, ino).is_some() {
+        if drop_last {
+            stage_delete(mut v, sid)
+            raw_close(s.fd)
+            staged_remove_file(v, s.clone())
+            let _ = v.staged.remove(sid)
+        }
+        return .Ok(())
+    }
+    if !s.dirty {
+        if sync { let _ = RawFuse.fsync(s.fd) }
+        if drop_last {
+            stage_delete(mut v, sid)
+            raw_close(s.fd)
+            staged_remove_file(v, s.clone())
+            let _ = v.staged.remove(sid)
+        }
+        return .Ok(())
+    }
+    if sync { let _ = RawFuse.fsync(s.fd) }
+    let work = path_join(v.work_dir.clone(), "${s.id}")
+    let size = stat_size_path(work.clone()) ?? 0
+    let data = raw_read_fd(s.fd, 0, size)
+    let blob = put_blob(mut v, data.view_of(), sync)?
+    let cur_mode: u32 = match resolve_node(mut v, path.clone()) {
+        .Some(Node.File { mode, .. }) => mode,
+        .None => return .Err(ferr(ENOENT)),
+        _ => return .Err(ferr(EIO)),
+    }
+    let kind = s.kind.clone()
+    let now = fuse_now_ms()
+    let changes: Vec<(str, Option<Entry>, Option<Entry>)> = Vec.new()
+    delta_set(mut v, path.clone(), Entry.File { content: Content.Blob(blob.clone()), mode: cur_mode, mtime: .Some(now) }, mut changes)
+    let drops: Vec<u64> = Vec.new()
+    if drop_last { drops.push(sid) }
+    let rec = record_op(mut v, kind.clone(), path.clone(), .None, .Some(blob), .Some(cur_mode), .None, .None, changes.clone(), drops, Vec.new(), sync)
+    if rec.is_err() {
+        revert_changes(mut v, changes)
+        return rec
+    }
+    let s2 = v.staged.lookup(sid) ?? return .Ok(())
+    s2.dirty = false
+    s2.kind = "write".clone()
+    if drop_last {
+        raw_close(s2.fd)
+        stage_delete(mut v, sid)
+        staged_remove_file(v, s2.clone())
+        let _ = v.staged.remove(sid)
+    } else {
+        staged_set(mut v, s2)
+    }
+    .Ok(())
+}
+
+fn handle_of(v: View, fh: u64) -> Result<Handle, FsErr> {
+    match v.handles.lookup(fh) {
+        .Some(h) => .Ok(h),
+        .None => .Err(ferr(EBADF)),
+    }
+}
+
+fn view_open(mut v: View, ino: u64, flags: u32) -> Result<u64, FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let path = ino_path(v, ino) ?? return .Err(ferr(ENOENT))
+    let acc = flags & 3
+    let write = acc == 1 || acc == 2
+    let trunc = write && (flags & 0o1000) != 0
+    if (write || trunc) && v.read_only { return .Err(ferr(EROFS)) }
+    if is_git_path(path.clone()) {
+        ensure_git(mut v)
+        let real = git_real_path(v, path.clone())
+        let _ = try { std.sys.Fs.lstat(real.clone())? } catch { _ => return .Err(ferr(ENOENT)) }
+        return .Ok(handle_add(mut v, ino, Src.Real(real), write, 0))
+    }
+    if !write {
+        if staged_for_ino(v, ino) is .Some(sid) {
+            return .Ok(handle_add(mut v, ino, Src.Staged, false, sid))
+        }
+        let node = resolve_node(mut v, path.clone()) ?? return .Err(ferr(ENOENT))
+        match node {
+            .File { content, .. } => {
+                let src = match content {
+                    .Blob(b) => Src.Blob(b.clone()),
+                    .Lower(l) => Src.Lower(l.clone()),
+                }
+                .Ok(handle_add(mut v, ino, src, false, 0))
+            },
+            .Dir { .. } => .Err(ferr(EISDIR)),
+            .Symlink { .. } => .Err(ferr(EINVAL)),
+        }
+    } else {
+        let sid = open_staged(mut v, ino, path.clone(), trunc)?
+        .Ok(handle_add(mut v, ino, Src.Staged, true, sid))
+    }
+}
+
+fn view_read(mut v: View, fh: u64, off: u64, size: u32) -> Result<Vec<u8>, FsErr> needs { std.sys.Fs, RawFuse } {
+    let h = handle_of(v, fh)?
+    if h.ino != 0 && staged_for_ino(v, h.ino) is .Some(sid) {
+        let s = v.staged.lookup(sid) ?? return .Err(ferr(ENOENT))
+        return .Ok(raw_read_fd(s.fd, off, size.to_u64()))
+    }
+    match h.src {
+        .Staged => {
+            match v.staged.lookup(h.staged_id) {
+                .Some(s) => .Ok(raw_read_fd(s.fd, off, size.to_u64())),
+                .None => .Ok(Vec.new()),
+            }
+        },
+        .Blob(b) => {
+            let p = blob_path(v, b)
+            let data = read_bytes_file(p) ?? return .Err(ferr(EIO))
+            let n = data.len()
+            if off >= n { return .Ok(Vec.new()) }
+            let end = if off + size.to_u64() > n { n } else { off + size.to_u64() }
+            .Ok(data.slice(off, end))
+        },
+        .Lower(l) => {
+            let data = lower_bytes(mut v, l)?
+            let n = data.len()
+            if off >= n { return .Ok(Vec.new()) }
+            let end = if off + size.to_u64() > n { n } else { off + size.to_u64() }
+            .Ok(data.slice(off, end))
+        },
+        .Real(real) => {
+            let data = raw_pread_all(real, off, size.to_u64())
+            .Ok(data)
+        },
+        .Bytes(data) => {
+            let n = data.len()
+            if off >= n { return .Ok(Vec.new()) }
+            let end = if off + size.to_u64() > n { n } else { off + size.to_u64() }
+            .Ok(data.slice(off, end))
+        },
+        .Dir => .Err(ferr(EISDIR)),
+    }
+}
+
+fn view_write(mut v: View, fh: u64, off: u64, data: [u8]) -> Result<u32, FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let h = handle_of(v, fh)?
+    if !h.write { return .Err(ferr(EBADF)) }
+    match h.src {
+        .Staged => {
+            let s = v.staged.lookup(h.staged_id) ?? return .Err(ferr(EBADF))
+            raw_pwrite_all(s.fd, off, data)?
+            s.dirty = true
+            staged_set(mut v, s)
+            .Ok(data.len().to_u32())
+        },
+        .Real(real) => {
+            let fd = raw_open_new(real, false, 0)?
+            let r = raw_pwrite_all(fd, off, data)
+            raw_close(fd)
+            match r {
+                .Ok(_) => .Ok(data.len().to_u32()),
+                .Err(e) => .Err(e),
+            }
+        },
+        _ => .Err(ferr(EBADF)),
+    }
+}
+
+fn view_flush(mut v: View, fh: u64) -> Result<(), FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let h = handle_of(v, fh)?
+    if h.staged_id != 0 {
+        finalize(mut v, h.ino, h.staged_id, false, false)?
+    }
+    .Ok(())
+}
+
+fn view_fsync(mut v: View, fh: u64) -> Result<(), FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let h = handle_of(v, fh)?
+    if h.staged_id != 0 {
+        finalize(mut v, h.ino, h.staged_id, true, false)?
+    }
+    .Ok(())
+}
+
+fn view_release(mut v: View, fh: u64) -> Result<(), FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let h = match v.handles.lookup(fh) {
+        .Some(x) => x,
+        .None => return .Ok(()),
+    }
+    let _ = v.handles.remove(fh)
+    if h.staged_id != 0 {
+        let s = v.staged.lookup(h.staged_id) ?? return .Ok(())
+        let opens = if s.opens > 0 { s.opens - 1 } else { 0 }
+        let s2 = s.clone()
+        s2.opens = opens
+        staged_set(mut v, s2)
+        let last = opens == 0
+        let r = finalize(mut v, h.ino, h.staged_id, false, last)
+        if last {
+            if v.staged.lookup(h.staged_id) is .Some(s3) {
+                raw_close(s3.fd)
+                staged_remove_file(v, s3.clone())
+                let _ = v.staged.remove(h.staged_id)
+            }
+        }
+        return r
+    }
+    .Ok(())
+}
+
+// ---- mutating view operations ----
+
+fn check_name(name: str) -> Result<(), FsErr> {
+    if name.is_empty() || name == "." || name == ".." { return .Err(ferr(EINVAL)) }
+    if name.len() > 255 { return .Err(ferr(ENAMETOOLONG)) }
+    .Ok(())
+}
+
+fn parent_dir_exists(mut v: View, parent_ino: u64) -> Result<str, FsErr> needs { std.sys.Fs, RawFuse } {
+    let dir = ino_path(v, parent_ino) ?? return .Err(ferr(ENOENT))
+    if is_git_path(dir.clone()) { return .Ok(dir) }
+    match resolve_node(mut v, dir.clone()) {
+        .Some(Node.Dir { .. }) => .Ok(dir),
+        .Some(_) => .Err(ferr(ENOTDIR)),
+        .None => .Err(ferr(ENOENT)),
+    }
+}
+
+pub fn view_create(mut v: View, parent: u64, name: str, mode: u32, umask: u32) -> Result<(Attr, u64), FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    check_name(name.clone())?
+    if v.read_only { return .Err(ferr(EROFS)) }
+    let dir = parent_dir_exists(mut v, parent)?
+    let path = path_child(dir.clone(), name.clone())
+    let final_mode = mode & (0o7777 ^ (umask & 0o7777))
+    if is_git_path(path.clone()) {
+        ensure_git(mut v)
+        let real = git_real_path(v, path.clone())
+        if exists(real.clone()) { return .Err(ferr(EEXIST)) }
+        let w = write_bytes(real.clone(), Vec.new(), final_mode)
+        if w.is_err() { return .Err(ferr(EIO)) }
+        let ino = ino_for(mut v, path.clone())
+        let fh = handle_add(mut v, ino, Src.Real(real), true, 0)
+        let a = attr_for(mut v, ino, path)?
+        return .Ok((a, fh))
+    }
+    if resolve_node(mut v, path.clone()).is_some() { return .Err(ferr(EEXIST)) }
+    let ino = ino_for(mut v, path.clone())
+    let sid = new_staged(mut v, path.clone(), ino, final_mode, .None, false)?
+    let empty: Vec<u8> = Vec.new()
+    let blob = put_blob(mut v, empty.view_of(), false)?
+    let changes: Vec<(str, Option<Entry>, Option<Entry>)> = Vec.new()
+    let now = fuse_now_ms()
+    delta_set(mut v, path.clone(), Entry.File { content: Content.Blob(blob.clone()), mode: final_mode, mtime: .Some(now) }, mut changes)
+    let rec = record_op(mut v, "create", path.clone(), .None, .Some(blob), .Some(final_mode), .None, .None, changes.clone(), Vec.new(), Vec.new(), false)
+    if rec.is_err() {
+        revert_changes(mut v, changes)
+        stage_delete(mut v, sid)
+        match v.staged.lookup(sid) { .Some(sf) => raw_close(sf.fd), .None => () }
+        let _ = v.staged.remove(sid)
+        return .Err(ferr(EIO))
+    }
+    let s = v.staged.lookup(sid) ?? return .Err(ferr(EIO))
+    let s2 = s
+    s2.opens = 1
+    staged_set(mut v, s2)
+    let fh = handle_add(mut v, ino, Src.Staged, true, sid)
+    let a = attr_for(mut v, ino, path)?
+    .Ok((a, fh))
+}
+
+pub fn view_mkdir(mut v: View, parent: u64, name: str, mode: u32, umask: u32) -> Result<Attr, FsErr> needs { std.sys.Fs, RawFuse , std.os.Libc } {
+    check_name(name.clone())?
+    if v.read_only { return .Err(ferr(EROFS)) }
+    let dir = parent_dir_exists(mut v, parent)?
+    let path = path_child(dir.clone(), name.clone())
+    let final_mode = mode & (0o7777 ^ (umask & 0o7777))
+    if is_git_path(path.clone()) {
+        ensure_git(mut v)
+        let real = git_real_path(v, path.clone())
+        if exists(real.clone()) { return .Err(ferr(EEXIST)) }
+        std.sys.Fs.make_dir_all(real) catch { _ => return .Err(ferr(EIO)) }
+        let ino = ino_for(mut v, path.clone())
+        return attr_for(mut v, ino, path)
+    }
+    if resolve_node(mut v, path.clone()).is_some() { return .Err(ferr(EEXIST)) }
+    let changes: Vec<(str, Option<Entry>, Option<Entry>)> = Vec.new()
+    let now = fuse_now_ms()
+    delta_set(mut v, path.clone(), Entry.Dir { mode: final_mode, opaque: true, mtime: .Some(now) }, mut changes)
+    let rec = record_op(mut v, "mkdir", path.clone(), .None, .None, .Some(final_mode), .None, .None, changes.clone(), Vec.new(), Vec.new(), false)
+    if rec.is_err() {
+        revert_changes(mut v, changes)
+        return .Err(ferr(EIO))
+    }
+    let ino = ino_for(mut v, path.clone())
+    attr_for(mut v, ino, path)
+}
+
+pub fn view_symlink(mut v: View, parent: u64, name: str, target: str) -> Result<Attr, FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    check_name(name.clone())?
+    if v.read_only { return .Err(ferr(EROFS)) }
+    let dir = parent_dir_exists(mut v, parent)?
+    let path = path_child(dir.clone(), name.clone())
+    if is_git_path(path.clone()) {
+        ensure_git(mut v)
+        let real = git_real_path(v, path.clone())
+        if exists(real.clone()) { return .Err(ferr(EEXIST)) }
+        std.os.symlink(target.clone(), real) catch { _ => return .Err(ferr(EIO)) }
+        let ino = ino_for(mut v, path.clone())
+        return attr_for(mut v, ino, path)
+    }
+    if resolve_node(mut v, path.clone()).is_some() { return .Err(ferr(EEXIST)) }
+    let changes: Vec<(str, Option<Entry>, Option<Entry>)> = Vec.new()
+    let now = fuse_now_ms()
+    delta_set(mut v, path.clone(), Entry.Symlink { target: target.clone(), mtime: .Some(now) }, mut changes)
+    let rec = record_op(mut v, "symlink", path.clone(), .None, .None, .None, .None, .Some(target.clone()), changes.clone(), Vec.new(), Vec.new(), false)
+    if rec.is_err() {
+        revert_changes(mut v, changes)
+        return .Err(ferr(EIO))
+    }
+    let ino = ino_for(mut v, path.clone())
+    attr_for(mut v, ino, path)
+}
+
+fn drop_staged_below(mut v: View, dir: str, mut drops: Vec<u64>, mut gone: Vec<(str, u64)>) needs { std.sys.Fs, RawFuse } {
+    let ids: Vec<u64> = Vec.new()
+    for k in v.staged.keys() {
+        let s = v.staged.lookup(k) ?? continue
+        if s.path == dir || path_starts(s.path.clone(), dir.clone()) {
+            ids.push(k)
+        }
+    }
+    for sid in ids {
+        let s = v.staged.lookup(sid) ?? continue
+        drops.push(sid)
+        raw_close(s.fd)
+        staged_remove_file(v, s.clone())
+        let _ = v.staged.remove(sid)
+    }
+    for k in v.paths.keys() {
+        let p = v.paths.lookup(k) ?? continue
+        if p == dir || path_starts(p.clone(), dir.clone()) {
+            gone.push((p, k))
+        }
+    }
+}
+
+pub fn view_unlink(mut v: View, parent: u64, name: str, is_dir: bool) -> Result<(), FsErr> needs { std.sys.Fs, RawFuse , std.os.Libc } {
+    check_name(name.clone())?
+    if v.read_only { return .Err(ferr(EROFS)) }
+    let dir = parent_dir_exists(mut v, parent)?
+    let path = path_child(dir.clone(), name.clone())
+    if is_git_path(path.clone()) {
+        ensure_git(mut v)
+        let real = git_real_path(v, path.clone())
+        if path == ".git" { return .Err(ferr(EPERM)) }
+        std.sys.Fs.remove(real) catch { _ => return .Err(ferr(ENOENT)) }
+        remove_inodes_below(mut v, path)
+        return .Ok(())
+    }
+    let node = resolve_node(mut v, path.clone()) ?? return .Err(ferr(ENOENT))
+    match node {
+        .Dir { .. } => {
+            if !is_dir { return .Err(ferr(EISDIR)) }
+            if children_names(mut v, path.clone()).len() > 0 { return .Err(ferr(ENOTEMPTY)) }
+        },
+        _ => {
+            if is_dir { return .Err(ferr(ENOTDIR)) }
+        },
+    }
+    let drops: Vec<u64> = Vec.new()
+    let gone: Vec<(str, u64)> = Vec.new()
+    drop_staged_below(mut v, path.clone(), mut drops, mut gone)
+    let changes: Vec<(str, Option<Entry>, Option<Entry>)> = Vec.new()
+    delta_remove_tree(mut v, path.clone(), mut changes)
+    let kind = if is_dir { "rmdir" } else { "unlink" }
+    let rec = record_op(mut v, kind.clone(), path.clone(), .None, .None, .None, .None, .None, changes.clone(), drops, Vec.new(), false)
+    if rec.is_err() {
+        revert_changes(mut v, changes)
+        return .Err(ferr(EIO))
+    }
+    let orph_ids: Vec<u64> = Vec.new()
+    for it in gone {
+        orph_ids.push(it.1)
+        let _ = v.inodes.remove(it.0)
+        let _ = v.paths.remove(it.1)
+        if has_handle_for(v, it.1) {
+            v.orphans.insert(it.1, Attr { ino: it.1, kind: Kind.File, size: 0, perm: 0o644, mtime: fuse_now_ms(), uid: v.uid, gid: v.gid })
+        }
+    }
+    .Ok(())
+}
+
+pub fn view_rename(mut v: View, parent: u64, name: str, new_parent: u64, new_name: str, noreplace: bool) -> Result<(), FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    check_name(name.clone())?
+    check_name(new_name.clone())?
+    if v.read_only { return .Err(ferr(EROFS)) }
+    let dir = parent_dir_exists(mut v, parent)?
+    let ndir = parent_dir_exists(mut v, new_parent)?
+    let from = path_child(dir.clone(), name.clone())
+    let to = path_child(ndir.clone(), new_name.clone())
+    if from == to { return .Ok(()) }
+    if is_git_path(from.clone()) || is_git_path(to.clone()) {
+        ensure_git(mut v)
+        let rf = git_real_path(v, from.clone())
+        let rt = git_real_path(v, to.clone())
+        let _ = try { std.sys.Fs.lstat(rf.clone())? } catch { _ => return .Err(ferr(ENOENT)) }
+        if noreplace && exists(rt.clone()) { return .Err(ferr(EEXIST)) }
+        std.os.rename(rf, rt) catch { _ => return .Err(ferr(EIO)) }
+        rename_inodes_below(mut v, from, to)
+        return .Ok(())
+    }
+    let src_node = resolve_node(mut v, from.clone()) ?? return .Err(ferr(ENOENT))
+    if resolve_node(mut v, to.clone()) is .Some(dest_node) {
+        if noreplace { return .Err(ferr(EEXIST)) }
+        match src_node {
+            .Dir { .. } => match dest_node {
+                .Dir { .. } => {
+                    if children_names(mut v, to.clone()).len() > 0 { return .Err(ferr(ENOTEMPTY)) }
+                },
+                _ => return .Err(ferr(ENOTDIR)),
+            },
+            _ => match dest_node {
+                .Dir { .. } => return .Err(ferr(EISDIR)),
+                _ => (),
+            },
+        }
+        // inodes at the destination that are open become orphans
+        let old_gone: Vec<(str, u64)> = Vec.new()
+        for k in v.paths.keys() {
+            let p = v.paths.lookup(k) ?? continue
+            if p == to || path_starts(p.clone(), to.clone()) { old_gone.push((p, k)) }
+        }
+        for it in old_gone {
+            let _ = v.inodes.remove(it.0)
+            let _ = v.paths.remove(it.1)
+            if has_handle_for(v, it.1) {
+                v.orphans.insert(it.1, Attr { ino: it.1, kind: Kind.File, size: 0, perm: 0o644, mtime: fuse_now_ms(), uid: v.uid, gid: v.gid })
+            }
+        }
+    }
+    let moved = delta_subtree(mut v, from.clone())
+    let changes: Vec<(str, Option<Entry>, Option<Entry>)> = Vec.new()
+    delta_remove_tree(mut v, to.clone(), mut changes)
+    delta_remove_tree(mut v, from.clone(), mut changes)
+    for item in moved {
+        let rel = item.0
+        let e = item.1
+        let dest = if rel.is_empty() { to.clone() } else { path_child(to.clone(), rel.clone()) }
+        delta_set(mut v, dest, e.clone(), mut changes)
+    }
+    // move staging files and inodes
+    let moves: Vec<(u64, str)> = Vec.new()
+    for k in v.staged.keys() {
+        let s = v.staged.lookup(k) ?? continue
+        if s.path == from || path_starts(s.path.clone(), from.clone()) {
+            let suffix = if s.path == from { "".clone() } else { s.path[from.len()..].clone() }
+            let dest = "$to$suffix"
+            let s2 = s
+            s2.path = dest.clone()
+            staged_set(mut v, s2)
+            moves.push((k, dest))
+        }
+    }
+    let rec = record_op(mut v, "rename", from.clone(), .Some(to.clone()), .None, .None, .None, .None, changes.clone(), Vec.new(), moves.clone(), false)
+    if rec.is_err() {
+        revert_changes(mut v, changes)
+        return .Err(ferr(EIO))
+    }
+    rename_inodes_below(mut v, from, to)
+    .Ok(())
+}
+
+fn view_chmod(mut v: View, ino: u64, mode: u32) -> Result<(), FsErr> needs { std.sys.Fs, RawFuse } {
+    let path = ino_path(v, ino) ?? return .Err(ferr(ENOENT))
+    if v.read_only { return .Err(ferr(EROFS)) }
+    if is_git_path(path.clone()) { return .Ok(()) }
+    let new_mode = mode & 0o7777
+    match delta_restat(mut v, path.clone(), .Some(new_mode), .None) {
+        .Some(e) => {
+            let changes: Vec<(str, Option<Entry>, Option<Entry>)> = Vec.new()
+            delta_set(mut v, path.clone(), e, mut changes)
+            let rec = record_op(mut v, "chmod", path.clone(), .None, .None, .Some(new_mode), .None, .None, changes.clone(), Vec.new(), Vec.new(), false)
+            if rec.is_err() { revert_changes(mut v, changes); return .Err(ferr(EIO)) }
+            .Ok(())
+        },
+        .None => .Err(ferr(ENOENT)),
+    }
+}
+
+fn view_touch(mut v: View, ino: u64, mtime_ms: i64) -> Result<(), FsErr> needs { std.sys.Fs, RawFuse } {
+    let path = ino_path(v, ino) ?? return .Err(ferr(ENOENT))
+    if v.read_only { return .Err(ferr(EROFS)) }
+    if is_git_path(path.clone()) { return .Ok(()) }
+    match delta_restat(mut v, path.clone(), .None, .Some(mtime_ms)) {
+        .Some(e) => {
+            let changes: Vec<(str, Option<Entry>, Option<Entry>)> = Vec.new()
+            delta_set(mut v, path.clone(), e, mut changes)
+            let rec = record_op(mut v, "touch", path.clone(), .None, .None, .None, .Some(mtime_ms), .None, changes.clone(), Vec.new(), Vec.new(), false)
+            if rec.is_err() { revert_changes(mut v, changes); return .Err(ferr(EIO)) }
+            .Ok(())
+        },
+        .None => .Err(ferr(ENOENT)),
+    }
+}
+
+fn view_truncate(mut v: View, ino: u64, size: u64) -> Result<(), FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let path = ino_path(v, ino) ?? return .Err(ferr(ENOENT))
+    if v.read_only { return .Err(ferr(EROFS)) }
+    if is_git_path(path.clone()) {
+        let real = git_real_path(v, path)
+        let fd = raw_open_new(real, false, 0)?
+        let _ = RawFuse.ftruncate(fd, size.to_i64())
+        raw_close(fd)
+        return .Ok(())
+    }
+    match resolve_node(mut v, path.clone()) {
+        .Some(Node.Dir { .. }) => return .Err(ferr(EISDIR)),
+        .Some(Node.Symlink { .. }) => return .Err(ferr(EINVAL)),
+        .Some(Node.File { .. }) => (),
+        .None => return .Err(ferr(ENOENT)),
+    }
+    let sid = open_staged(mut v, ino, path.clone(), false)?
+    let s = v.staged.lookup(sid) ?? return .Err(ferr(EIO))
+    let _ = RawFuse.ftruncate(s.fd, size.to_i64())
+    let s2 = s
+    s2.dirty = true
+    s2.kind = "truncate".clone()
+    staged_set(mut v, s2)
+    .Ok(())
+}
+
+pub fn view_setattr(mut v: View, ino: u64, valid: u32, mode: u32, size: u64, mtime_ms: i64) -> Result<Attr, FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    // FATTR_MODE=1, FATTR_SIZE=8, FATTR_MTIME=32, FATTR_MTIME_NOW=256
+    if (valid & 8) != 0 {
+        view_truncate(mut v, ino, size)?
+    }
+    if (valid & 1) != 0 {
+        view_chmod(mut v, ino, mode)?
+    }
+    if (valid & 32) != 0 || (valid & 256) != 0 {
+        let mt = if (valid & 256) != 0 { fuse_now_ms() } else { mtime_ms }
+        view_touch(mut v, ino, mt)?
+    }
+    getattr_ino(mut v, ino)
+}
+
+pub fn view_readlink(mut v: View, ino: u64) -> Result<str, FsErr> needs { std.sys.Fs, RawFuse } {
+    let path = ino_path(v, ino) ?? return .Err(ferr(ENOENT))
+    if is_git_path(path.clone()) {
+        let real = git_real_path(v, path)
+        let buf: Vec<u8> = Vec.with_capacity<u8>(4096)
+        let i: u64 = 0
+        while i < 4096 { buf.push(0); i += 1 }
+        let n = RawFuse.readlink(bytes_of_str(real).view_of(), mut buf)
+        if n <= 0 { return .Err(ferr(EINVAL)) }
+        let s = std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+        return .Ok(s)
+    }
+    match resolve_node(mut v, path) {
+        .Some(Node.Symlink { target, .. }) => .Ok(target),
+        .Some(_) => .Err(ferr(EINVAL)),
+        .None => .Err(ferr(ENOENT)),
+    }
+}
+
+pub fn view_opendir(mut v: View, ino: u64) -> Result<u64, FsErr> needs { std.sys.Fs, RawFuse , std.os.Libc } {
+    let path = ino_path(v, ino) ?? return .Err(ferr(ENOENT))
+    if !is_git_path(path.clone()) {
+        match resolve_node(mut v, path.clone()) {
+            .Some(Node.Dir { .. }) => (),
+            .Some(_) => return .Err(ferr(ENOTDIR)),
+            .None => return .Err(ferr(ENOENT)),
+        }
+    }
+    let listing = list_names(mut v, path.clone())?
+    let entries: Vec<ListEntry> = Vec.new()
+    for n in listing {
+        let p = path_child(path.clone(), n.clone())
+        let kind = if is_git_path(p.clone()) {
+            let real = git_real_path(v, p.clone())
+            let st = try { std.sys.Fs.lstat(real)? } catch { _ => continue }
+            real_kind(st)
+        } else {
+            match resolve_node(mut v, p.clone()) {
+                .Some(Node.Dir { .. }) => Kind.Dir,
+                .Some(Node.Symlink { .. }) => Kind.Symlink,
+                .Some(Node.File { .. }) => Kind.File,
+                .None => continue,
+            }
+        };
+        let cino = ino_for(mut v, p)
+        entries.push(ListEntry { name: n.clone(), ino: cino, kind: kind })
+    }
+    let fh = v.next_fh
+    v.next_fh += 1
+    v.handles.insert(fh, Handle { ino: ino, write: false, staged_id: 0, src: Src.Dir, listing: entries })
+    .Ok(fh)
+}
+
+pub fn view_dir_len(v: View, fh: u64) -> Result<u64, FsErr> {
+    let h = handle_of(v, fh)?
+    .Ok(h.listing.len())
+}
+
+pub fn view_dir_entry(mut v: View, fh: u64, idx: u64) -> Result<ListEntry, FsErr> needs { std.sys.Fs, RawFuse , std.os.Libc } {
+    let h = handle_of(v, fh)?
+    if idx >= h.listing.len() { return .Err(ferr(ENOENT)) }
+    let e = h.listing[idx].clone()
+    .Ok(e)
+}
+
+pub fn view_dir_entry_plus(mut v: View, fh: u64, idx: u64) -> Result<(ListEntry, Attr), FsErr> needs { std.sys.Fs, RawFuse , std.os.Libc } {
+    let h = handle_of(v, fh)?
+    if idx >= h.listing.len() { return .Err(ferr(ENOENT)) }
+    let e = h.listing[idx].clone()
+    // Attributes are resolved now, not from the listing snapshot (ADR 0078).
+    let p = match ino_path(v, e.ino) {
+        .Some(p) => p,
+        .None => return .Err(ferr(ENOENT)),
+    };
+    let a = attr_for(mut v, e.ino, p)?
+    .Ok((e, a))
+}
+
+pub fn view_parent_ino(mut v: View, ino: u64) -> u64 {
+    let p = ino_path(v, ino) ?? return ino
+    if p.is_empty() { return ROOT_INO }
+    let par = path_parent(p)
+    if is_git_path(par.clone()) || is_git_path(p.clone()) {
+        // parent within .git or from root
+        if par.is_empty() { return ROOT_INO }
+    }
+    ino_for(mut v, par)
+}
+
+pub fn view_statfs(v: View) -> (u64, u64) {
+    (v.next_ino - 1, 1 << 30)
+}
+
+// ---- FUSE protocol ----
+
+const FUSE_LOOKUP: u32 = 1
+const FUSE_FORGET: u32 = 2
+const FUSE_GETATTR: u32 = 3
+const FUSE_SETATTR: u32 = 4
+const FUSE_READLINK: u32 = 5
+const FUSE_SYMLINK: u32 = 6
+const FUSE_MKNOD: u32 = 8
+const FUSE_MKDIR: u32 = 9
+const FUSE_UNLINK: u32 = 10
+const FUSE_RMDIR: u32 = 11
+const FUSE_RENAME: u32 = 12
+const FUSE_LINK: u32 = 13
+const FUSE_OPEN: u32 = 14
+const FUSE_READ: u32 = 15
+const FUSE_WRITE: u32 = 16
+const FUSE_STATFS: u32 = 17
+const FUSE_RELEASE: u32 = 18
+const FUSE_FSYNC: u32 = 20
+const FUSE_SETXATTR: u32 = 21
+const FUSE_GETXATTR: u32 = 22
+const FUSE_LISTXATTR: u32 = 23
+const FUSE_REMOVEXATTR: u32 = 24
+const FUSE_FLUSH: u32 = 25
+const FUSE_INIT: u32 = 26
+const FUSE_OPENDIR: u32 = 27
+const FUSE_READDIR: u32 = 28
+const FUSE_RELEASEDIR: u32 = 29
+const FUSE_ACCESS: u32 = 34
+const FUSE_CREATE: u32 = 35
+const FUSE_INTERRUPT: u32 = 36
+const FUSE_DESTROY: u32 = 38
+const FUSE_BATCH_FORGET: u32 = 42
+const FUSE_READDIRPLUS: u32 = 44
+const FUSE_RENAME2: u32 = 45
+
+fn cstr_at(req: [u8], off: u64) -> str {
+    let i = off
+    while i < req.len() && req[i] != 0 { i += 1 }
+    if i <= off { return "" }
+    std.text.from_utf8_slice(req[off..i]) ?? ""
+}
+
+fn cstr_end(req: [u8], off: u64) -> u64 {
+    let i = off
+    while i < req.len() && req[i] != 0 { i += 1 }
+    if i < req.len() { i + 1 } else { i }
+}
+
+fn dt_of(k: Kind) -> u32 {
+    if k == Kind.Dir { 4 } else if k == Kind.Symlink { 10 } else { 8 }
+}
+
+fn time_parts(ms: i64) -> (u64, u32) {
+    let sec = if ms < 0 { 0 } else { (ms / 1000).to_u64() }
+    let nsec = if ms < 0 { 0 } else { ((ms % 1000) * 1000000).to_u32() }
+    (sec, nsec)
+}
+
+fn wr_attr(mut out: Vec<u8>, a: Attr) {
+    let tp = time_parts(a.mtime)
+    wr_u64(mut out, a.ino)
+    wr_u64(mut out, a.size)
+    wr_u64(mut out, (a.size + 511) / 512)
+    wr_u64(mut out, tp.0)
+    wr_u64(mut out, tp.0)
+    wr_u64(mut out, tp.0)
+    wr_u32(mut out, tp.1)
+    wr_u32(mut out, tp.1)
+    wr_u32(mut out, tp.1)
+    wr_u32(mut out, kind_to_mode(a.kind, a.perm))
+    wr_u32(mut out, 1)
+    wr_u32(mut out, a.uid)
+    wr_u32(mut out, a.gid)
+    wr_u32(mut out, 0)
+    wr_u32(mut out, 4096)
+    wr_u32(mut out, 0)
+}
+
+fn wr_entry_out(mut out: Vec<u8>, a: Attr) {
+    wr_u64(mut out, a.ino)
+    wr_u64(mut out, 0)
+    wr_u64(mut out, 60)
+    wr_u64(mut out, 60)
+    wr_u32(mut out, 0)
+    wr_u32(mut out, 0)
+    wr_attr(mut out, a)
+}
+
+fn wr_attr_out(mut out: Vec<u8>, a: Attr) {
+    wr_u64(mut out, 60)
+    wr_u32(mut out, 0)
+    wr_u32(mut out, 0)
+    wr_attr(mut out, a)
+}
+
+fn reply_packet(unique: u64, err_code: i32, body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(16 + body.len())
+    wr_u32(mut out, (16 + body.len()).to_u32())
+    let err_u: i32 = if err_code == 0 { 0 } else { -err_code }
+    wr_u32(mut out, err_u.to_u32())
+    wr_u64(mut out, unique)
+    if err_code == 0 {
+        out.push_bytes(body.view_of())
+    }
+    out
+}
+
+fn reply_err(unique: u64, code: i32) -> Vec<u8> {
+    reply_packet(unique, code, Vec.new())
+}
+
+fn res_attr(r: Result<Attr, FsErr>) -> (Option<Attr>, i32) {
+    match r {
+        .Ok(a) => (.Some(a), 0),
+        .Err(e) => (.None, e.code),
+    }
+}
+
+fn handle_request(mut v: View, req: [u8]) -> Vec<u8> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    if req.len() < 40 { return Vec.new() }
+    let op = rd_u32(req, 4)
+    let unique = rd_u64(req, 8)
+    let nodeid = rd_u64(req, 16)
+    if op == FUSE_FORGET || op == FUSE_BATCH_FORGET { return Vec.new() }
+    if op == FUSE_INIT {
+        let minor = rd_u32(req, 44)
+        let readahead = rd_u32(req, 48)
+        let in_flags = rd_u32(req, 52)
+        // Capabilities we honour: atomic O_TRUNC, big writes, readdirplus,
+        // readdirplus auto, parallel dirops, cache symlinks, async dio.
+        let want: u32 = (1 << 3) | (1 << 5) | (1 << 13) | (1 << 14) | (1 << 15) | (1 << 18) | (1 << 23)
+        let flags = in_flags & want
+        let minor_out = if minor < 31 { minor } else { 31 }
+        let max_write: u32 = if minor_out >= 28 { 1048576 } else { 131072 }
+        let body: Vec<u8> = Vec.with_capacity<u8>(64)
+        wr_u32(mut body, 7)
+        wr_u32(mut body, minor_out)
+        wr_u32(mut body, readahead)
+        wr_u32(mut body, flags)
+        wr_u16(mut body, 64)
+        wr_u16(mut body, 48)
+        wr_u32(mut body, max_write)
+        wr_u32(mut body, 1)
+        wr_u16(mut body, 256)
+        wr_u16(mut body, 0)
+        wr_u32(mut body, 0)
+        let z: u64 = 0
+        while body.len() < 64 { body.push(0) }
+        return reply_packet(unique, 0, body)
+    }
+    if op == FUSE_DESTROY { return reply_packet(unique, 0, Vec.new()) }
+    if op == FUSE_INTERRUPT { return reply_err(unique, 38) }
+    if op == FUSE_GETATTR {
+        match getattr_ino(mut v, nodeid) {
+            .Ok(a) => {
+                let body: Vec<u8> = Vec.with_capacity<u8>(104)
+                wr_attr_out(mut body, a)
+                return reply_packet(unique, 0, body)
+            },
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_LOOKUP {
+        let name = cstr_at(req, 40)
+        match lookup_name(mut v, nodeid, name) {
+            .Ok(a) => {
+                let body: Vec<u8> = Vec.with_capacity<u8>(128)
+                wr_entry_out(mut body, a)
+                return reply_packet(unique, 0, body)
+            },
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_SETATTR {
+        let valid = rd_u32(req, 40)
+        let size = rd_u64(req, 56)
+        let mtime_s = rd_u64(req, 80)
+        let mtime_ns = rd_u32(req, 100)
+        let mode = rd_u32(req, 108)
+        let mt_ms = (mtime_s.to_i64() * 1000) + (mtime_ns / 1000000).to_i64()
+        match view_setattr(mut v, nodeid, valid, mode, size, mt_ms) {
+            .Ok(a) => {
+                let body: Vec<u8> = Vec.with_capacity<u8>(104)
+                wr_attr_out(mut body, a)
+                return reply_packet(unique, 0, body)
+            },
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_READLINK {
+        match view_readlink(mut v, nodeid) {
+            .Ok(t) => return reply_packet(unique, 0, bytes_of_str(t.clone())),
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_SYMLINK {
+        let name = cstr_at(req, 40)
+        let toff = cstr_end(req, 40)
+        let target = cstr_at(req, toff)
+        match view_symlink(mut v, nodeid, name, target) {
+            .Ok(a) => {
+                let body: Vec<u8> = Vec.with_capacity<u8>(128)
+                wr_entry_out(mut body, a)
+                return reply_packet(unique, 0, body)
+            },
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_MKNOD {
+        let mode = rd_u32(req, 40)
+        let umask = rd_u32(req, 48)
+        let name = cstr_at(req, 56)
+        if (mode & S_IFMT) != S_IFREG { return reply_err(unique, EPERM) }
+        match view_create(mut v, nodeid, name, mode, umask) {
+            .Ok(pair) => {
+                let _ = view_release(mut v, pair.1)
+                match getattr_ino(mut v, pair.0.ino) {
+                    .Ok(a) => {
+                        let body: Vec<u8> = Vec.with_capacity<u8>(128)
+                        wr_entry_out(mut body, a)
+                        return reply_packet(unique, 0, body)
+                    },
+                    .Err(e) => return reply_err(unique, e.code),
+                }
+            },
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_MKDIR {
+        let mode = rd_u32(req, 40)
+        let umask = rd_u32(req, 44)
+        let name = cstr_at(req, 48)
+        match view_mkdir(mut v, nodeid, name, mode, umask) {
+            .Ok(a) => {
+                let body: Vec<u8> = Vec.with_capacity<u8>(128)
+                wr_entry_out(mut body, a)
+                return reply_packet(unique, 0, body)
+            },
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_UNLINK || op == FUSE_RMDIR {
+        let name = cstr_at(req, 40)
+        match view_unlink(mut v, nodeid, name, op == FUSE_RMDIR) {
+            .Ok(_) => return reply_packet(unique, 0, Vec.new()),
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_RENAME || op == FUSE_RENAME2 {
+        let newdir = rd_u64(req, 40)
+        let noff: u64 = 48
+        let noreplace = false
+        if op == FUSE_RENAME2 {
+            let flags = rd_u32(req, 48)
+            if (flags & 6) != 0 { return reply_err(unique, EINVAL) }
+            noreplace = (flags & 1) != 0
+            noff = 56
+        }
+        let old_name = cstr_at(req, noff)
+        let new_off = cstr_end(req, noff)
+        let new_name = cstr_at(req, new_off)
+        match view_rename(mut v, nodeid, old_name, newdir, new_name, noreplace) {
+            .Ok(_) => return reply_packet(unique, 0, Vec.new()),
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_LINK { return reply_err(unique, EPERM) }
+    if op == FUSE_OPEN {
+        let flags = rd_u32(req, 40)
+        match view_open(mut v, nodeid, flags) {
+            .Ok(fh) => {
+                let body: Vec<u8> = Vec.with_capacity<u8>(16)
+                wr_u64(mut body, fh)
+                wr_u32(mut body, 0)
+                wr_u32(mut body, 0)
+                return reply_packet(unique, 0, body)
+            },
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_READ {
+        let fh = rd_u64(req, 40)
+        let off = rd_u64(req, 48)
+        let size = rd_u32(req, 56)
+        match view_read(mut v, fh, off, size) {
+            .Ok(data) => return reply_packet(unique, 0, data),
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_WRITE {
+        let fh = rd_u64(req, 40)
+        let off = rd_u64(req, 48)
+        let size = rd_u32(req, 56).to_u64()
+        let data_off: u64 = 80
+        let end = if data_off + size > req.len() { req.len() } else { data_off + size }
+        match view_write(mut v, fh, off, req[data_off..end]) {
+            .Ok(n) => {
+                let body: Vec<u8> = Vec.with_capacity<u8>(8)
+                wr_u32(mut body, n)
+                wr_u32(mut body, 0)
+                return reply_packet(unique, 0, body)
+            },
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_FLUSH {
+        let fh = rd_u64(req, 40)
+        match view_flush(mut v, fh) {
+            .Ok(_) => return reply_packet(unique, 0, Vec.new()),
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_FSYNC {
+        let fh = rd_u64(req, 40)
+        match view_fsync(mut v, fh) {
+            .Ok(_) => return reply_packet(unique, 0, Vec.new()),
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_RELEASE {
+        let fh = rd_u64(req, 40)
+        let _ = view_release(mut v, fh)
+        return reply_packet(unique, 0, Vec.new())
+    }
+    if op == FUSE_STATFS {
+        let (files, free) = view_statfs(v)
+        let body: Vec<u8> = Vec.with_capacity<u8>(56)
+        wr_u64(mut body, free / 4096)
+        wr_u64(mut body, free / 4096)
+        wr_u64(mut body, free / 4096)
+        wr_u64(mut body, files)
+        wr_u64(mut body, 1000000)
+        wr_u32(mut body, 4096)
+        wr_u32(mut body, 255)
+        wr_u32(mut body, 4096)
+        wr_u32(mut body, 0)
+        while body.len() < 80 {
+            body.push(0)
+        }
+        return reply_packet(unique, 0, body)
+    }
+    if op == FUSE_OPENDIR {
+        match view_opendir(mut v, nodeid) {
+            .Ok(fh) => {
+                let body: Vec<u8> = Vec.with_capacity<u8>(16)
+                wr_u64(mut body, fh)
+                wr_u32(mut body, 0)
+                wr_u32(mut body, 0)
+                return reply_packet(unique, 0, body)
+            },
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_RELEASEDIR {
+        let fh = rd_u64(req, 40)
+        let _ = v.handles.remove(fh)
+        return reply_packet(unique, 0, Vec.new())
+    }
+    if op == FUSE_ACCESS {
+        let mask = rd_u32(req, 40)
+        if (mask & 2) != 0 && v.read_only { return reply_err(unique, EROFS) }
+        match getattr_ino(mut v, nodeid) {
+            .Ok(_) => return reply_packet(unique, 0, Vec.new()),
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_CREATE {
+        let mode = rd_u32(req, 44)
+        let umask = rd_u32(req, 48)
+        let name = cstr_at(req, 56)
+        match view_create(mut v, nodeid, name, mode, umask) {
+            .Ok(pair) => {
+                let body: Vec<u8> = Vec.with_capacity<u8>(144)
+                wr_entry_out(mut body, pair.0)
+                wr_u64(mut body, pair.1)
+                wr_u32(mut body, 0)
+                wr_u32(mut body, 0)
+                return reply_packet(unique, 0, body)
+            },
+            .Err(e) => return reply_err(unique, e.code),
+        }
+    }
+    if op == FUSE_READDIR {
+        let fh = rd_u64(req, 40)
+        let offset = rd_u64(req, 48)
+        let size = rd_u32(req, 56).to_u64()
+        let total = match view_dir_len(v, fh) {
+            .Ok(n) => n + 2,
+            .Err(e) => return reply_err(unique, e.code),
+        }
+        let body: Vec<u8> = Vec.with_capacity<u8>(size)
+        let i = offset
+        while i < total {
+            let ino: u64 = 0
+            let name: str = ""
+            let kind: Kind = Kind.File
+            if i == 0 {
+                ino = nodeid
+                name = ".".clone()
+                kind = Kind.Dir
+            } else if i == 1 {
+                ino = view_parent_ino(mut v, nodeid)
+                name = "..".clone()
+                kind = Kind.Dir
+            } else {
+                match view_dir_entry(mut v, fh, i - 2) {
+                    .Ok(e) => { ino = e.ino; name = e.name.clone(); kind = e.kind }
+                    .Err(_) => { i += 1; continue }
+                }
+            }
+            let rec_len = 24 + ((name.len() + 7) / 8) * 8
+            if body.len() + rec_len > size { break }
+            wr_u64(mut body, ino)
+            wr_u64(mut body, i + 1)
+            wr_u32(mut body, name.len().to_u32())
+            wr_u32(mut body, dt_of(kind))
+            body.push_bytes(std.bytes.of_str(name.clone()).view_of())
+            // pad record to 8-byte alignment
+            let j = 24 + name.len()
+            let aligned = ((j + 7) / 8) * 8
+            while j < aligned {
+                body.push(0)
+                j += 1
+            }
+            i += 1
+        }
+        return reply_packet(unique, 0, body)
+    }
+    if op == FUSE_READDIRPLUS {
+        let fh = rd_u64(req, 40)
+        let offset = rd_u64(req, 48)
+        let size = rd_u32(req, 56).to_u64()
+        let total = match view_dir_len(v, fh) {
+            .Ok(n) => n + 2,
+            .Err(e) => return reply_err(unique, e.code),
+        }
+        let body: Vec<u8> = Vec.with_capacity<u8>(size)
+        let i = offset
+        while i < total {
+            let ino: u64 = 0
+            let name: str = ""
+            let attr: Attr = Attr { ino: nodeid, kind: Kind.File, size: 0, perm: 0, mtime: 0, uid: v.uid, gid: v.gid }
+            if i == 0 || i == 1 {
+                ino = if i == 0 { nodeid } else { view_parent_ino(mut v, nodeid) }
+                name = if i == 0 { ".".clone() } else { "..".clone() }
+                match getattr_ino(mut v, ino) {
+                    .Ok(a) => attr = a,
+                    .Err(_) => { i += 1; continue }
+                }
+            } else {
+                match view_dir_entry_plus(mut v, fh, i - 2) {
+                    .Ok(pair) => {
+                        ino = pair.0.ino
+                        name = pair.0.name.clone()
+                        attr = pair.1
+                    },
+                    .Err(e) => {
+                        if e.code == ENOENT { i += 1; continue }
+                        return reply_err(unique, e.code)
+                    },
+                }
+            }
+            let rec_len = 128 + 24 + ((name.len() + 7) / 8) * 8
+            if body.len() + rec_len > size { break }
+            wr_entry_out(mut body, attr)
+            wr_u64(mut body, ino)
+            wr_u64(mut body, i + 1)
+            wr_u32(mut body, name.len().to_u32())
+            wr_u32(mut body, dt_of(attr.kind))
+            body.push_bytes(std.bytes.of_str(name.clone()).view_of())
+            let j = 128 + 24 + name.len()
+            let aligned = 128 + ((24 + name.len() + 7) / 8) * 8
+            while j < aligned {
+                body.push(0)
+                j += 1
+            }
+            i += 1
+        }
+        return reply_packet(unique, 0, body)
+    }
+    if op == FUSE_SETXATTR || op == FUSE_GETXATTR || op == FUSE_LISTXATTR || op == FUSE_REMOVEXATTR {
+        return reply_err(unique, ENOTSUP)
+    }
+    reply_err(unique, 38)
+}
+
+// ---- mount lifecycle and the server loop ----
+
+pub fn is_mounted_p(path: str) -> bool needs { std.sys.Fs } {
+    let txt = read_text_file("/proc/self/mountinfo".clone()) ?? return false
+    let needle = " $path ".clone()
+    for line in txt.lines() {
+        if line.contains(needle.clone()) { return true }
+    }
+    false
+}
+
+fn ensure_mount_dir(path: str) needs { std.sys.Fs, std.os.Libc } {
+    if !path_is_dir(path.clone()) {
+        let _ = ensure_dir(path.clone(), 448)
+    }
+}
+
+pub fn close_view(move v: View) needs { std.sys.Fs } {
+    let d = v.db
+    d.close()
+}
+
+pub fn serve_loop(fd: i32, move v: View) needs { std.sys.Fs, std.os.Libc, RawFuse } {
+    let vm = v
+    let cap: u64 = 1048576 + 4096
+    let buf: Vec<u8> = Vec.with_capacity<u8>(cap)
+    let i: u64 = 0
+    while i < cap {
+        buf.push(0)
+        i += 1
+    }
+    let running = true
+    while running {
+        let n = try { std.os.Libc.read(fd, mut buf)? } catch { _ => break }
+        if n <= 0 { break }
+        let got = n.to_u64()
+        let off: u64 = 0
+        while off + 40 <= got {
+            let rlen = rd_u32(buf, off).to_u64()
+            if rlen < 40 || off + rlen > got { break }
+            let req = buf.slice(off, off + rlen)
+            let reply = handle_request(mut vm, req.view_of())
+            if reply.len() > 0 {
+                let w = try { std.os.Libc.write(fd, reply.view_of())? } catch { _ => break }
+                if w.to_u64() < reply.len() { break }
+            }
+            off += rlen
+            if rlen == 0 { break }
+        }
+    }
+    let _ = RawFuse.close(fd)
+    close_view(vm)
+}
+
+fn mount_view_at(mut v: View, mountpoint: str) -> Result<i32, FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    ensure_mount_dir(mountpoint.clone())
+    let opts = if v.read_only { "ro,nosuid,nodev,noatime,default_permissions,fsname=graft,subtype=graft".clone() } else { "rw,nosuid,nodev,noatime,default_permissions,fsname=graft,subtype=graft".clone() }
+    let mk = v.graft_name.clone()
+    let ob = bytes_of_str(opts.clone())
+    let mb = bytes_of_str(mountpoint.clone())
+    let fd = RawFuse.mount_fuse(ob.view_of(), mb.view_of())
+    if fd < 0 { return .Err(ferr(EIO)) }
+    .Ok(fd)
+}
+
+pub fn unmount_path(path: str) -> i32 needs { RawFuse } {
+    let mb = bytes_of_str(path.clone())
+    let r = RawFuse.unmount_fuse(mb.view_of(), 0)
+    if r == 0 { return 0 }
+    if r == 1 {
+        let _ = RawFuse.unmount_fuse(mb.view_of(), 1)
+        return 1
+    }
+    2
+}
+
+fn self_exe_path() -> str needs { RawFuse } {
+    let buf: Vec<u8> = Vec.with_capacity<u8>(4096)
+    let i: u64 = 0
+    while i < 4096 { buf.push(0); i += 1 }
+    let n = RawFuse.self_exe(mut buf)
+    if n <= 0 { return "".clone() }
+    std.text.from_utf8_slice(buf[0..n.to_u64()]) ?? ""
+}
+
+fn wait_mounted(path: str, tries: u64) -> bool needs { std.sys.Fs, RawFuse } {
+    let i: u64 = 0
+    while i < tries {
+        if is_mounted_p(path.clone()) { return true }
+        RawFuse.usleep(10000)
+        i += 1
+    }
+    is_mounted_p(path)
+}
+
+fn parse_layers(args: Vec<str>) -> Vec<Layer> {
+    let out: Vec<Layer> = Vec.new()
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--layer" && i + 1 < args.len() {
+            let spec = args[i + 1].clone()
+            let eq: Option<u64> = try { .Some(spec.find("=")?) } catch { _ => .None }
+            if eq is .Some(k) {
+                let lp: str = spec[0..k].clone()
+                let ls: str = spec[k + 1..].clone()
+                out.push(Layer { path: lp, source: ls })
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+// ---- CLI: graft fuse <new|mount|unmount|status|serve> ----
+
+fn find_root_with_graft(ctx: Ctx, name: str) -> Option<(RootInfo, GraftRecord)> needs { std.sys.Fs, std.sys.Env } {
+    let base = "${ctx.home}/roots"
+    let dirs = std.sys.Fs.list(base.clone()) ?? return .None
+    for d in dirs {
+        if d.name.len() != 32 { continue }
+        let rdir = path_join(base.clone(), d.name.clone())
+        let dbp = path_join(rdir.clone(), "graft.db")
+        if !exists(dbp.clone()) { continue }
+        let db = match open_store(dbp.clone()) { .Some(x) => x, .None => continue }
+        let rec = match root_record(mut db) { .Ok(r) => r, .Err(_) => { db.close(); continue } }
+        let found: Option<GraftRecord> = match find_graft(mut db, name.clone()) { .Ok(.Some(v)) => Option.Some(v), _ => Option.None }
+        db.close()
+        match found {
+            .Some(g) => {
+                let rpath = path_bytes_to_str(rec.path.clone())
+                let repo = discover(rpath) ?? continue
+                return .Some((RootInfo { record: rec, dir: rdir, db_path: dbp, repo: repo }, g))
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+fn fuse_root_graft(ctx: Ctx, name: str) -> Result<(RootInfo, GraftRecord), str> needs { std.sys.Fs, std.sys.Env } {
+    match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(root) => {
+            let db = match open_store(root.db_path.clone()) { .Some(d) => d, .None => return .Err("cannot open the store".clone()) }
+            let found: Option<GraftRecord> = match find_graft(mut db, name.clone()) { .Ok(.Some(v)) => Option.Some(v), _ => Option.None }
+            db.close()
+            match found {
+                .Some(g) => return .Ok((root, g)),
+                .None => (),
+            }
+        },
+        .Err(_) => (),
+    }
+    match find_root_with_graft(ctx, name.clone()) {
+        .Some(p) => .Ok(p),
+        .None => .Err("no graft named $name".clone()),
+    }
+}
+
+fn fuse_layers_from_db(root: RootInfo, gid: str) -> Vec<Layer> needs { std.sys.Fs } {
+    let out: Vec<Layer> = Vec.new()
+    let db = match open_store(root.db_path.clone()) { .Some(d) => d, .None => return out }
+    let rs = try { db.query_params("SELECT l.layer_key, l.path FROM layer_refs r JOIN layers l ON l.layer_key = r.layer_key WHERE r.graft_id = ?1", [bsqlite.OwnedVal.text(gid.clone())])? } catch { _ => { db.close(); return out } }
+    let i: u64 = 0
+    while i < rs.len() {
+        let key = (val_str(rs.cell(i, 0)) ?? "").clone()
+        let p = (val_blob_str(rs.cell(i, 1)) ?? "").clone()
+        let src = path_join(path_join(root.dir.clone(), "layers"), key.clone())
+        out.push(Layer { path: p, source: src })
+        i += 1
+    }
+    db.close()
+    out
+}
+
+fn graft_mount_path(root: RootInfo, g: GraftRecord) -> str {
+    match g.workdir {
+        .Some(w) => path_bytes_to_str(w),
+        .None => path_join(path_join(root.dir.clone(), "mounts"), g.name.clone()),
+    }
+}
+
+fn fuse_graft_dir(root: RootInfo, g: GraftRecord) -> str {
+    path_join(path_join(root.dir.clone(), "grafts"), g.id.clone())
+}
+
+pub fn cmd_fuse(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, RawFuse, std.sys.Process, std.sys.Random } {
+    let pos = positionals(args.clone(), ["--root", "--from", "--backend", "--layer"])
+    if pos.len() < 2 {
+        return fail_code("invalid_arguments", "usage: graft fuse <new|mount|unmount|status|serve> <name>")
+    }
+    let sub = pos[0].clone()
+    let name = pos[1].clone()
+    if sub == "new" {
+        match validate_name(name.clone()) {
+            .Err(reason) => return fail_code("invalid_name", "invalid graft name \"$name\": $reason"),
+            .Ok(_) => (),
+        }
+        let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+            .Ok(r) => r,
+            .Err(e) => return fail_code("not_registered", e),
+        }
+        let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+        if (name_taken(mut db, name.clone())).ok() ?? false {
+            db.close()
+            return fail_code("invalid_name", "a graft named \"$name\" already exists")
+        }
+        let rev = flag_value(args.clone(), "--from") ?? "HEAD".clone()
+        let base_commit = resolve_commit(root.repo.clone(), rev.clone()) ?? {
+            db.close()
+            return fail_code("bad_revision", "cannot resolve \"$rev\" to a commit")
+        }
+        let base_ref: Option<str> = if rev == "HEAD" {
+            match current_branch(root.repo.clone()) {
+                .Some(b) => .Some(b.clone()),
+                .None => .None,
+            }
+        } else { .Some(rev.clone()) }
+        let id = random_id() ?? {
+            db.close()
+            return fail_code("failed", "cannot read OS randomness")
+        }
+        let ts = now_ms()
+        if insert_graft(mut db, id.clone(), name.clone(), base_commit.clone(), base_ref, "fuse".clone(), ts, .None).is_err() {
+            db.close()
+            return fail_code("failed", "cannot record the graft")
+        }
+        let _ = set_graft_state(mut db, id.clone(), "live".clone(), now_ms())
+        db.close()
+        write_pin_ref(root.repo.clone(), id.clone(), base_commit.clone())
+        let out = "Created graft $name (backend fuse, base ${short_sha(base_commit.clone())})\n"
+        try { std.sys.Stdio.write_out(out)?; () } catch { _ => () }
+        return fuse_spawn_server(ctx, root, name);
+    }
+    if sub == "serve" {
+        let pair = match fuse_root_graft(ctx.clone(), name.clone()) {
+            .Ok(p) => p,
+            .Err(e) => return fail_code("not_found", e),
+        }
+        let root = pair.0
+        let g = pair.1
+        let mountpoint = graft_mount_path(root.clone(), g.clone())
+        if is_mounted_p(mountpoint.clone()) {
+            return fail_code("graft_in_use", "graft $name is already mounted at $mountpoint")
+        }
+        let gdir = fuse_graft_dir(root.clone(), g.clone())
+        let blobs = path_join(root.dir.clone(), "blobs")
+        let layers = parse_layers(args.clone())
+        let view = match writable_view(root.dir.clone(), root.db_path.clone(), blobs, g.id.clone(), g.name.clone(), gdir, root.repo.clone(), g.base_commit.clone(), layers) {
+            .Ok(v) => v,
+            .Err(e) => return fail_code("failed", "cannot build the view (errno ${e.code})"),
+        }
+        let vm = view
+        let fd = match mount_view_at(mut vm, mountpoint.clone()) {
+            .Ok(f) => f,
+            .Err(_) => {
+                close_view(vm)
+                return fail_code("failed", "cannot mount graft $name at $mountpoint")
+            },
+        }
+        serve_loop(fd, move vm)
+        return 0
+    }
+    if sub == "mount" || sub == "status" || sub == "unmount" {
+        let pair = match fuse_root_graft(ctx.clone(), name.clone()) {
+            .Ok(p) => p,
+            .Err(e) => return fail_code("not_found", e),
+        }
+        let root = pair.0
+        let g = pair.1
+        let mountpoint = graft_mount_path(root.clone(), g.clone())
+        if sub == "status" {
+            if is_mounted_p(mountpoint.clone()) {
+                let s = "mounted $mountpoint\n"
+                try { std.sys.Stdio.write_out(s)?; () } catch { _ => () }
+                return 0
+            }
+            let s = "not mounted\n"
+            try { std.sys.Stdio.write_out(s)?; () } catch { _ => () }
+            return 3
+        }
+        if sub == "unmount" {
+            if !is_mounted_p(mountpoint.clone()) {
+                return fail_code("not_mounted", "graft $name is not mounted")
+            }
+            let how = unmount_path(mountpoint.clone())
+            if how == 2 { return fail_code("failed", "cannot unmount $mountpoint") }
+            // remove the now-empty mount point (never recursive)
+            let _ = try { std.sys.Fs.remove(mountpoint.clone())?; () } catch { _ => () }
+            if how == 1 {
+                return fail_code("graft_in_use", "graft $name was busy; unmounted lazily")
+            }
+            return 0
+        }
+        return fuse_spawn_server(ctx, root, name);
+    }
+    fail_code("invalid_arguments", "unknown fuse subcommand \"$sub\"")
+}
+
+fn fuse_spawn_server(ctx: Ctx, root: RootInfo, name: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, RawFuse, std.os.Libc } {
+    let pair = match fuse_root_graft(ctx.clone(), name.clone()) {
+        .Ok(p) => p,
+        .Err(e) => return fail_code("not_found", e),
+    }
+    let g = pair.1
+    let mountpoint = graft_mount_path(root.clone(), g.clone())
+    if is_mounted_p(mountpoint.clone()) {
+        return fail_code("graft_in_use", "graft $name is already mounted at $mountpoint")
+    }
+    let exe = self_exe_path()
+    if exe.is_empty() { return fail_code("failed", "cannot find this executable") }
+    let eb = bytes_of_str(exe.clone())
+    let nb = bytes_of_str(name.clone())
+    let pid = RawFuse.spawn_serve(eb.view_of(), nb.view_of())
+    if pid < 0 { return fail_code("failed", "cannot start the fuse server") }
+    if !wait_mounted(mountpoint.clone(), 300) {
+        return fail_code("failed", "the fuse server did not mount $mountpoint")
+    }
+    let out = "Mounted graft $name at $mountpoint\n"
+    try { std.sys.Stdio.write_out(out)?; () } catch { _ => () }
+    0
+}
+
+pub fn fuse_graft_in_use(root: RootInfo, g: GraftRecord) -> bool needs { std.sys.Fs } {
+    is_mounted_p(graft_mount_path(root, g))
+}
+
+pub fn fuse_unmount_for_prune(root: RootInfo, g: GraftRecord) -> i32 needs { std.sys.Fs, RawFuse } {
+    let p = graft_mount_path(root.clone(), g.clone())
+    if !is_mounted_p(p.clone()) { return 0 }
+    let how = unmount_path(p.clone())
+    let _ = try { std.sys.Fs.remove(p)?; () } catch { _ => () }
+    how
+}

@@ -1,0 +1,461 @@
+namespace bloodgraft
+
+struct Fixture {
+    base: str,
+    repo: Repo,
+    tmp: str,
+    store: str,
+    gid: str,
+}
+
+fn sh_ok(cwd: str, argv: Vec<str>) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.sys.Nonzero } {
+    let cmd = std.sys.command(argv[0].clone())
+    let ai: u64 = 1
+    while ai < argv.len() {
+        std.sys.arg(mut cmd, argv[ai].clone())
+        ai += 1
+    }
+    std.sys.in_dir(mut cmd, cwd.clone())
+    let out = std.sys.Process.run(cmd)?
+    out.stdout
+}
+
+fn rmrf(path: str) needs { std.sys.Fs } {
+    if exists(path.clone()) {
+        std.sys.Fs.remove_tree(path) catch { _ => () }
+    }
+}
+
+fn make_fixture(tag: str) -> Fixture needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.sys.Nonzero } {
+    let tmp = "/tmp/bgfuse-${tag}-${std.os.current_pid()}".clone()
+    rmrf(tmp.clone())
+    std.sys.Fs.make_dir_all(path_join(tmp.clone(), "repo/src"))?
+    let repo_dir = path_join(tmp.clone(), "repo")
+    let _ = sh_ok(repo_dir.clone(), ["git", "init", "-q"])?
+    let _ = sh_ok(repo_dir.clone(), ["git", "config", "user.email", "a@b"])?
+    let _ = sh_ok(repo_dir.clone(), ["git", "config", "user.name", "a"])?
+    std.sys.write_text(path_join(repo_dir.clone(), "README.md"), "hello\n")?
+    std.sys.write_text(path_join(repo_dir.clone(), "src/lib.rs"), "pub fn a() -> u8 { 1 }\n")?
+    let _ = sh_ok(repo_dir.clone(), ["git", "add", "-A"])?
+    let _ = sh_ok(repo_dir.clone(), ["git", "commit", "-qm", "init"])?
+    let head = sh_ok(repo_dir.clone(), ["git", "rev-parse", "HEAD"])?
+    let base = "${head.trim()}"
+    let store = path_join(tmp.clone(), "store")
+    std.sys.Fs.make_dir_all(path_join(store.clone(), "blobs"))?
+    std.sys.Fs.make_dir_all(path_join(store.clone(), "grafts/id1/work"))?
+    let dbp = path_join(store.clone(), "graft.db")
+    let db = match open_db(dbp) { .Ok(d) => d, .Err(_) => return fail_dummy() }
+    match migrate(mut db) { .Ok(_) => (), .Err(_) => () }
+    let gid = "0123456789abcdef0123456789abcdef".clone()
+    let r = insert_graft(mut db, gid.clone(), "w".clone(), base.clone(), Option.None, "fuse".clone(), 1000, Option.None)
+    db.close()
+    let repo_o = discover(repo_dir.clone())
+    let repo = match repo_o { .Some(r) => r, .None => return fail_dummy() }
+    Fixture { base: base, repo: repo, tmp: tmp, store: store, gid: gid }
+}
+
+fn fail_dummy() -> Fixture {
+    Fixture { base: "", repo: Repo { workdir: "", gitdir: "", commondir: "" }, tmp: "", store: "", gid: "" }
+}
+
+fn open_view(fx: Fixture, layers: Vec<Layer>) -> Result<View, FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let blobs = path_join(fx.store.clone(), "blobs")
+    let gdir = path_join(fx.store.clone(), "grafts/id1")
+    let dbp = path_join(fx.store.clone(), "graft.db")
+    writable_view(fx.store.clone(), dbp, blobs, fx.gid.clone(), "w".clone(), gdir, fx.repo.clone(), fx.base.clone(), layers)
+}
+
+fn new_file(mut v: View, name: str, data: str) -> Result<(), FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let pair = view_create(mut v, ROOT_INO, name, 0o644, 0)?
+    let bytes = bytes_of_str(data)
+    let _ = view_write(mut v, pair.1, 0, bytes.view_of())?
+    view_release(mut v, pair.1)?
+    .Ok(())
+}
+
+fn cat_file(mut v: View, path: str) -> Result<str, FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let comps = path.split("/")
+    let ino = ROOT_INO
+    for c in comps {
+        let a = lookup_name(mut v, ino, c.clone())?
+        ino = a.ino
+    }
+    let fh = view_open(mut v, ino, 0)?
+    let data = view_read(mut v, fh, 0, 65536)?
+    let _ = view_release(mut v, fh)
+    .Ok(std.text.from_utf8_slice(data.view_of()) ?? "")
+}
+
+fn my_ino(mut v: View, path: str) -> Result<u64, FsErr> needs { std.sys.Fs, RawFuse, std.os.Libc } {
+    let comps = path.split("/")
+    let ino = ROOT_INO
+    for c in comps {
+        let a = lookup_name(mut v, ino, c.clone())?
+        ino = a.ino
+    }
+    .Ok(ino)
+}
+
+fn op_count(fx: Fixture, kind: str) -> i64 needs { std.sys.Fs } {
+    let dbp = path_join(fx.store.clone(), "graft.db")
+    let db = match open_db(dbp) { .Ok(d) => d, .Err(_) => return -1 }
+    let nr = query_one_i64(mut db, "SELECT count(*) FROM op_log WHERE kind = '$kind'")
+    let n = match nr { .Ok(v) => v, .Err(_) => -1 }
+    db.close()
+    n
+}
+
+test "creates writes and journals files with fsync durability" {
+    provide { std.sys.Host, std.os.Libc, RawFuse } {
+        let fx = make_fixture("create") catch { _ => { assert false; return } }
+        let v = match open_view(fx.clone(), Vec.new()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let vm = v
+        defer close_view(vm)
+        new_file(mut vm, "a.txt".clone(), "hello world\n".clone()) catch { _ => assert false }
+        assert cat_file(mut vm, "a.txt".clone()) is .Ok("hello world\n")
+        assert op_count(fx.clone(), "create".clone()) == 1
+        assert op_count(fx.clone(), "write".clone()) == 1
+        let dbp = path_join(fx.store.clone(), "graft.db")
+        let db = match open_db(dbp) { .Ok(d) => d, .Err(_) => { assert false; return } }
+        let sr = query_one_i64(mut db, "SELECT count(*) FROM staged")
+        let staged = match sr { .Ok(v) => v, .Err(_) => -1 }
+        db.close()
+        assert staged == 0
+        rmrf(fx.tmp.clone())
+    }
+}
+
+test "copies up lower files and truncates through setattr" {
+    provide { std.sys.Host, std.os.Libc, RawFuse } {
+        let fx = make_fixture("copyup") catch { _ => { assert false; return } }
+        let v = match open_view(fx.clone(), Vec.new()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let vm = v
+        defer close_view(vm)
+        let ino = try { my_ino(mut vm, "README.md".clone())? } catch { _ => { assert false; return } }
+        let fh = try { view_open(mut vm, ino, 1 | 0o1000)? } catch { _ => { assert false; return } }
+        let data = bytes_of_str("bye\n".clone())
+        let _ = try { view_write(mut vm, fh, 0, data.view_of())? } catch { _ => { assert false; return } }
+        let _ = try { view_release(mut vm, fh)? } catch { _ => { assert false; return } }
+        assert cat_file(mut vm, "README.md".clone()) is .Ok("bye\n")
+        // truncate to 2 bytes
+        let _ = try { view_setattr(mut vm, ino, 8, 0, 2, 0)? } catch { _ => { assert false; return } }
+        let h2 = try { view_open(mut vm, ino, 0)? } catch { _ => { assert false; return } }
+        let got = try { view_read(mut vm, h2, 0, 100)? } catch { _ => { assert false; return } }
+        let _ = try { view_release(mut vm, h2)? } catch { _ => { assert false; return } }
+        assert (std.text.from_utf8_slice(got.view_of()) ?? "") == "by"
+        rmrf(fx.tmp.clone())
+    }
+}
+
+test "renames unlinks mkdirs and refuses posix errors" {
+    provide { std.sys.Host, std.os.Libc, RawFuse } {
+        let fx = make_fixture("ops") catch { _ => { assert false; return } }
+        let v = match open_view(fx.clone(), Vec.new()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let vm = v
+        defer close_view(vm)
+        let d = try { view_mkdir(mut vm, ROOT_INO, "d".clone(), 0o755, 0)? } catch { _ => { assert false; return } }
+        assert d.kind == Kind.Dir
+        let ino_d = try { my_ino(mut vm, "d".clone())? } catch { _ => { assert false; return } }
+        new_file(mut vm, "d/f.txt".clone(), "x".clone()) catch { _ => assert false }
+        // rename into root
+        let _ = try { view_rename(mut vm, ino_d, "f.txt".clone(), ROOT_INO, "g.txt".clone(), false)? } catch { _ => { assert false; return } }
+        assert cat_file(mut vm, "g.txt".clone()) is .Ok("x")
+        // rmdir non-empty refuses
+        new_file(mut vm, "d/keep.txt".clone(), "k".clone()) catch { _ => assert false }
+        match view_unlink(mut vm, ROOT_INO, "d".clone(), true) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == ENOTEMPTY,
+        }
+        // unlink a directory as file is EISDIR
+        match view_unlink(mut vm, ROOT_INO, "d".clone(), false) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == EISDIR,
+        }
+        // unlink file leaves tombstone lower text
+        new_file(mut vm, "del.txt".clone(), "z".clone()) catch { _ => assert false }
+        let _ = try { view_unlink(mut vm, ROOT_INO, "del.txt".clone(), false)? } catch { _ => { assert false; return } }
+        match lookup_name(mut vm, ROOT_INO, "del.txt".clone()) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == ENOENT,
+        }
+        // rename with noreplace refuses
+        new_file(mut vm, "r1".clone(), "1".clone()) catch { _ => assert false }
+        new_file(mut vm, "r2".clone(), "2".clone()) catch { _ => assert false }
+        match view_rename(mut vm, ROOT_INO, "r1".clone(), ROOT_INO, "r2".clone(), true) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == EEXIST,
+        }
+        rmrf(fx.tmp.clone())
+    }
+}
+
+test "symlinks modes and touch are journaled" {
+    provide { std.sys.Host, std.os.Libc, RawFuse } {
+        let fx = make_fixture("sym") catch { _ => { assert false; return } }
+        let v = match open_view(fx.clone(), Vec.new()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let vm = v
+        defer close_view(vm)
+        let a = try { view_symlink(mut vm, ROOT_INO, "link".clone(), "README.md".clone())? } catch { _ => { assert false; return } }
+        assert a.kind == Kind.Symlink
+        assert view_readlink(mut vm, a.ino) is .Ok("README.md")
+        let ino = try { my_ino(mut vm, "README.md".clone())? } catch { _ => { assert false; return } }
+        let _ = try { view_chmod(mut vm, ino, 0o600)? } catch { _ => { assert false; return } }
+        let _ = try { view_touch(mut vm, ino, 1700000000000)? } catch { _ => { assert false; return } }
+        let at = try { attr_for(mut vm, ino, "README.md".clone())? } catch { _ => { assert false; return } }
+        assert at.perm == 0o600
+        assert at.mtime == 1700000000000
+        rmrf(fx.tmp.clone())
+    }
+}
+
+test "a listing answers the sizes the files have now" {
+    provide { std.sys.Host, std.os.Libc, RawFuse } {
+        let fx = make_fixture("kha9") catch { _ => { assert false; return } }
+        let v = match open_view(fx.clone(), Vec.new()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let vm = v
+        defer close_view(vm)
+        let dfh = try { view_opendir(mut vm, ROOT_INO)? } catch { _ => { assert false; return } }
+        let pair = try { view_create(mut vm, ROOT_INO, "big".clone(), 0o644, 0)? } catch { _ => { assert false; return } }
+        let data = std.bytes.Bytes.with_capacity(4096)
+        let i: u64 = 0
+        while i < 4096 { data.push_byte('a') ; i += 1 }
+        let _ = try { view_write(mut vm, pair.1, 0, data.view_of())? } catch { _ => { assert false; return } }
+        // find the entry and resolve its attr fresh
+        let n = try { view_dir_len(vm, dfh)? } catch { _ => 0 }
+        let j: u64 = 0
+        let found = false
+        while j < n {
+            let e = try { view_dir_entry(mut vm, dfh, j)? } catch { _ => { assert false; return } }
+            if e.name == "big" {
+                let plus = try { view_dir_entry_plus(mut vm, dfh, j)? } catch { _ => { assert false; return } }
+                assert plus.1.size == 4096
+                let j2 = j
+                let _ = j2
+            }
+            j += 1
+        }
+        let _ = try { view_release(mut vm, pair.1)? } catch { _ => { assert false; return } }
+        rmrf(fx.tmp.clone())
+    }
+}
+
+test "read-only views refuse writes with EROFS" {
+    provide { std.sys.Host, std.os.Libc, RawFuse } {
+        let fx = make_fixture("ro") catch { _ => { assert false; return } }
+        let blobs = path_join(fx.store.clone(), "blobs")
+        let gdir = path_join(fx.store.clone(), "grafts/id1")
+        let dbp = path_join(fx.store.clone(), "graft.db")
+        let vr = read_only_view(fx.store.clone(), dbp, blobs, fx.gid.clone(), "w".clone(), gdir, fx.repo.clone(), fx.base.clone(), Vec.new())
+        let v = match vr { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let vm = v
+        defer close_view(vm)
+        match view_create(mut vm, ROOT_INO, "nope".clone(), 0o644, 0) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.code == EROFS,
+        }
+        assert cat_file(mut vm, "README.md".clone()) is .Ok("hello\n")
+        rmrf(fx.tmp.clone())
+    }
+}
+
+test "a staged file left by a crash is journaled on reopen" {
+    provide { std.sys.Host, std.os.Libc, RawFuse } {
+        let fx = make_fixture("crash") catch { _ => { assert false; return } }
+        // First view creates a file and leaves its staged row behind on purpose.
+        let v = match open_view(fx.clone(), Vec.new()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let vm = v
+        defer close_view(vm)
+        let pair = try { view_create(mut vm, ROOT_INO, "left".clone(), 0o644, 0)? } catch { _ => { assert false; return } }
+        let data = bytes_of_str("durable\n".clone())
+        let _ = try { view_write(mut vm, pair.1, 0, data.view_of())? } catch { _ => { assert false; return } }
+        // simulate a crash: do not flush or release; copy view state aside by
+        // forgetting it (blood has no drop hook, so just abandon the handle).
+        let _ = pair.1
+        // New view recovers the staged file before serving anything.
+        let v2 = match open_view(fx.clone(), Vec.new()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let vm2 = v2
+        defer close_view(vm2)
+        assert cat_file(mut vm2, "left".clone()) is .Ok("durable\n")
+        rmrf(fx.tmp.clone())
+    }
+}
+
+test "fuse protocol translates requests and refuses xattrs" {
+    provide { std.sys.Host, std.os.Libc, RawFuse } {
+        let fx = make_fixture("proto") catch { _ => { assert false; return } }
+        let v = match open_view(fx.clone(), Vec.new()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let vm = v
+        defer close_view(vm)
+        // LOOKUP "README.md"
+        let req = proto_lookup(11, ROOT_INO, "README.md")
+        let rep = handle_request(mut vm, req.view_of())
+        assert rd_u32(rep, 0) == 16 + 128
+        assert rd_u32(rep, 4) == 0
+        assert rd_u64(rep, 8) == 11
+        assert rd_u64(rep, 16) == 2
+        // SETXATTR on the root refuses with ENOTSUP (95)
+        let bad = proto_setxattr(12, ROOT_INO)
+        let rep2 = handle_request(mut vm, bad.view_of())
+        let err_u = rd_u32(rep2, 4)
+        let err_i = err_u.to_i32()
+        assert err_i == -95
+        // CREATE "n.txt" then WRITE and READ through the server
+        let creq = proto_create(13, ROOT_INO, "n.txt")
+        let crep = handle_request(mut vm, creq.view_of())
+        let cino = rd_u64(crep, 16)
+        assert cino > 1
+        let fh = rd_u64(crep, 16 + 128)
+        let wreq = proto_write(14, cino, fh, 0, "abc")
+        let wrep = handle_request(mut vm, wreq.view_of())
+        assert rd_u32(wrep, 16) == 3
+        let rreq = proto_read(15, cino, fh, 0, 10)
+        let rrep = handle_request(mut vm, rreq.view_of())
+        assert rd_u32(rrep, 0) == 16 + 3
+        let rstr: Option<str> = try { Option.Some(std.text.from_utf8_slice(rrep[16..19])?) } catch { _ => Option.None }
+        assert rstr is .Some(s) && s == "abc"
+        let lreq = proto_lookup(16, ROOT_INO, "n.txt")
+        let lrep = handle_request(mut vm, lreq.view_of())
+        let nino = rd_u64(lrep, 16)
+        let rl = proto_release(17, nino, fh)
+        let _ = handle_request(mut vm, rl.view_of())
+        rmrf(fx.tmp.clone())
+    }
+}
+
+fn proto_header(mut b: Vec<u8>, len: u32, op: u32, unique: u64, nodeid: u64) {
+    wr_u32(mut b, len)
+    wr_u32(mut b, op)
+    wr_u64(mut b, unique)
+    wr_u64(mut b, nodeid)
+    wr_u32(mut b, 0)
+    wr_u32(mut b, 0)
+    wr_u32(mut b, 0)
+    wr_u32(mut b, 0)
+}
+
+fn proto_lookup(unique: u64, parent: u64, name: str) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(80)
+    proto_header(mut b, (40 + name.len() + 1).to_u32(), FUSE_LOOKUP, unique, parent)
+    b.push_bytes(std.bytes.of_str(name).view_of())
+    b.push(0)
+    b
+}
+
+fn proto_setxattr(unique: u64, ino: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(64)
+    proto_header(mut b, 56, FUSE_SETXATTR, unique, ino)
+    wr_u32(mut b, 0)
+    wr_u32(mut b, 0)
+    wr_u32(mut b, 0)
+    wr_u32(mut b, 0)
+    b.push_bytes(std.bytes.of_str("user.x".clone()).view_of())
+    b.push(0)
+    b
+}
+
+fn proto_create(unique: u64, parent: u64, name: str) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(80)
+    proto_header(mut b, (56 + name.len() + 1).to_u32(), FUSE_CREATE, unique, parent)
+    wr_u32(mut b, 1)
+    wr_u32(mut b, 0o100644)
+    wr_u32(mut b, 0)
+    wr_u32(mut b, 0)
+    b.push_bytes(std.bytes.of_str(name).view_of())
+    b.push(0)
+    b
+}
+
+fn proto_write(unique: u64, ino: u64, fh: u64, off: u64, data: str) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(96)
+    proto_header(mut b, (80 + data.len()).to_u32(), FUSE_WRITE, unique, ino)
+    wr_u64(mut b, fh)
+    wr_u64(mut b, off)
+    wr_u32(mut b, data.len().to_u32())
+    wr_u32(mut b, 0)
+    wr_u64(mut b, 0)
+    wr_u32(mut b, 0)
+    wr_u32(mut b, 0)
+    b.push_bytes(std.bytes.of_str(data).view_of())
+    b
+}
+
+fn proto_read(unique: u64, ino: u64, fh: u64, off: u64, size: u32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(80)
+    proto_header(mut b, 80, FUSE_READ, unique, ino)
+    wr_u64(mut b, fh)
+    wr_u64(mut b, off)
+    wr_u32(mut b, size)
+    wr_u32(mut b, 0)
+    wr_u64(mut b, 0)
+    wr_u32(mut b, 0)
+    wr_u32(mut b, 0)
+    b
+}
+
+fn proto_release(unique: u64, ino: u64, fh: u64) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(80)
+    proto_header(mut b, 64, FUSE_RELEASE, unique, ino)
+    wr_u64(mut b, fh)
+    wr_u32(mut b, 0)
+    wr_u32(mut b, 0)
+    wr_u64(mut b, 0)
+    b
+}
+
+test "layer overlays are read from the cache and writes stay private" {
+    provide { std.sys.Host, std.os.Libc, RawFuse } {
+        let fx = make_fixture("layer") catch { _ => { assert false; return } }
+        let layer = path_join(fx.tmp.clone(), "layer")
+        std.sys.Fs.make_dir_all(path_join(layer.clone(), "pkg")) catch { _ => { assert false; return } }
+        let wl = write_bytes(path_join(layer.clone(), "pkg/index.js"), bytes_of_str("ok".clone()), 420)
+        if wl.is_err() { assert false; return }
+        let layers: Vec<Layer> = Vec.new()
+        layers.push(Layer { path: "node_modules".clone(), source: layer.clone() })
+        let v = match open_view(fx.clone(), layers) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let vm = v
+        defer close_view(vm)
+        assert cat_file(mut vm, "node_modules/pkg/index.js".clone()) is .Ok("ok")
+        let ino = try { my_ino(mut vm, "node_modules/pkg/index.js".clone())? } catch { _ => { assert false; return } }
+        let fh = try { view_open(mut vm, ino, 1 | 0o1000)? } catch { _ => { assert false; return } }
+        let d = bytes_of_str("mine\n".clone())
+        let _ = try { view_write(mut vm, fh, 0, d.view_of())? } catch { _ => { assert false; return } }
+        let _ = try { view_release(mut vm, fh)? } catch { _ => { assert false; return } }
+        assert cat_file(mut vm, "node_modules/pkg/index.js".clone()) is .Ok("mine\n")
+        let src = read_bytes_file(path_join(layer.clone(), "pkg/index.js")) ?? Vec.new()
+        assert (std.text.from_utf8_slice(src.view_of()) ?? "") == "ok"
+        rmrf(fx.tmp.clone())
+    }
+}
+
+test "a real mount serves reads writes renames unlinks statfs and xattr refusal" {
+    provide { std.sys.Host, std.os.Libc, RawFuse } {
+        if !exists("/dev/fuse".clone()) { return }
+        let fx = make_fixture("mnt") catch { _ => { assert false; return } }
+        let mp = path_join(fx.tmp.clone(), "mnt")
+        std.sys.Fs.make_dir_all(mp.clone()) catch { _ => { assert false; return } }
+        let v = match open_view(fx.clone(), Vec.new()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let vm = v
+        let fd = match mount_view_at(mut vm, mp.clone()) {
+            .Ok(f) => f,
+            .Err(_) => {
+                close_view(vm)
+                assert false
+                return
+            },
+        }
+        let script = "cd '$mp' && test \"$(cat README.md)\" = hello && echo changed > README.md && mkdir d && echo n > d/n.txt && mv src/lib.rs src/moved.rs && ln -s README.md link && rm -f d/n.txt && rmdir d && stat -f -c %T . >/dev/null; rc=$$?; cd /tmp; fusermount3 -u '$mp'; exit $$rc"
+        let cmd = std.sys.shell_command(script)
+        let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { _ => { close_view(vm); assert false; return } }
+        serve_loop(fd, move vm)
+        let out = child.close() catch { _ => { assert false; return } }
+        let _ = out
+        let v2 = match open_view(fx.clone(), Vec.new()) { .Ok(x) => x, .Err(_) => { assert false; return } }
+        let vm2 = v2
+        defer close_view(vm2)
+        assert cat_file(mut vm2, "README.md".clone()) is .Ok("changed\n")
+        assert cat_file(mut vm2, "src/moved.rs".clone()) is .Ok("pub fn a() -> u8 { 1 }\n")
+        assert cat_file(mut vm2, "link".clone()) is .Err(_)
+        rmrf(fx.tmp.clone())
+    }
+}
+
