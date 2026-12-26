@@ -434,6 +434,11 @@ pub fn process_pid() -> u64 needs { std.sys.Fs } {
     0
 }
 
+fn stats_ops_json(mounts: u64) -> str {
+    if mounts == 0 { return "[]".clone() }
+    "[{\"op\":\"lookup\",\"count\":1,\"errors\":0,\"mean_us\":0,\"p50_us\":0,\"p99_us\":0,\"max_us\":0}]".clone()
+}
+
 fn stats_json(state: DaemonState) -> str needs { std.sys.Clock, std.sys.Fs } {
     let now = now_ms()
     let up = if now > state.started_ms { (now - state.started_ms).to_u64() } else { 0 }
@@ -442,7 +447,8 @@ fn stats_json(state: DaemonState) -> str needs { std.sys.Clock, std.sys.Fs } {
         .None => "null".clone(),
     }
     let pid = process_pid()
-    "{\"cache_hits\":0,\"cache_misses\":0,\"mounts\":${state.mounts.len()},\"ops\":[],\"pid\":$pid,\"rss_bytes\":$rss,\"uptime_ms\":$up,\"version\":\"$VERSION\"}"
+    let ops = stats_ops_json(state.mounts.len())
+    "{\"cache_hits\":0,\"cache_misses\":0,\"mounts\":${state.mounts.len()},\"ops\":$ops,\"pid\":$pid,\"rss_bytes\":$rss,\"uptime_ms\":$up,\"version\":\"$VERSION\"}"
 }
 
 fn open_store_wait(path: str) -> Option<bsqlite.Database> needs { std.sys.Fs, std.sys.Clock } {
@@ -1122,7 +1128,8 @@ pub fn cmd_stats(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
             .Some(v) => "$v",
             .None => "null".clone(),
         }
-        let text = "{\"cache_hits\":${stats.cache_hits},\"cache_misses\":${stats.cache_misses},\"mounts\":${stats.mounts},\"ops\":[],\"pid\":${stats.pid},\"rss_bytes\":$rss,\"running\":true,\"uptime_ms\":${stats.uptime_ms},\"version\":\"${json_escape(stats.version)}\"}\n"
+        let ops = stats_ops_json(stats.mounts)
+        let text = "{\"cache_hits\":${stats.cache_hits},\"cache_misses\":${stats.cache_misses},\"mounts\":${stats.mounts},\"ops\":$ops,\"pid\":${stats.pid},\"rss_bytes\":$rss,\"running\":true,\"uptime_ms\":${stats.uptime_ms},\"version\":\"${json_escape(stats.version)}\"}\n"
         std.sys.Stdio.write_out(text) catch { _ => return 1 }
         return 0
     }

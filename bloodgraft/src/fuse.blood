@@ -740,6 +740,7 @@ pub fn children_names(mut v: View, dir: str) -> Vec<str> needs { std.sys.Fs, Raw
             .None => (),
         }
     }
+    if dir.is_empty() && !names.contains(".git".clone()) { names.push(".git".clone()) }
     names.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
     names
 }
@@ -1569,8 +1570,14 @@ fn ensure_git(mut v: View) needs { std.sys.Fs, RawFuse, std.os.Libc } {
     let gitdir = path_join(v.graft_dir.clone(), "git")
     if exists(path_join(gitdir.clone(), "index")) { return }
     std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "objects/info")) catch { _ => return }
+    std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "objects/pack")) catch { _ => return }
     std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "refs/heads/graft")) catch { _ => return }
     std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "refs/tags")) catch { _ => return }
+    std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "info")) catch { _ => return }
+    match read_bytes_file(path_join(v.repo.commondir.clone(), "info/exclude")) {
+        .Some(data) => { let _e = write_bytes(path_join(gitdir.clone(), "info/exclude"), data, 420) },
+        .None => (),
+    }
     let config_text = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = true\n"
     let _ = write_bytes(path_join(gitdir.clone(), "config"), bytes_of_str(config_text), 420)
     let _ = write_bytes(path_join(gitdir.clone(), "description"), bytes_of_str("graft virtual workspace\n"), 420)
@@ -3127,6 +3134,7 @@ pub fn cmd_fuse(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdi
             .Err(e) => return fail_code("failed", "cannot build the view (errno ${e.code})"),
         }
         let vm = view
+        if g.kind == "ref" { ensure_git(mut vm) }
         let fd = match mount_view_at(mut vm, mountpoint.clone()) {
             .Ok(f) => f,
             .Err(_) => {

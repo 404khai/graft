@@ -591,7 +591,11 @@ fn cleanup_copy(root: RootInfo, home: str, name: str) needs { std.sys.Fs, std.sy
     let db = match open_store(root.db_path.clone()) { .Some(d) => d, .None => return }
     let found = (find_graft(mut db, name.clone())).ok() ?? Option.None
     match found {
-        .Some(g) => { let _d = delete_graft_row(mut db, g.id.clone()) },
+        .Some(g) => {
+            let gdir = path_join(path_join(root.dir.clone(), "grafts".clone()), g.id.clone())
+            if exists(gdir.clone()) { remove_tree_force(gdir.clone()) }
+            let _d = delete_graft_row(mut db, g.id.clone())
+        },
         .None => (),
     }
     db.close()

@@ -113,14 +113,20 @@ def home_snapshot(home):
             rel = os.path.relpath(os.path.join(base, f), home)
             if VOLATILE_HOME.search(rel):
                 continue
-            out.add(rel)
+            out.add(normalize_id(rel))
         for d in list(dirs):
             rel = os.path.relpath(os.path.join(base, d), home)
             if VOLATILE_HOME.search(rel):
                 dirs.remove(d)
                 continue
-            out.add(rel + "/")
+            out.add(normalize_id(rel) + "/")
     return out
+
+
+def normalize_id(rel):
+    """Graft ids are random per side; compare a graft's private directory by
+    its path relative to that id, not by the id itself."""
+    return re.sub(r"(^|/)grafts/[0-9a-f]{32}(?=/|$)", r"\1grafts/<id>", rel)
 
 
 def settle_trash(home, timeout=5.0):

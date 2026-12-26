@@ -749,12 +749,21 @@ pub fn cmd_ls(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio,
     }
     let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
     let grafts = (list_grafts(mut db, false)).ok() ?? Vec.new()
+    let refs = (list_ref_grafts(mut db)).ok() ?? Vec.new()
     db.close()
     let want_json = flag_present(args.clone(), "--json")
     if want_json {
         let main_br = current_branch(root.repo.clone()) ?? "main".clone()
         let out = "{\"root\":\"${path_bytes_to_str(root.record.path.clone())}\",\"root_id\":\"${root.record.id}\",\"version\":\"$VERSION\",\"second_roots\":["
         out.push("],\"refs\":[")
+        let rfirst = true
+        for g in refs {
+            if !rfirst { out.push(",") }
+            rfirst = false
+            let wd = graft_dir_static(root.clone(), g.clone())
+            let refjson = match g.refname { .Some(r) => json_quote(r.clone()), .None => "null".clone() }
+            out.push("{\"name\":\"${g.name}\",\"ref\":$refjson,\"base\":\"${g.base_commit}\",\"path\":\"$wd\",\"read_only\":true,\"overlays\":[]}")
+        }
         out.push("],\"grafts\":[")
         let first = true
         for g in grafts {
@@ -961,6 +970,8 @@ pub fn cmd_prune(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
     if g.workdir is .None {
         retire_for_prune(root.clone(), g.clone(), ctx.home.clone())
     }
+    let gdir = path_join(path_join(root.dir.clone(), "grafts".clone()), g.id.clone())
+    if exists(gdir.clone()) { remove_tree_force(gdir.clone()) }
     remove_pin_ref(root.repo.clone(), g.id.clone())
     let db = open_store_retry(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
     let _m = set_graft_state(mut db, g.id.clone(), "pruned", now_ms())

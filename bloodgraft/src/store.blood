@@ -197,6 +197,16 @@ pub fn list_grafts(mut db: bsqlite.Database, include_pruned: bool) -> Result<Vec
     .Ok(out)
 }
 
+pub fn list_ref_grafts(mut db: bsqlite.Database) -> Result<Vec<GraftRecord>, str> needs { std.sys.Fs } {
+    let rs = try { db.query("SELECT $GRAFT_COLS FROM grafts WHERE state <> 'pruned' AND kind = 'ref' ORDER BY created_at, name")? } catch { _ => return .Err("cannot list grafts") }
+    let out: Vec<GraftRecord> = Vec.new()
+    for i in 0..rs.len() {
+        let g = graft_from_row(rs, i) ?? continue
+        out.push(g)
+    }
+    .Ok(out)
+}
+
 pub fn find_graft(mut db: bsqlite.Database, name: str) -> Result<Option<GraftRecord>, str> needs { std.sys.Fs } {
     let rs = try { db.query_params("SELECT $GRAFT_COLS FROM grafts WHERE name = ?1 AND state <> 'pruned'", [bsqlite.OwnedVal.text(name)])? } catch { _ => return .Err("cannot find graft") }
     if rs.len() == 0 { return .Ok(.None) }
