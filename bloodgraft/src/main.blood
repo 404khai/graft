@@ -65,5 +65,6 @@ fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     if cmd == "env" { return cmd_env(ctx, rest) }
     if cmd == "materialize" { return cmd_materialize(ctx, rest) }
     if cmd == "mcp" { return cmd_mcp(ctx, rest) }
+    if cmd == "trust" { return cmd_trust(ctx, rest) }
     return fail_code("invalid_arguments", "unknown command \"$cmd\"")
 }

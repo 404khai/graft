@@ -34,7 +34,7 @@ Blood as it stands (no such item yet).
 | 8 | graft-fs virtual backends: FUSE (Linux), NFS (macOS), delta write path, op log | todo (delta store / op log tables exist in schema v14, no writer yet) | — | — |
 | 9 | graft-sched: plan/claims/admissions | todo (claims/admissions tables exist in schema v14) | — | — |
 | 10 | graft-sandbox: Landlock / Seatbelt | todo | — | — |
-| 11 | graft-blueprint: layers (`[[layer]]`, layer cache, trust) | todo — `new` refuses layer-declaring repos differently (does not build layers) | — | — |
+| 11 | graft-blueprint: layers (`[[layer]]`, layer cache, trust) | done for layers — `[[layer]]` parsing/validation, content-keyed cache, build once and reuse, reflink-or-copy sharing, `.git/info/exclude`, `[shell] program`, `graft trust`, `graft gc` (never removes referenced layers); lock held by in-process registry + OS flock (ADR 0092) | layer key and 242-file layer tree byte-identical to Rust on the `rust` fixture; build-once/reuse, unsafe-path, tracked-path, failing-build and gc parity checked | table below |
 | 12 | graft-mcp: 36 tools + radar resources (ADR 0019/0088/0089) | partial — stdio JSON-RPC server with the exact tools/list snapshot and `graft://radar` resources; 14 tools run the Blood CLI, 22 return a clear refusal naming the unported seam | initialize/tools/list/resources and list/path/status/diff/init/new/prune match Rust on the same fixture; JSON bodies are subsets | `results/mcp.csv` (`mcp_bench.py`) |
 | 13 | graft-daemon: graftd IPC, stats, mount lifecycle | todo | — | — |
 | 14 | graft-integrate: queue, rebase, merge, test gate, land, landing bay | todo | — | — |
@@ -82,6 +82,8 @@ Same fixture at the same path, Rust `graft 0.5.0` vs Blood `bloodgraft`:
 | cross-read: Blood CLI on a Rust-created Root/graft (`root`, `ls`, `diff`) | works |
 | cross-read: Rust CLI on a Blood-created Root/graft (`root`, `ls`, `status`, `diff`) | works |
 | `git status --short` inside a Blood-created graft | matches `graft status` |
+| layer key and layer directory (Rust vs Blood, same repo) | identical; second graft reuses the first graft's layer |
+| untrusted layer refusal, `graft trust` approval, tracked-layer refusal, failing build | same exit codes and refusal text; nothing created |
 
 ## Benchmarks
 
@@ -121,6 +123,17 @@ deletes the tree synchronously in-process, while Rust renames it aside and
 deletes it in a detached `graft __empty-trash`; the Rust number is not
 comparable for *total* deletion, only for return time. These are the next
 performance targets.
+
+**Layer fixture `rust` (24 crates, 242-file layer; `results/layers.csv`)**
+
+| op | Rust median (spread) | Blood median (spread) | ratio |
+| --- | --- | --- | --- |
+| new (first, builds layer) | 0.0745 s (17.7%) | 0.1423 s (13.3%) | 1.9x slower |
+| new (second, reuses layer) | 0.0502 s (13.7%) | 0.1159 s (3.0%) | 2.3x slower |
+
+The layer key and the layer directory are byte-identical to the Rust
+binary. The Blood double copy is the same per-file clone path as the
+`new` table above.
 
 ### Radar symbol scan (from the spike, `bloodgraft/REPORT.md`)
 
@@ -170,9 +183,14 @@ this box and is recorded there as a non-result.
   `--check`, `--watch` and behaviour checks are not ported.
 - **JSON shapes**: `root/status/ls/new` JSON are subsets of Rust's fields
   (no `ahead`, `published_on`, `default_branch`, `disk_bytes`, etc.).
-- **Layers**: `graft.toml` layer commands are neither parsed nor built; a
-  fixture that declares them is created without the layer (Rust refuses
-  unapproved layers).
+- **Layers**: the layer slice is ported (parse, key, build once, cache,
+  share, trust, gc, lock held twice over, ADR 0092). Only `[[layer]]` and
+  `[shell] program` are parsed here; the blueprint, sandbox, radar and
+  integrate tables and the virtual-graft layer path are still TODO. Two
+  `LayerCache` values created separately in one process do not share the
+  registry (the CLI uses one cache per command); the OS lock still covers
+  them on local filesystems. The copy-fallback warning is the general
+  checkout warning rather than Rust's per-layer line.
 - **`graft prune`**: removes synchronously rather than renaming aside and
   deleting in the background; no `graft __empty-trash`.
 - **No `written-by` on `.git`-side paths**: only `written-by` in the Root

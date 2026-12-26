@@ -1,0 +1,13 @@
+fixture,op,tool,run,seconds
+rust-fixture,new_first,rust,0,0.074467
+rust-fixture,new_second,rust,0,0.045574
+rust-fixture,new_first,rust,1,0.070204
+rust-fixture,new_second,rust,1,0.052432
+rust-fixture,new_first,rust,2,0.08336
+rust-fixture,new_second,rust,2,0.050239
+rust-fixture,new_first,blood,0,0.145118
+rust-fixture,new_second,blood,0,0.118186
+rust-fixture,new_first,blood,1,0.126204
+rust-fixture,new_second,blood,1,0.114651
+rust-fixture,new_first,blood,2,0.142312
+rust-fixture,new_second,blood,2,0.115931
