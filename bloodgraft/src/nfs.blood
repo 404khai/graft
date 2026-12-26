@@ -1,0 +1,1243 @@
+namespace bloodgraft
+
+// NFSv3 server for a virtual graft (ADR 0009), the port of graft-fs::nfs.
+// Serves MOUNT, portmap and NFSv3 over TCP on 127.0.0.1, and mounts it with
+// the platform's NFS client.
+
+// ---- XDR -------------------------------------------------------------------
+
+pub struct Xw { pub b: Vec<u8> }
+
+pub fn xw_new() -> Xw { Xw { b: Vec.with_capacity<u8>(512) } }
+
+pub fn xw_u32(mut w: Xw, v: u32) {
+    w.b.push((v >> 24).to_u8())
+    w.b.push(((v >> 16) & 0xff).to_u8())
+    w.b.push(((v >> 8) & 0xff).to_u8())
+    w.b.push((v & 0xff).to_u8())
+}
+
+pub fn xw_u64(mut w: Xw, v: u64) {
+    xw_u32(mut w, (v >> 32).to_u32())
+    xw_u32(mut w, (v & 0xffffffff).to_u32())
+}
+
+pub fn xw_bool(mut w: Xw, v: bool) {
+    if v { xw_u32(mut w, 1) } else { xw_u32(mut w, 0) }
+}
+
+pub fn xw_bytes(mut w: Xw, data: [u8]) {
+    xw_u32(mut w, data.len().to_u32())
+    w.b.push_bytes(data)
+    let rem = data.len() % 4
+    if rem != 0 {
+        let pad = 4 - rem
+        let i: u64 = 0
+        while i < pad {
+            w.b.push(0)
+            i += 1
+        }
+    }
+}
+
+pub fn xw_str(mut w: Xw, s: str) {
+    let v = std.bytes.of_str(s.clone())
+    xw_bytes(mut w, v.view_of())
+}
+
+pub struct Xr {
+    pub b: Vec<u8>,
+    pub p: u64,
+}
+
+pub fn xr_new(move b: Vec<u8>) -> Xr { Xr { b: b, p: 0 } }
+
+pub fn xr_left(r: Xr) -> u64 {
+    if r.p >= r.b.len() { 0 } else { r.b.len() - r.p }
+}
+
+pub fn xr_u32(mut r: Xr) -> u32 {
+    if r.p + 4 > r.b.len() { r.p = r.b.len(); return 0 }
+    let b0 = r.b[r.p].to_u32()
+    let b1 = r.b[r.p + 1].to_u32()
+    let b2 = r.b[r.p + 2].to_u32()
+    let b3 = r.b[r.p + 3].to_u32()
+    r.p += 4
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+pub fn xr_u64(mut r: Xr) -> u64 {
+    let hi = xr_u32(mut r).to_u64()
+    let lo = xr_u32(mut r).to_u64()
+    (hi << 32) | lo
+}
+
+pub fn xr_bytes(mut r: Xr) -> Vec<u8> {
+    let n = xr_u32(mut r).to_u64()
+    if r.p + n > r.b.len() {
+        let rest = r.b.len() - r.p
+        let out: Vec<u8> = Vec.with_capacity<u8>(rest)
+        out.push_bytes(r.b.view_of()[r.p..r.b.len()])
+        r.p = r.b.len()
+        return out
+    }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    out.push_bytes(r.b.view_of()[r.p..r.p + n])
+    r.p += n
+    let rem = n % 4
+    if rem != 0 { r.p += 4 - rem }
+    if r.p > r.b.len() { r.p = r.b.len() }
+    out
+}
+
+pub fn xr_str(mut r: Xr) -> str {
+    let bs = xr_bytes(mut r)
+    std.text.from_utf8_slice(bs.view_of()) ?? "".clone()
+}
+
+pub fn xr_opaque_fixed(mut r: Xr, n: u64) -> () {
+    r.p += n
+    if r.p > r.b.len() { r.p = r.b.len() }
+}
+
+// ---- file handle and attributes -------------------------------------------
+
+fn fh_bytes(ino: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(8)
+    let v: u64 = ino
+    out.push(((v >> 56) & 0xff).to_u8())
+    out.push(((v >> 48) & 0xff).to_u8())
+    out.push(((v >> 40) & 0xff).to_u8())
+    out.push(((v >> 32) & 0xff).to_u8())
+    out.push(((v >> 24) & 0xff).to_u8())
+    out.push(((v >> 16) & 0xff).to_u8())
+    out.push(((v >> 8) & 0xff).to_u8())
+    out.push((v & 0xff).to_u8())
+    out
+}
+
+fn xw_fh(mut w: Xw, ino: u64) {
+    let b = fh_bytes(ino)
+    xw_bytes(mut w, b.view_of())
+}
+
+fn xr_fh(mut r: Xr) -> Result<u64, u32> {
+    let b = xr_bytes(mut r)
+    if b.len() != 8 { return .Err(NFS3ERR_BADHANDLE) }
+    let v: u64 = 0
+    let i: u64 = 0
+    while i < 8 {
+        v = (v << 8) | b[i].to_u64()
+        i += 1
+    }
+    .Ok(v)
+}
+
+fn xw_time(mut w: Xw, sec: i64, nsec: u32) {
+    let s = if sec < 0 { 0 } else { sec.to_u64() }
+    xw_u32(mut w, (s & 0xffffffff).to_u32())
+    xw_u32(mut w, nsec)
+}
+
+pub fn xw_attr(mut w: Xw, a: NAttr) {
+    // fattr3; the mode includes the file type bits
+    let typebits: u32 = if a.ftype == 1 { 32768 } else if a.ftype == 2 { 16384 } else if a.ftype == 5 { 40960 } else { 0 }
+    xw_u32(mut w, a.ftype)
+    xw_u32(mut w, a.mode | typebits)
+    xw_u32(mut w, a.nlink)
+    xw_u32(mut w, a.uid)
+    xw_u32(mut w, a.gid)
+    xw_u64(mut w, a.size)
+    xw_u64(mut w, ((a.size + 511) / 512) * 512)
+    xw_u32(mut w, 0)
+    xw_u32(mut w, 0)
+    xw_u64(mut w, 0)
+    xw_u64(mut w, a.ino)
+    xw_time(mut w, a.mtime_s, 0)
+    xw_time(mut w, a.mtime_s, 0)
+    xw_time(mut w, a.mtime_s, 0)
+}
+
+fn xw_post_attr(mut w: Xw, has: bool, a: NAttr) {
+    xw_bool(mut w, has)
+    if has { xw_attr(mut w, a) }
+}
+
+fn xw_wcc(mut w: Xw, has_pre: bool, pre: NAttr, has_post: bool, post: NAttr) {
+    // wcc_data: pre_op_attr (bool + size/change? we send pre as absent) + post_op_attr
+    xw_bool(mut w, has_pre)
+    if has_pre {
+        xw_u64(mut w, pre.size)
+        xw_time(mut w, pre.mtime_s, 0)
+        xw_time(mut w, pre.mtime_s, 0)
+    }
+    xw_post_attr(mut w, has_post, post)
+}
+
+// ---- sattr3 parsing --------------------------------------------------------
+
+pub struct SAttrOpts {
+    pub has_mode: bool,
+    pub mode: u32,
+    pub has_size: bool,
+    pub size: u64,
+    pub has_mtime: bool,
+    pub mtime_s: i64,
+}
+
+fn xr_sattr(mut r: Xr) -> SAttrOpts needs { std.os.Libc, std.sys.Clock } {
+    let hm = xr_u32(mut r)
+    let mv = xr_u32(mut r)
+    let _hu = xr_u32(mut r)
+    let _uv = xr_u32(mut r)
+    let _hg = xr_u32(mut r)
+    let _gv = xr_u32(mut r)
+    let hs = xr_u32(mut r)
+    let sv = xr_u64(mut r)
+    let ha = xr_u32(mut r)
+    if ha == 2 {
+        let _s = xr_u32(mut r)
+        let _n = xr_u32(mut r)
+    }
+    let hmt = xr_u32(mut r)
+    let mt_s: i64 = if hmt == 2 {
+        let s = xr_u32(mut r).to_u64()
+        let _n = xr_u32(mut r)
+        s.to_i64()
+    } else if hmt == 1 {
+        now_ms_nfs() / 1000
+    } else { 0 }
+    SAttrOpts {
+        has_mode: hm != 0,
+        mode: mv,
+        has_size: hs != 0,
+        size: sv,
+        has_mtime: hmt != 0,
+        mtime_s: mt_s,
+    }
+}
+
+// ---- procedure replies -----------------------------------------------------
+
+fn attr_or_default(mut v: NfsView, ino: u64) -> NAttr needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    match attr_of(mut v, ino) {
+        .Ok(a) => a,
+        .Err(_) => NAttr { ino: ino, ftype: 1, mode: 0, uid: 0, gid: 0, size: 0, mtime_s: 0, nlink: 1 },
+    }
+}
+
+fn reply_empty(xid: u32, data: Xw) -> Vec<u8> {
+    let w = xw_new()
+    xw_u32(mut w, xid)
+    xw_u32(mut w, 1)
+    xw_u32(mut w, 0)
+    xw_u32(mut w, 0)
+    xw_u32(mut w, 0)
+    xw_u32(mut w, 0)
+    w.b.push_bytes(data.b.view_of())
+    w.b
+}
+
+fn reply_accept_err(xid: u32, acceptstat: u32) -> Vec<u8> {
+    let w = xw_new()
+    xw_u32(mut w, xid)
+    xw_u32(mut w, 1)
+    xw_u32(mut w, 0)
+    xw_u32(mut w, 0)
+    xw_u32(mut w, 0)
+    xw_u32(mut w, acceptstat)
+    w.b
+}
+
+fn fail_attr(code: u32) -> Xw {
+    let w = xw_new()
+    xw_u32(mut w, code)
+    xw_u32(mut w, 0)
+    w
+}
+
+fn status_only(code: u32) -> Xw {
+    let w = xw_new()
+    xw_u32(mut w, code)
+    w
+}
+
+// ---- NFS procedures --------------------------------------------------------
+
+fn nfs_proc(mut v: NfsView, mut db: bsqlite.Database, proc: u32, mut r: Xr, port: u16) -> Result<Xw, u32> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let w = xw_new()
+    if proc == 0 {
+        return .Ok(w)
+    }
+    if proc == 1 {
+        // GETATTR
+        let ino = xr_fh(mut r)?
+        match attr_of(mut v, ino) {
+            .Ok(a) => {
+                xw_u32(mut w, NFS_OK)
+                xw_attr(mut w, a)
+            },
+            .Err(e) => return .Ok(status_only(e.code)),
+        }
+        return .Ok(w)
+    }
+    if proc == 2 {
+        // SETATTR
+        let ino = xr_fh(mut r)?
+        let s = xr_sattr(mut r)
+        match attr_of(mut v, ino) {
+            .Ok(pre) => {
+                let res = set_attrs(mut v, mut db, ino, s.has_mode, s.mode, s.has_size, s.size, s.has_mtime, s.mtime_s)
+                match res {
+                    .Ok(post) => {
+                        xw_u32(mut w, NFS_OK)
+                        xw_wcc(mut w, false, pre, true, post)
+                    },
+                    .Err(e) => {
+                        xw_u32(mut w, e.code)
+                        xw_wcc(mut w, false, pre, false, pre)
+                    },
+                }
+            },
+            .Err(e) => return .Ok(status_only(e.code)),
+        }
+        return .Ok(w)
+    }
+    if proc == 3 {
+        // LOOKUP
+        let dir = xr_fh(mut r)?
+        let name = xr_str(mut r)
+        match lookup_name(mut v, dir, name) {
+            .Ok(pair) => {
+                xw_u32(mut w, NFS_OK)
+                xw_fh(mut w, pair.0)
+                xw_post_attr(mut w, true, pair.1)
+                let dattr = attr_of(mut v, dir)
+                match dattr {
+                    .Ok(a) => xw_post_attr(mut w, true, a),
+                    .Err(_) => xw_post_attr(mut w, false, pair.1),
+                }
+            },
+            .Err(e) => return .Ok(fail_attr(e.code)),
+        }
+        return .Ok(w)
+    }
+    if proc == 4 {
+        // ACCESS
+        let ino = xr_fh(mut r)?
+        let want = xr_u32(mut r)
+        match attr_of(mut v, ino) {
+            .Ok(a) => {
+                xw_u32(mut w, NFS_OK)
+                xw_post_attr(mut w, true, a)
+                xw_u32(mut w, want & 0x3f)
+            },
+            .Err(e) => return .Ok(fail_attr(e.code)),
+        }
+        return .Ok(w)
+    }
+    if proc == 5 {
+        // READLINK
+        let ino = xr_fh(mut r)?
+        match read_link(mut v, ino) {
+            .Ok(target) => {
+                xw_u32(mut w, NFS_OK)
+                match attr_of(mut v, ino) {
+                    .Ok(a) => xw_post_attr(mut w, true, a),
+                    .Err(_) => xw_post_attr(mut w, false, NAttr { ino: ino, ftype: 5, mode: 0, uid: 0, gid: 0, size: 0, mtime_s: 0, nlink: 1 }),
+                }
+                xw_str(mut w, target)
+            },
+            .Err(e) => return .Ok(fail_attr(e.code)),
+        }
+        return .Ok(w)
+    }
+    if proc == 6 {
+        // READ
+        let ino = xr_fh(mut r)?
+        let off = xr_u64(mut r)
+        let count = xr_u32(mut r).to_u64()
+        let capped = if count > 1048576 { 1048576 } else { count }
+        match nfs_read_file(mut v, ino, off, capped) {
+            .Ok(data) => {
+                let a = attr_or_default(mut v, ino)
+                let eof = off + data.len() >= a.size
+                xw_u32(mut w, NFS_OK)
+                xw_post_attr(mut w, true, a)
+                xw_u32(mut w, data.len().to_u32())
+                xw_bool(mut w, eof)
+                xw_bytes(mut w, data.view_of())
+            },
+            .Err(e) => return .Ok(fail_attr(e.code)),
+        }
+        return .Ok(w)
+    }
+    if proc == 7 {
+        // WRITE
+        let ino = xr_fh(mut r)?
+        let off = xr_u64(mut r)
+        let _count = xr_u32(mut r)
+        let _stable = xr_u32(mut r)
+        let data = xr_bytes(mut r)
+        let pre = attr_or_default(mut v, ino)
+        match write_ino(mut v, ino, off, data.view_of()) {
+            .Ok(post) => {
+                xw_u32(mut w, NFS_OK)
+                xw_wcc(mut w, false, pre, true, post)
+                xw_u32(mut w, data.len().to_u32())
+                xw_u32(mut w, 2)
+                xw_u64(mut w, 0)
+            },
+            .Err(e) => {
+                xw_u32(mut w, e.code)
+                xw_wcc(mut w, false, pre, false, pre)
+            },
+        }
+        return .Ok(w)
+    }
+    if proc == 8 {
+        // CREATE
+        let dir = xr_fh(mut r)?
+        let name = xr_str(mut r)
+        let how = xr_u32(mut r)
+        let s = if how == 2 {
+            xr_opaque_fixed(mut r, 8)
+            SAttrOpts { has_mode: false, mode: 0, has_size: false, size: 0, has_mtime: false, mtime_s: 0 }
+        } else {
+            xr_sattr(mut r)
+        }
+        // UNCHECKED on an existing file returns it
+        let dp = path_for(v, dir) ?? ""
+        let child = join_rel(dp.clone(), name.clone())
+        if how == 0 && node_kind(mut v, child.clone()) is .Some(k) && k == KIND_REG {
+            let ino = ino_for(mut v, child.clone())
+            let a = attr_or_default(mut v, ino)
+            xw_u32(mut w, NFS_OK)
+            xw_bool(mut w, true)
+            xw_fh(mut w, ino)
+            xw_post_attr(mut w, true, a)
+            let da = attr_of(mut v, dir)
+            let p0 = NAttr { ino: dir, ftype: 2, mode: 16877, uid: 0, gid: 0, size: 4096, mtime_s: 0, nlink: 2 }
+            match da {
+                .Ok(d) => xw_wcc(mut w, false, p0, true, d),
+                .Err(_) => xw_wcc(mut w, false, p0, false, p0),
+            }
+            return .Ok(w)
+        }
+        let mode = if s.has_mode { s.mode } else { 420 }
+        let pre = attr_or_default(mut v, dir)
+        match create_file(mut v, mut db, dir, name, mode) {
+            .Ok(pair) => {
+                xw_u32(mut w, NFS_OK)
+                xw_bool(mut w, true)
+                xw_fh(mut w, pair.0)
+                xw_post_attr(mut w, true, pair.1)
+                xw_wcc(mut w, false, pre, true, pre)
+            },
+            .Err(e) => {
+                xw_u32(mut w, e.code)
+                xw_wcc(mut w, false, pre, false, pre)
+            },
+        }
+        return .Ok(w)
+    }
+    if proc == 9 {
+        // MKDIR
+        let dir = xr_fh(mut r)?
+        let name = xr_str(mut r)
+        let _s = xr_sattr(mut r)
+        let pre = attr_or_default(mut v, dir)
+        match mkdir_op(mut v, mut db, dir, name) {
+            .Ok(pair) => {
+                xw_u32(mut w, NFS_OK)
+                xw_bool(mut w, true)
+                xw_fh(mut w, pair.0)
+                xw_post_attr(mut w, true, pair.1)
+                xw_wcc(mut w, false, pre, true, pre)
+            },
+            .Err(e) => {
+                xw_u32(mut w, e.code)
+                xw_wcc(mut w, false, pre, false, pre)
+            },
+        }
+        return .Ok(w)
+    }
+    if proc == 10 {
+        // SYMLINK
+        let dir = xr_fh(mut r)?
+        let name = xr_str(mut r)
+        let _s = xr_sattr(mut r)
+        let target = xr_str(mut r)
+        let pre = attr_or_default(mut v, dir)
+        match symlink_op(mut v, mut db, dir, name, target) {
+            .Ok(pair) => {
+                xw_u32(mut w, NFS_OK)
+                xw_bool(mut w, true)
+                xw_fh(mut w, pair.0)
+                xw_post_attr(mut w, true, pair.1)
+                xw_wcc(mut w, false, pre, true, pre)
+            },
+            .Err(e) => {
+                xw_u32(mut w, e.code)
+                xw_wcc(mut w, false, pre, false, pre)
+            },
+        }
+        return .Ok(w)
+    }
+    if proc == 12 || proc == 13 {
+        // REMOVE / RMDIR
+        let dir = xr_fh(mut r)?
+        let name = xr_str(mut r)
+        let pre = attr_or_default(mut v, dir)
+        match remove_op(mut v, mut db, dir, name) {
+            .Ok(_) => {
+                xw_u32(mut w, NFS_OK)
+                xw_wcc(mut w, false, pre, true, pre)
+            },
+            .Err(e) => {
+                xw_u32(mut w, e.code)
+                xw_wcc(mut w, false, pre, false, pre)
+            },
+        }
+        return .Ok(w)
+    }
+    if proc == 14 {
+        // RENAME
+        let fdir = xr_fh(mut r)?
+        let fname = xr_str(mut r)
+        let tdir = xr_fh(mut r)?
+        let tname = xr_str(mut r)
+        let fpre = attr_or_default(mut v, fdir)
+        let tpre = attr_or_default(mut v, tdir)
+        match rename_op(mut v, mut db, fdir, fname, tdir, tname) {
+            .Ok(_) => {
+                xw_u32(mut w, NFS_OK)
+                xw_wcc(mut w, false, fpre, true, fpre)
+                xw_wcc(mut w, false, tpre, true, tpre)
+            },
+            .Err(e) => {
+                xw_u32(mut w, e.code)
+                xw_wcc(mut w, false, fpre, false, fpre)
+                xw_wcc(mut w, false, tpre, false, tpre)
+            },
+        }
+        return .Ok(w)
+    }
+    if proc == 15 {
+        // LINK is not supported
+        return .Ok(status_only(NFS3ERR_NOTSUPP))
+    }
+    if proc == 16 || proc == 17 {
+        // READDIR / READDIRPLUS
+        let dir = xr_fh(mut r)?
+        let cookie = xr_u64(mut r)
+        xr_opaque_fixed(mut r, 8)
+        let count = xr_u32(mut r).to_u64()
+        match read_dir(mut v, dir) {
+            .Ok(all) => {
+                xw_u32(mut w, NFS_OK)
+                match attr_of(mut v, dir) {
+                    .Ok(a) => xw_post_attr(mut w, true, a),
+                    .Err(_) => xw_post_attr(mut w, false, NAttr { ino: dir, ftype: 2, mode: 16877, uid: 0, gid: 0, size: 4096, mtime_s: 0, nlink: 2 }),
+                }
+                let verf: Vec<u8> = Vec.with_capacity<u8>(8)
+                verf.push(0)
+                verf.push(0)
+                verf.push(0)
+                verf.push(0)
+                verf.push(0)
+                verf.push(0)
+                verf.push(0)
+                verf.push(1)
+                w.b.push_bytes(verf.view_of())
+                let budget = if count < 512 { 512 } else { count }
+                let used: u64 = 0
+                let i: u64 = 0
+                while i < all.len() {
+                    let e = all[i]
+                    if e.ino <= cookie { i += 1; continue }
+                    let need: u64 = 64 + e.name.len()
+                    if used + need > budget && used > 0 {
+                        // pack what fits; the rest is read with a later cookie
+                        xw_bool(mut w, false)
+                        xw_bool(mut w, false)
+                        return .Ok(w)
+                    }
+                    xw_bool(mut w, true)
+                    xw_u64(mut w, e.ino)
+                    xw_str(mut w, e.name.clone())
+                    xw_u64(mut w, e.ino)
+                    if proc == 17 {
+                        xw_post_attr(mut w, true, e.attr)
+                        xw_bool(mut w, true)
+                        xw_fh(mut w, e.ino)
+                    }
+                    used += need
+                    i += 1
+                }
+                xw_bool(mut w, false)
+                xw_bool(mut w, true)
+            },
+            .Err(e) => return .Ok(fail_attr(e.code)),
+        }
+        return .Ok(w)
+    }
+    if proc == 18 {
+        // FSSTAT
+        let ino = xr_fh(mut r)?
+        match attr_of(mut v, ino) {
+            .Ok(a) => {
+                xw_u32(mut w, NFS_OK)
+                xw_post_attr(mut w, true, a)
+                xw_u64(mut w, 1099511627776)
+                xw_u64(mut w, 549755813888)
+                xw_u64(mut w, 549755813888)
+                xw_u64(mut w, 1000000000)
+                xw_u64(mut w, 500000000)
+                xw_u64(mut w, 500000000)
+                xw_u32(mut w, 0)
+            },
+            .Err(e) => return .Ok(fail_attr(e.code)),
+        }
+        return .Ok(w)
+    }
+    if proc == 19 {
+        // FSINFO
+        let ino = xr_fh(mut r)?
+        match attr_of(mut v, ino) {
+            .Ok(a) => {
+                xw_u32(mut w, NFS_OK)
+                xw_post_attr(mut w, true, a)
+                xw_u32(mut w, 65536)
+                xw_u32(mut w, 65536)
+                xw_u32(mut w, 4096)
+                xw_u32(mut w, 65536)
+                xw_u32(mut w, 65536)
+                xw_u32(mut w, 4096)
+                xw_u32(mut w, 8192)
+                xw_u64(mut w, 9007199254740992)
+                xw_u32(mut w, 0)
+                xw_u32(mut w, 1)
+                xw_u32(mut w, 0x1b)
+            },
+            .Err(e) => return .Ok(fail_attr(e.code)),
+        }
+        return .Ok(w)
+    }
+    if proc == 20 {
+        // PATHCONF
+        let ino = xr_fh(mut r)?
+        match attr_of(mut v, ino) {
+            .Ok(a) => {
+                xw_u32(mut w, NFS_OK)
+                xw_post_attr(mut w, true, a)
+                xw_u32(mut w, 1)
+                xw_u32(mut w, 255)
+                xw_bool(mut w, true)
+                xw_bool(mut w, true)
+                xw_bool(mut w, false)
+                xw_bool(mut w, true)
+            },
+            .Err(e) => return .Ok(fail_attr(e.code)),
+        }
+        return .Ok(w)
+    }
+    if proc == 21 {
+        // COMMIT
+        let _ino = xr_fh(mut r)?
+        let _off = xr_u64(mut r)
+        let _count = xr_u32(mut r)
+        journal_all(mut v, mut db)
+        xw_u32(mut w, NFS_OK)
+        let ignore = NAttr { ino: 0, ftype: 0, mode: 0, uid: 0, gid: 0, size: 0, mtime_s: 0, nlink: 0 }
+        xw_wcc(mut w, false, ignore, false, ignore)
+        xw_u64(mut w, 0)
+        let _ = port
+        return .Ok(w)
+    }
+    .Err(NFS3ERR_NOTSUPP)
+}
+
+// ---- MOUNT and portmap -----------------------------------------------------
+
+fn mount_proc(proc: u32, mut r: Xr) -> Xw {
+    let w = xw_new()
+    if proc == 0 {
+        return w
+    }
+    if proc == 1 {
+        // MNT
+        let _path = xr_str(mut r)
+        xw_u32(mut w, NFS_OK)
+        let root = 1u64
+        xw_fh(mut w, root)
+        xw_u32(mut w, 2)
+        xw_u32(mut w, 1) // AUTH_UNIX
+        xw_u32(mut w, 0) // AUTH_NONE
+        return w
+    }
+    if proc == 2 {
+        // DUMP
+        xw_u32(mut w, NFS_OK)
+        xw_bool(mut w, false)
+        return w
+    }
+    if proc == 3 || proc == 4 {
+        // UMNT / UMNTALL
+        xw_u32(mut w, NFS_OK)
+        return w
+    }
+    if proc == 5 {
+        // EXPORT
+        xw_u32(mut w, NFS_OK)
+        xw_bool(mut w, false)
+        return w
+    }
+    xw_u32(mut w, NFS3ERR_NOTSUPP)
+    w
+}
+
+fn portmap_proc(proc: u32, mut r: Xr, port: u16) -> Xw {
+    let w = xw_new()
+    if proc == 0 {
+        return w
+    }
+    if proc == 3 {
+        // GETPORT
+        let prog = xr_u32(mut r)
+        let _vers = xr_u32(mut r)
+        let _prot = xr_u32(mut r)
+        let _p = xr_u32(mut r)
+        if prog == 100003 || prog == 100005 {
+            xw_u32(mut w, port.to_u32())
+        } else {
+            xw_u32(mut w, 0)
+        }
+        return w
+    }
+    if proc == 4 {
+        // DUMP
+        xw_bool(mut w, false)
+        return w
+    }
+    // SET / UNSET / CALLIT are not needed on a loopback export
+    xw_bool(mut w, false)
+    w
+}
+
+// ---- RPC dispatch ----------------------------------------------------------
+
+pub fn handle_rpc(mut v: NfsView, mut db: bsqlite.Database, msg: [u8], port: u16) -> Vec<u8> needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let r = xr_new(bytes_to_vec(msg))
+    let xid = xr_u32(mut r)
+    let mtype = xr_u32(mut r)
+    if mtype != 0 { return Vec.new() }
+    let rpcvers = xr_u32(mut r)
+    let prog = xr_u32(mut r)
+    let vers = xr_u32(mut r)
+    let proc = xr_u32(mut r)
+    if rpcvers != 2 {
+        return reply_accept_err(xid, 0)
+    }
+    // credentials and verifier (opaque, padded to 4 bytes)
+    let _cflavor = xr_u32(mut r)
+    let clen = xr_u32(mut r).to_u64()
+    xr_opaque_fixed(mut r, ((clen + 3) / 4) * 4)
+    let _vflavor = xr_u32(mut r)
+    let vlen = xr_u32(mut r).to_u64()
+    xr_opaque_fixed(mut r, ((vlen + 3) / 4) * 4)
+    if prog == 100003 && vers == 3 {
+        match nfs_proc(mut v, mut db, proc, mut r, port) {
+            .Ok(data) => {
+                return reply_empty(xid, data)
+            },
+            .Err(code) => return reply_empty(xid, status_only(code)),
+        }
+    }
+    if prog == 100005 && vers == 3 {
+        let data = mount_proc(proc, mut r)
+        return reply_empty(xid, data)
+    }
+    if prog == 100000 && vers == 2 {
+        let data = portmap_proc(proc, mut r, port)
+        return reply_empty(xid, data)
+    }
+    reply_accept_err(xid, 1)
+}
+
+// ---- socket server ---------------------------------------------------------
+
+fn record_reply(body: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(4 + body.len())
+    let len = body.len().to_u32() | 0x80000000
+    out.push((len >> 24).to_u8())
+    out.push(((len >> 16) & 0xff).to_u8())
+    out.push(((len >> 8) & 0xff).to_u8())
+    out.push((len & 0xff).to_u8())
+    out.push_bytes(body.view_of())
+    out
+}
+
+fn conn_send(raw: i32, data: [u8]) -> bool needs { std.sys.Net } {
+    let fdv = std.os.from_raw(raw)
+    let ok = try { std.sys.Net.send(fdv, data)?; true } catch { _ => false }
+    let _raw = std.os.into_raw(fdv)
+    ok
+}
+
+fn conn_close(raw: i32) -> () needs { std.sys.Net } {
+    let fdv = std.os.from_raw(raw)
+    std.sys.Net.close_quiet(move fdv)
+}
+
+pub struct NConn {
+    pub raw: i32,
+    pub acc: Vec<u8>,
+}
+
+fn pump_conn(mut v: NfsView, mut db: bsqlite.Database, c_raw: i32, acc: Vec<u8>, port: u16, alive_in: bool) -> (bool, Vec<u8>) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let alive = alive_in
+    let fdv = std.os.from_raw(c_raw)
+    let b = std.bytes.Bytes.with_capacity(65536)
+    let got = std.sys.Net.recv(fdv, mut b) catch { _ => 0 }
+    let _raw = std.os.into_raw(fdv)
+    if got == 0 { return (false, acc.clone()) }
+    let acc2 = acc.clone()
+    let data = b.view_of()
+    acc2.push_bytes(data[0..got])
+    let cont = true
+    while cont {
+        let alen = acc2.len()
+        if alen < 4 { break }
+        let h0 = acc2[0].to_u32()
+        let h1 = acc2[1].to_u32()
+        let h2 = acc2[2].to_u32()
+        let h3 = acc2[3].to_u32()
+        let word = (h0 << 24) | (h1 << 16) | (h2 << 8) | h3
+        let last = (word & 0x80000000) != 0
+        let rlen = (word & 0x7fffffff).to_u64()
+        if alen < 4 + rlen { break }
+        if last {
+            let msg: Vec<u8> = Vec.with_capacity<u8>(rlen)
+            msg.push_bytes(acc2.view_of()[4..4 + rlen])
+            let rep = handle_rpc(mut v, mut db, msg.view_of(), port)
+            if rep.len() > 0 {
+                let framed = record_reply(rep)
+                if !conn_send(c_raw, framed.view_of()) {
+                    alive = false
+                }
+            }
+            let rest: Vec<u8> = Vec.with_capacity<u8>(alen - 4 - rlen)
+            if alen > 4 + rlen {
+                rest.push_bytes(acc2.view_of()[4 + rlen..alen])
+            }
+            acc2.clear()
+            acc2.push_bytes(rest.view_of())
+            if !alive { break }
+        } else {
+            break
+        }
+    }
+    (alive, acc2)
+}
+
+pub fn serve_clients(mut v: NfsView, mut db: bsqlite.Database, lfd: std.os.Fd, port: u16, status_path: str, stderr_path: str) -> () needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.os.Libc, std.sys.Stdio } {
+    let lraw: i32 = lfd.borrow().raw_fd()
+    let p = std.sys.Poll.open() catch { _ => return }
+    std.sys.Poll.register(mut p, lraw, std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable)) catch { _ => () }
+    let conns: Vec<NConn> = Vec.new()
+    let events = Vec.new<std.sys.PollEvent>()
+    let failed = false
+    while !failed {
+        let n = std.sys.Poll.wait(mut p, mut events, .Some(25000000)) ?? 0
+        journal_due(mut v, mut db, false)
+        if !status_path.is_empty() && exists(status_path.clone()) {
+            let st = read_text_file(status_path.clone()) ?? ""
+            if st.starts_with("err") {
+                let err = read_text_file(stderr_path.clone()) ?? ""
+                std.sys.Stdio.eprintln("graft: error: [failed] mounting over NFS: ${err.trim()}")
+                failed = true
+            }
+        }
+        let i: u64 = 0
+        while i < n {
+            if i < events.len() {
+                let tok = events[i].token.raw
+                if tok == 0 {
+                    let cfd = std.sys.Net.accept_nonblocking(lfd) catch { _ => continue }
+                    let craw = std.os.into_raw(cfd)
+                    let rr: u32 = try { std.sys.Poll.register(mut p, craw, std.sys.Token { raw: craw.to_u64() }, std.sys.Interest.of(.Readable))?; 0 } catch { _ => 1 }
+                    conns.push(NConn { raw: craw, acc: Vec.new() })
+                } else {
+                    let craw = tok.to_i32()
+                    let j: u64 = 0
+                    let found: i64 = -1
+                    while j < conns.len() {
+                        if conns[j].raw == craw { found = j.to_i64() }
+                        j += 1
+                    }
+                    if found >= 0 {
+                        let fi = found.to_u64()
+                        let acc = conns[fi].acc.clone()
+                        let (alive, acc2) = pump_conn(mut v, mut db, craw, acc, port, true)
+                        if alive {
+                            conns[fi].acc = acc2
+                        } else {
+                            journal_all(mut v, mut db)
+                            std.sys.Poll.deregister(mut p, craw) catch { _ => () }
+                            conn_close(craw)
+                            conns[fi].raw = -1
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        events.clear()
+    }
+    for c in conns {
+        if c.raw >= 0 {
+            std.sys.Poll.deregister(mut p, c.raw) catch { _ => () }
+            conn_close(c.raw)
+        }
+    }
+    std.sys.Poll.close(mut p) catch { _ => () }
+}
+
+// ---- mount lifecycle -------------------------------------------------------
+
+fn current_uid() -> u32 needs { std.sys.Fs, std.sys.Env } {
+    match std.sys.Env.var("UID".clone()) {
+        .Some(v) => return (std.num.parse_u64(v.clone()) ?? 0).to_u32(),
+        .None => (),
+    }
+    let status = read_text_file("/proc/self/status".clone()) ?? "".clone()
+    for line in status.lines() {
+        if line.starts_with("Uid:") {
+            let digits = "".clone()
+            let i: u64 = 0
+            while i < line.len() {
+                let c = line.byte(i)
+                if c >= 48 && c <= 57 {
+                    digits.push(ascii_str(c))
+                } else if !digits.is_empty() {
+                    break
+                }
+                i += 1
+            }
+            if !digits.is_empty() {
+                return (std.num.parse_u64(digits) ?? 0).to_u32()
+            }
+        }
+    }
+    0u32
+}
+
+fn is_macos_host() -> bool needs { std.sys.Fs } {
+    exists("/sbin/mount_nfs".clone())
+}
+
+fn run_status(program: str, args: Vec<str>) -> std.sys.Output needs { std.sys.Process } {
+    let cmd = std.sys.command(program.clone())
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    let out = std.sys.Process.run_status(cmd) catch { _ => return std.sys.Output { status: std.sys.Exit.Unknown, stdout: "".clone(), stderr: "".clone() } }
+    out
+}
+
+fn out_ok(out: std.sys.Output) -> bool {
+    match out.status {
+        .Code { code } => code == 0,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+fn mount_options(port: u16) -> str needs { std.sys.Fs } {
+    if is_macos_host() {
+        "vers=3,tcp,port=$port,mountport=$port,locallocks,soft,timeo=50,retrans=3,nobrowse".clone()
+    } else {
+        "vers=3,tcp,port=$port,mountport=$port,soft,timeo=50,retrans=3,nolock,actimeo=1".clone()
+    }
+}
+
+fn do_mount(port: u16, path: str) -> (bool, str) needs { std.sys.Process, std.sys.Fs } {
+    let opts = mount_options(port)
+    if is_macos_host() {
+        let args: Vec<str> = ["-o".clone(), opts.clone(), "localhost:/".clone(), path.clone()]
+        let out = run_status("/sbin/mount_nfs".clone(), args)
+        if out_ok(out.clone()) { return (true, "".clone()) }
+        return (false, output_err(out))
+    }
+    // Linux: mount -t nfs, then sudo -n mount when not privileged
+    let args: Vec<str> = ["-t".clone(), "nfs".clone(), "-o".clone(), opts.clone(), "localhost:/".clone(), path.clone()]
+    let out = run_status("mount".clone(), args.clone())
+    if out_ok(out.clone()) { return (true, "".clone()) }
+    let first_err = output_err(out)
+    let sargs: Vec<str> = ["-n".clone(), "mount".clone(), "-t".clone(), "nfs".clone(), "-o".clone(), opts.clone(), "localhost:/".clone(), path.clone()]
+    let sout = run_status("sudo".clone(), sargs)
+    if out_ok(sout.clone()) { return (true, "".clone()) }
+    (false, output_err(sout))
+}
+
+fn output_err(out: std.sys.Output) -> str {
+    let s = std.sys.Output { status: out.status, stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+    if s.stderr.len() > 0 { s.stderr.clone() } else { s.stdout.clone() }
+}
+
+fn do_umount(path: str) -> std.sys.Output needs { std.sys.Process, std.sys.Fs } {
+    let args: Vec<str> = [path.clone()]
+    let out = run_status("umount".clone(), args)
+    if out_ok(out.clone()) { return out }
+    let fargs: Vec<str> = ["-f".clone(), path.clone()]
+    let fout = run_status("umount".clone(), fargs)
+    if out_ok(fout.clone()) { return fout }
+    let sargs: Vec<str> = ["-n".clone(), "umount".clone(), "-f".clone(), path.clone()]
+    run_status("sudo".clone(), sargs)
+}
+
+fn nfs_spin_ms(ms: i64) needs { std.sys.Clock } {
+    let start = std.time.wall_ns()
+    while std.time.wall_ns() - start < ms * 1000000 { }
+}
+
+fn umount_quiet(path: str) -> () needs { std.sys.Process, std.sys.Fs } {
+    let _ = do_umount(path)
+}
+
+pub fn nfs_pid_path(root_dir: str, gid: str) -> str {
+    path_join("${root_dir}/grafts/".clone(), "$gid/nfs.pid")
+}
+
+pub fn nfs_port_path(root_dir: str, gid: str) -> str {
+    path_join("${root_dir}/grafts/".clone(), "$gid/nfs.port")
+}
+
+pub fn nfs_stage_dir(root_dir: str, gid: str) -> str {
+    path_join("${root_dir}/grafts/".clone(), "$gid/work")
+}
+
+pub fn nfs_git_dir(root_dir: str, gid: str) -> str {
+    path_join("${root_dir}/grafts/".clone(), "$gid/git")
+}
+
+// ---- CLI -------------------------------------------------------------------
+
+pub fn cmd_nfs(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Threads } {
+    let pos = positionals(args.clone(), ["--root"])
+    if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft nfs <name>") }
+    let name = pos[0].clone()
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let g = match find_graft_in_root(ctx.clone(), root.clone(), name.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return fail_code("not_found", e),
+    }
+    if g.backend != "nfs" {
+        return fail_code("invalid_arguments", "graft ${g.name} uses the ${g.backend} backend, not nfs")
+    }
+    let wd = graft_dir_static(root.clone(), g.clone())
+    std.sys.Fs.make_dir_all(wd.clone()) catch { _ => () }
+    let db_path = root.db_path.clone()
+    let db = open_store(db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    match migrate(mut db) {
+        .Ok(_) => (),
+        .Err(e) => {
+            db.close()
+            return fail_code("failed", e)
+        },
+    }
+    let work_dir = nfs_stage_dir(root.dir.clone(), g.id.clone())
+    let git_dir = nfs_git_dir(root.dir.clone(), g.id.clone())
+    std.sys.Fs.make_dir_all(work_dir.clone()) catch { _ => () }
+    let uid = current_uid()
+    let spec = NfsViewSpec {
+        root_workdir: root.repo.workdir.clone(),
+        gitdir: root.repo.gitdir.clone(),
+        commondir: root.repo.commondir.clone(),
+        base_commit: g.base_commit.clone(),
+        blobs_dir: path_join(root.dir.clone(), "blobs".clone()),
+        work_dir: work_dir,
+        git_dir: git_dir,
+        graft_id: g.id.clone(),
+        name: g.name.clone(),
+        db_path: db_path.clone(),
+        uid: uid,
+        gid: uid,
+    }
+    let v = nfs_view_new(spec)
+    init_next_seq(mut v, mut db)
+    load_delta(mut v, mut db)
+    // listener
+    let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }
+    let lfd = std.sys.Net.listen(addr, std.sys.ListenOptions {}) catch { _ => {
+        db.close()
+        return fail_code("failed", "cannot bind an NFS listener")
+    } }
+    let port = std.sys.Net.local_port(lfd) ?? 0
+    // start serving (mountd connections arrive while the mount runs)
+    let pdir = path_join("${root.dir}/grafts/".clone(), "${g.id}")
+    std.sys.Fs.make_dir_all(pdir.clone()) catch { _ => () }
+    let pid_path = path_join(pdir.clone(), "nfs.pid")
+    let _ = write_bytes(pid_path.clone(), std.bytes.of_str("${std.os.current_pid()}"), 420)
+    let status_path = path_join(pdir.clone(), "mount.status")
+    let stderr_path = path_join(pdir.clone(), "mount.err")
+    std.sys.Fs.remove(status_path.clone()) catch { _ => () }
+    std.sys.Fs.remove(stderr_path.clone()) catch { _ => () }
+    // mount in a background thread, so the MNT call can be served meanwhile
+    if flag_present(args.clone(), "--no-mount") {
+        std.sys.Stdio.write_out("NFS port $port for ${g.name}\n") catch { _ => () }
+        serve_clients(mut v, mut db, lfd, port, "".clone(), "".clone())
+        std.sys.Net.close_quiet(lfd)
+        db.close()
+        return 0
+    }
+    let mt = match launch_mount_thread(port, wd.clone(), status_path.clone(), stderr_path.clone()) {
+        .Ok(t) => t,
+        .Err(_) => {
+            std.sys.Net.close_quiet(lfd)
+            db.close()
+            return fail_code("failed", "cannot start the mount thread")
+        },
+    }
+    std.sys.Stdio.write_out("Mounting NFS backend for ${g.name} at $wd (port $port)\n") catch { _ => () }
+    serve_clients(mut v, mut db, lfd, port, status_path.clone(), stderr_path.clone())
+    let _joined = std.sys.Thread.join(move mt)
+    // if we got here the mount failed or the listener stopped
+    std.sys.Net.close_quiet(lfd)
+    db.close()
+    1u8
+}
+
+fn launch_mount_thread(port: u16, wd: str, status_path: str, stderr_path: str) -> Result<std.sys.Thread<u8>, ()> needs { std.sys.Fs, std.os.Libc, std.sys.Threads, std.sys.Process } {
+    let arg = "$port\n$wd\n$status_path\n$stderr_path"
+    match std.sys.Thread.spawn(arg, { move value => mount_worker(value) }) {
+        .Ok(t) => .Ok(t),
+        .Err(_) => .Err(()),
+    }
+}
+
+fn mount_worker(arg: str) -> u8 needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let lines = arg.split("\n")
+    if lines.len() < 4 { return 1 }
+    let port = std.num.parse_u64(lines[0].clone()) ?? 0
+    let wd = lines[1].clone()
+    let status_path = lines[2].clone()
+    let stderr_path = lines[3].clone()
+    let (ok, err) = do_mount(port.to_u16(), wd)
+    if ok {
+        let _ = write_bytes(status_path, std.bytes.of_str("ok"), 420)
+        return 0
+    }
+    let _ = write_bytes(stderr_path, std.bytes.of_str(err), 420)
+    let _ = write_bytes(status_path, std.bytes.of_str("err"), 420)
+    1
+}
+
+pub fn cmd_nfs_unmount(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process } {
+    let pos = positionals(args.clone(), ["--root"])
+    if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft nfs-unmount <name>") }
+    let name = pos[0].clone()
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let g = match find_graft_in_root(ctx.clone(), root.clone(), name.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return fail_code("not_found", e),
+    }
+    let wd = graft_dir_static(root.clone(), g.clone())
+    let out = do_umount(wd.clone())
+    if out_ok(out.clone()) {
+        std.sys.Stdio.write_out("Unmounted graft ${g.name} from $wd\n") catch { _ => return 1 }
+    } else {
+        return fail_code("failed", "cannot unmount $wd: ${output_err(out).trim()}")
+    }
+    // stop the serving process if it recorded one
+    nfs_spin_ms(200)
+    let pdir = path_join("${root.dir}/grafts/".clone(), "${g.id}")
+    let pid_path = path_join(pdir.clone(), "nfs.pid")
+    if exists(pid_path.clone()) {
+        let txt = read_text_file(pid_path.clone()) ?? ""
+        let pid = std.num.parse_u64(txt.trim().clone()) ?? 0
+        if pid > 0 {
+            std.sys.Process.kill(pid, 15) catch { _ => () }
+        }
+        std.sys.Fs.remove(pid_path) catch { _ => () }
+    }
+    0
+}
+
+// ---- status/diff and prune helpers for the CLI -----------------------------
+
+pub fn nfs_changes_from_delta(root: RootInfo, g: GraftRecord) -> Vec<GraftChange> needs { std.sys.Fs } {
+    let dbj = open_object_db(root.repo.clone())
+    let base_tree = commit_tree_db(dbj, g.base_commit.clone()) ?? return Vec.new()
+    let base_files = flatten_tree_db(dbj, base_tree)
+    let base_set: Set<str> = Set.new()
+    for f in base_files {
+        base_set.insert(f.path.clone())
+    }
+    let db = open_store(root.db_path.clone()) ?? return Vec.new()
+    let sql = "SELECT path, kind FROM delta WHERE graft_id = '${g.id}'"
+    let rs = try { db.query(sql)? } catch { _ => {
+        db.close()
+        return Vec.new()
+    } }
+    let out: Vec<GraftChange> = Vec.new()
+    let n = rs.len()
+    let i: u64 = 0
+    while i < n {
+        let pcell = rs.cell(i, 0) ?? break
+        let kcell = rs.cell(i, 1) ?? break
+        let kind = (kcell.as_str() ?? "").clone()
+        let path = path_bytes_to_str(bytes_to_vec(pcell.as_blob() ?? []))
+        if kind == "dir" { i += 1; continue }
+        let in_base = base_set.contains(path.clone())
+        if kind == "tombstone" {
+            if in_base { out.push(GraftChange { path: path.clone(), kind: "D".clone() }) }
+        } else {
+            if in_base {
+                out.push(GraftChange { path: path.clone(), kind: "M".clone() })
+            } else {
+                out.push(GraftChange { path: path.clone(), kind: "A".clone() })
+            }
+        }
+        i += 1
+    }
+    db.close()
+    out.sort_by { a, b => if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal } }
+    out
+}
+
+pub fn nfs_clear_delta(root: RootInfo, g: GraftRecord) -> () needs { std.sys.Fs } {
+    let db = open_store(root.db_path.clone()) ?? return
+    let gid = g.id.clone()
+    let _ = exec_params(mut db, "DELETE FROM delta WHERE graft_id = ?1", [bsqlite.OwnedVal.text(gid.clone())])
+    let _ = exec_params(mut db, "DELETE FROM op_log WHERE graft_id = ?1", [bsqlite.OwnedVal.text(gid.clone())])
+    let _ = exec_params(mut db, "DELETE FROM staged WHERE graft_id = ?1", [bsqlite.OwnedVal.text(gid.clone())])
+    db.close()
+}
+
+pub fn nfs_unmount_quiet(root: RootInfo, g: GraftRecord) -> () needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let wd = graft_dir_static(root.clone(), g.clone())
+    let _ = do_umount(wd)
+    nfs_spin_ms(200)
+    let pdir = path_join("${root.dir}/grafts/".clone(), "${g.id}")
+    let pid_path = path_join(pdir.clone(), "nfs.pid")
+    if exists(pid_path.clone()) {
+        let txt = read_text_file(pid_path.clone()) ?? ""
+        let pid = std.num.parse_u64(txt.trim().clone()) ?? 0
+        if pid > 0 {
+            std.sys.Process.kill(pid, 15) catch { _ => () }
+        }
+        std.sys.Fs.remove(pid_path) catch { _ => () }
+    }
+    let gdir = path_join("${root.dir}/grafts/".clone(), "${g.id}")
+    if exists(gdir.clone()) {
+        std.sys.Fs.remove_tree(gdir.clone()) catch { _ => () }
+    }
+}

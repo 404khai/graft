@@ -31,12 +31,12 @@ Blood as it stands (no such item yet).
 | 5 | graft-cli: `init`, `root`, `forget`, `new`, `ls`, `path`, `status`, `diff`, `prune`, `adopt`, `exec`, `log`, `doctor`, `radar`, `materialize --branch`, `claim`, `claims`, `queue`, `stats`, `telemetry`, `fsck`, `gc`, `env` | partial — these 23 verbs exist; JSON shapes are a subset of Rust's; `ls` disk/saves columns not measured (printed `-`); `doctor` does not probe real fs type; `materialize` has no `--dir`, `import`, `ref` integration, or author/trailer flags yet | `parity.sh`: 15/15 checks pass (includes materialize branch tree + subject, claim/claims) | table below |
 | 6 | graft-cli remaining verbs (`ref`, `compare`, `materialize`, `import`, `bud`, `ring`, `rewind`, `plan`, `claim`, `claims`, `ports`, `run`, `integrate`, `land`, `queue`, `rebase`, `reopen`, `trust`, `gc`, `daemon`, `mcp`, `stats`, `telemetry`, `fsck`, `env`, `blueprints`) | todo | — | — |
 | 7 | graft-radar: symbol scan (`rs`/`ts`/`tsx`/`py`/`go`) + overlaps | done for the scan/liblice slice (see REPORT.md, spike); `graft radar` CLI ported for path/symbol overlap with a simplified output (no hunks detail, no behaviour checks) | scan + overlaps outputs byte-identical to Rust; `radar` exit code + overlap set matched | table below + REPORT.md |
-| 8 | graft-fs virtual backends: FUSE (Linux), NFS (macOS), delta write path, op log | todo (delta store / op log tables exist in schema v14, no writer yet) | — | — |
+| 8 | graft-fs virtual backends: FUSE (Linux), NFS (macOS), delta write path, op log | partial — NFSv3 server (`nfs.blood`, `nfs_view.blood`) with XDR, MOUNT/portmap on TCP 127.0.0.1, copy-on-write staging, 500 ms idle journal into delta blobs + op log, `load_delta` on remount, background `.git` with NFS3ERR_JUKEBOX, AppleDouble refusal; `graft nfs`/`nfs-unmount`, `new --backend nfs`, delta `status`/`prune` cleanup. Tested on Linux over the kernel NFS client (real git commit inside the mount); macOS `mount_nfs` and JUKEBOX under a real macOS client were NOT exercised; the FUSE backend is not ported yet | NFS unit tests (16) + `nfs_loopback_check.sh`; journal once per overwrite, bookmark/edit, truncate, layer copy-up | `results/nfs.csv` |
 | 9 | graft-sched: plan/claims/admissions | todo (claims/admissions tables exist in schema v14) | — | — |
 | 10 | graft-sandbox: Landlock / Seatbelt | todo | — | — |
 | 11 | graft-blueprint: layers (`[[layer]]`, layer cache, trust) | done for layers — `[[layer]]` parsing/validation, content-keyed cache, build once and reuse, reflink-or-copy sharing, `.git/info/exclude`, `[shell] program`, `graft trust`, `graft gc` (never removes referenced layers); lock held by in-process registry + OS flock (ADR 0092) | layer key and 242-file layer tree byte-identical to Rust on the `rust` fixture; build-once/reuse, unsafe-path, tracked-path, failing-build and gc parity checked | table below |
 | 12 | graft-mcp: 36 tools + radar resources (ADR 0019/0088/0089) | partial — stdio JSON-RPC server with the exact tools/list snapshot and `graft://radar` resources; 14 tools run the Blood CLI, 22 return a clear refusal naming the unported seam | initialize/tools/list/resources and list/path/status/diff/init/new/prune match Rust on the same fixture; JSON bodies are subsets | `results/mcp.csv` (`mcp_bench.py`) |
-| 13 | graft-daemon: graftd IPC, stats, mount lifecycle, `graft doctor` real probes | partial — graftd (`build/graftd`), JSON-RPC socket, `graft daemon status/stop`, `graft stats`, version ping, log path (`run/graftd.log`), real doctor probes (fs type, reflink, FUSE/NFS, sandbox, schema, space, deps); virtual mount is a single dispatch hook refused until the FUSE/NFS backend lands | daemon/doctor parity vs Rust 0.5.0 on the `rust` fixture (see below) | `results/daemon.csv` |
+| 13 | graft-daemon: graftd IPC, stats, mount lifecycle, `graft doctor` real probes | partial — graftd (`build/graftd`), JSON-RPC socket, `graft daemon status/stop`, `graft stats`, version ping, log path (`run/graftd.log`), real doctor probes (fs type, reflink, FUSE/NFS, sandbox, schema, space, deps); virtual mount (`mount_virtual`) still refuses for both backends — the daemon does not dispatch NFS mounts yet even though the NFS view landed | daemon/doctor parity vs Rust 0.5.0 on the `rust` fixture (see below) | `results/daemon.csv` |
 | 14 | graft-integrate: queue, rebase, merge, test gate, land, landing bay | partial — `integrate`, `queue`, `rebase`, `land`, landing bay at `integrate/landing-bay`, Mergiraf/resolver/conflict verdicts, delete/modify, push rejection; gate from graft.toml runs (trust from the layers seam exists); gaps: `gh pr create` not invoked, radar overlap warnings missing, staging without the ctime sweep, `reopen` not ported | Rust-vs-Blood runs: different files land, same hunk conflicts, failing gate keeps graft live, dry-run, delete/modify, history+gate-edit landing match | integrate 4 grafts: tree-10k Rust 2.86 s / Blood 5.12 s; tree-100k Rust 11.04 s / Blood 29.51 s (`results/integrate.csv`) |
 | 15 | telemetry (opt-in), crash reports, doctor `--report` | todo | — | — |
 | 16 | Property tests (op-log replay) + backend conformance suite | todo | — | — |
@@ -57,6 +57,8 @@ the `written-by` sidecar (written by `init`; not yet compared), copy-warning
 `materialize <name> --branch <branch> [--append] [--parent REV] [-m MSG] [--push] [--dry-run] [--json]`,
 `claim <name> <path>... [--json]`, `claims [--json]`, `queue [--json]`, `stats [--json]`,
 `telemetry [status|on|off] [--json]`, `fsck`, `gc [--dry-run]`, `env <name>`,
+`daemon status|stop`, `integrate`, `land`, `queue`, `rebase`, `trust`,
+`nfs <name>`, `nfs-unmount <name>`, `mcp`,
 plus the scanner verbs used by the benchmark (`dump`, `scan`, `defslist`, `overlaps`).
 
 `prune` preserves work that is already on a Root branch (as `materialize --branch`
@@ -149,6 +151,20 @@ performance targets.
 The layer key and the layer directory are byte-identical to the Rust
 binary. The Blood double copy is the same per-file clone path as the
 `new` table above.
+
+**Fixture `small` (NFS backend, Linux loopback; `results/nfs.csv`)**
+
+The Rust NFS backend is compiled for macOS only in this checkout, so the
+Rust baseline is the ext4 copy-fallback reflink backend on the same fixture.
+
+| op | Rust median (spread) | Blood NFS median (spread) | note |
+| --- | --- | --- | --- |
+| new | 490 ms (3.7%) | 17 ms (41.2%) | virtual: metadata only |
+| mount | — | 69 ms (10.1%) | |
+| ls through mount | 6 ms (50.0%) | 8 ms (12.5%) | loss |
+| write through mount | 6 ms (33.3%) | 9 ms (11.1%) | loss |
+| unmount | — | 271 ms (2.2%) | |
+| prune | 18 ms (55.6%) | — | not measured on Blood side |
 
 ### Radar symbol scan (from the spike, `bloodgraft/REPORT.md`)
 
@@ -248,11 +264,8 @@ echo "pub fn b() -> u8 { 2 }" >> "$(bloodgraft path auth)/src/lib.rs"
 
 ## What is left, in dependency order
 
-1. `graft-store` write path: delta rows, blob store (`blobs/`), op-log
-   journal with fsync + crash consistency (format 26 schema is already
-   there; the writer and its durability rules are not).
-2. `graft-fs` virtual backends: FUSE on Linux (and NFSv3 on macOS), write
-   path with copy-up, then `bud` / `ring` / `rewind` against the delta.
+1. `graft-fs` FUSE backend on Linux; NFSv3 journaling/crash-consistency
+   under a real macOS client; `bud` / `ring` / `rewind` against the delta.
 3. `graft-sched`: dependency graph, `plan`, `claim`/`claims`, admissions.
 4. `graft-cli` remaining verbs and full JSON shapes (`ls --disk`,
    `root.second_roots`, `status` split counts).
@@ -266,3 +279,7 @@ echo "pub fn b() -> u8 { 2 }" >> "$(bloodgraft path auth)/src/lib.rs"
 Nothing is blocked on Blood at the moment. The two places Blood forced a
 different design are the native scanner (instead of tree-sitter) and the
 absence of a byte-path API in `std.sys.Fs` (UTF-8 paths only so far).
+
+## Running as a seam
+
+- NFSv3 virtual graft over loopback: `graft new <name> --backend nfs`, `graft nfs <name>`, `graft nfs-unmount <name>`; shared files touched: `src/main.blood` (dispatch and std.sys needs) and `src/cli.blood` (backend nfs and delta in status/prune).
