@@ -96,10 +96,11 @@ pub fn retire_for_prune(root: RootInfo, g: GraftRecord, home: str) needs { std.s
 
 pub fn cmd_empty_trash(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
     let _ = args
-    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
-        .Ok(r) => r,
-        .Err(_) => return 0,
+    let roots_dir = "${ctx.home}/roots"
+    let dirs = std.sys.Fs.list(roots_dir.clone()) catch { _ => return 0 }
+    for d in dirs {
+        if d.name.len() != 32 { continue }
+        let _ = sweep_trash(path_join(roots_dir.clone(), d.name.clone()), false)
     }
-    let _ = sweep_trash(root.dir, false)
     0
 }
