@@ -580,6 +580,7 @@ pub fn cmd_new(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
     write_pin_ref(repo.clone(), id.clone(), base_commit.clone())
     keep_ok(set_graft_state(mut db, id.clone(), "live", now_ms()))
     db.close()
+    if flag_present(args.clone(), "--quiet") { return 0 }
     let out = "Created graft $name at $mount (base ${short_sha(base_commit.clone())})\n"
     out.push("  ${stats.cloned} files reflinked, ${stats.copied} copied, ${stats.written} written from git objects\n")
     out.push("  working tree: ${work.len()} files, ${size_human(stats.bytes)}\n")

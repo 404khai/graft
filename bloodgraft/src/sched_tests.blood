@@ -1,0 +1,124 @@
+namespace bloodgraft
+
+fn stree(files: Vec<(str, str)>) -> Vec<(str, Vec<u8>)> {
+    let out: Vec<(str, Vec<u8>)> = Vec.new()
+    for (p, c) in files {
+        out.push((p.clone(), std.bytes.of_str(c.clone())))
+    }
+    out
+}
+
+fn edge_pairs(g: SGraph) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for (a, b, _) in g.edges.clone() {
+        out.push("${g.files[a]}->${g.files[b]}".clone())
+    }
+    out
+}
+
+test "sched graph resolves imports in every language" {
+    let files: Vec<(str, str)> = Vec.new()
+    files.push(("src/lib.rs".clone(), "mod a;\nmod b;\n".clone()))
+    files.push(("src/a.rs".clone(), "use crate::b::Thing;\nfn f(_: Thing) {}\n".clone()))
+    files.push(("src/b/mod.rs".clone(), "pub struct Thing;\nuse super::a;\n".clone()))
+    files.push(("py/pkg/__init__.py".clone(), "".clone()))
+    files.push(("py/pkg/m.py".clone(), "from . import n\nfrom .n import g\n".clone()))
+    files.push(("py/pkg/n.py".clone(), "def g():\n    pass\n".clone()))
+    files.push(("web/x.ts".clone(), "import { y } from './y';\nexport const x = y;\n".clone()))
+    files.push(("web/y.ts".clone(), "export const y = 1;\n".clone()))
+    files.push(("go.mod".clone(), "module ex.com/m\n".clone()))
+    files.push(("cmd/main.go".clone(), "package main\nimport \"ex.com/m/lib\"\nfunc main() { lib.F() }\n".clone()))
+    files.push(("lib/f.go".clone(), "package lib\nfunc F() {}\n".clone()))
+    files.push(("lib/f_test.go".clone(), "package lib\n".clone()))
+    files.push(("README.md".clone(), "not code".clone()))
+    let g = sched_build_graph(stree(files))
+    let edges = edge_pairs(g.clone())
+    assert edges == [
+        "cmd/main.go->lib/f.go".clone(),
+        "py/pkg/m.py->py/pkg/n.py".clone(),
+        "src/a.rs->src/b/mod.rs".clone(),
+        "src/b/mod.rs->src/a.rs".clone(),
+        "src/lib.rs->src/a.rs".clone(),
+        "src/lib.rs->src/b/mod.rs".clone(),
+        "web/x.ts->web/y.ts".clone(),
+    ]
+    // a.rs uses Thing twice (import and parameter): 1 + 2.
+    let a = sched_index(g.files, "src/a.rs".clone()) ?? 0
+    let b = sched_index(g.files, "src/b/mod.rs".clone()) ?? 0
+    let w: f64 = 0.0
+    for (x, y, ww) in g.edges.clone() {
+        if x == a && y == b { w = ww }
+    }
+    let diff = w - 3.0
+    let ad = if diff < 0.0 { -diff } else { diff }
+    assert ad < 1e-9
+}
+
+test "sched node names come from common directories" {
+    let p1: Vec<str> = Vec.new()
+    p1.push("app/billing/a.py".clone())
+    p1.push("app/billing/b.py".clone())
+    assert sched_node_name(p1) == "billing".clone()
+    let p2: Vec<str> = Vec.new()
+    p2.push("src/lib.rs".clone())
+    assert sched_node_name(p2) == "lib".clone()
+    let p3: Vec<str> = Vec.new()
+    p3.push("My Dir/x.py".clone())
+    assert sched_node_name(p3) == "my-dir".clone()
+}
+
+test "sched directories expand and unknown spans are reported" {
+    let files: Vec<(str, str)> = Vec.new()
+    files.push(("src/m002/f01.ts".clone(), "export const a = 1;\n".clone()))
+    files.push(("src/m002/f02.ts".clone(), "export const b = 2;\n".clone()))
+    files.push(("src/m0020/f01.ts".clone(), "export const c = 3;\n".clone()))
+    files.push(("src/core.ts".clone(), "export function format() {}\n".clone()))
+    let g = sched_build_graph(stree(files))
+    let task = "Edit files in `src/m002`, add `test/convert.test.ts` with `convert`, and change `format`. Also src/m002/ again."
+    let (found, unresolved) = sched_seeds_and_unresolved(task.clone(), g.clone())
+    let paths: Vec<str> = Vec.new()
+    for s in found { paths.push(sched_seed_text(s)) }
+    assert paths == [
+        "src/core.ts::format".clone(),
+        "src/m002/f01.ts".clone(),
+        "src/m002/f02.ts".clone(),
+    ]
+    assert unresolved == ["convert".clone(), "test/convert.test.ts".clone()]
+}
+
+test "sched seeds come from code spans and paths" {
+    let files: Vec<(str, str)> = Vec.new()
+    files.push(("a/x.py".clone(), "def total():\n    pass\n\n\ndef other():\n    pass\n".clone()))
+    files.push(("b/y.py".clone(), "def other():\n    pass\n".clone()))
+    let g = sched_build_graph(stree(files))
+    let task = "Change `total`, `a/x.py::other`, `other` (ambiguous), see b/y.py. And `nope`."
+    let (found, _unresolved) = sched_seeds_and_unresolved(task.clone(), g.clone())
+    let shown: Vec<str> = Vec.new()
+    for s in found { shown.push(sched_seed_text(s)) }
+    assert shown == ["a/x.py::other".clone(), "a/x.py::total".clone(), "b/y.py".clone()]
+}
+
+test "sched louvain and refine keep communities connected and deterministic" {
+    let e: Vec<(u64, u64, f64)> = Vec.new()
+    e.push((0, 1, 5.0))
+    e.push((1, 2, 5.0))
+    e.push((0, 2, 5.0))
+    e.push((3, 4, 5.0))
+    e.push((4, 5, 5.0))
+    e.push((3, 5, 5.0))
+    e.push((2, 3, 1.0))
+    let c = sched_refine(6, e.clone(), sched_louvain(6, e.clone()))
+    assert c[0] == c[1] && c[1] == c[2]
+    assert c[3] == c[4] && c[4] == c[5]
+    assert c[0] != c[3]
+    let c2 = sched_refine(6, e.clone(), sched_louvain(6, e.clone()))
+    let i: u64 = 0
+    while i < 6 {
+        assert c[i] == c2[i]
+        i += 1
+    }
+    let empty: Vec<(u64, u64, f64)> = Vec.new()
+    let c3 = sched_refine(3, empty.clone(), [0, 0, 0])
+    assert c3 == [0, 1, 2]
+    assert sched_louvain(2, empty.clone()) == [0, 1]
+}
