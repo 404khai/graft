@@ -1,0 +1,82 @@
+namespace bloodgraft
+
+fn tmp_dir(tag: str) -> str needs { std.sys.Random, std.sys.Fs } {
+    let id = random_id() ?? "test".clone()
+    let p = "/tmp/bg-int-${tag}-${id}"
+    std.sys.Fs.make_dir_all(p.clone()) catch { _ => () }
+    p
+}
+
+test "merges lines and reports conflicts with the Rust reason" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = tmp_dir("merge".clone())
+        let clean = merge_file("f.txt", .Some(std.bytes.of_str("1\n2\n3\n")), .Some(std.bytes.of_str("ONE\n2\n3\n")), .Some(std.bytes.of_str("1\n2\nTHREE\n")), dir.clone(), .None)
+        assert clean.kind == "clean"
+        assert clean.method == "line"
+        let conf = merge_file("f.txt", .Some(std.bytes.of_str("1\n")), .Some(std.bytes.of_str("2\n")), .Some(std.bytes.of_str("3\n")), dir.clone(), .None)
+        assert conf.kind == "conflict"
+        assert conf.reason == "conflicts a line merge could not resolve"
+        let taken = merge_file("f.txt", .Some(std.bytes.of_str("a\n")), .Some(std.bytes.of_str("a\n")), .Some(std.bytes.of_str("b\n")), dir.clone(), .None)
+        assert taken.kind == "clean"
+        assert taken.method == "taken"
+        let kept = merge_file("f.txt", .Some(std.bytes.of_str("a\n")), .Some(std.bytes.of_str("changed\n")), .None, dir.clone(), .None)
+        assert kept.kind == "kept"
+        assert kept.side == "graft"
+        std.sys.Fs.remove_tree(dir) catch { _ => () }
+    }
+}
+
+test "lost target changes follows the Rust rule" {
+    assert !lost_target_changes(.Some(std.bytes.of_str("a\n")), .Some(std.bytes.of_str("a\n")), .Some(std.bytes.of_str("b\n")))
+    assert lost_target_changes(.Some(std.bytes.of_str("a\n")), .Some(std.bytes.of_str("a\nb\n")), .Some(std.bytes.of_str("a\nc\n")))
+    assert lost_target_changes(.Some(std.bytes.of_str("a\nb\n")), .Some(std.bytes.of_str("a\n")), .Some(std.bytes.of_str("a\nb\n")))
+    assert !lost_target_changes(.Some(std.bytes.of_str("a\n")), .Some(std.bytes.of_str("a\nb\n")), .Some(std.bytes.of_str("a\nb\nc\n")))
+    assert lost_target_changes(.Some(std.bytes.of_str("a\n")), .None, .Some(std.bytes.of_str("a\n")))
+}
+
+test "parses the integrate table" {
+    let s = parse_integrate_toml("[integrate]\ntest = \"cargo test -q\"\nbranch = \"land\"\nmode = \"branch\"\ntimeout_secs = 30\n")
+    match s {
+        .Ok(spec) => {
+            assert spec.test_cmd is .Some(_)
+            assert spec.branch is .Some(_)
+            assert spec.mode == "branch"
+            assert spec.timeout_secs == 30
+        },
+        .Err(e) => { dbg(e); assert false },
+    }
+    let bad = parse_integrate_toml("[integrate]\nmode = \"push\"\npr = true\n")
+    assert bad.is_ok()
+    let bad2 = parse_integrate_toml("[integrate]\nmode = \"nope\"\n")
+    assert bad2.is_err()
+    let bad3 = parse_integrate_toml("[integrate]\npr = true\n")
+    assert bad3.is_err()
+}
+
+test "queue rows round-trip" {
+    provide { std.sys.Host } {
+        let path = "/tmp/bg-int-queue-${std.os.current_pid()}.db"
+        if exists(path.clone()) { std.sys.Fs.remove(path.clone()) catch { _ => () } }
+        let db = match open_db(path.clone()) { .Ok(d) => d, .Err(e) => { dbg(e); return } }
+        match migrate(mut db) { .Ok(_) => (), .Err(e) => dbg(e) }
+        let gid = "0123456789abcdef0123456789abcdef"
+        let _ins = exec_params(mut db, "INSERT INTO grafts (graft_id, name, base_commit, state, created_at, updated_at) VALUES (?1, ?2, ?3, 'live', 0, 0)", [bsqlite.OwnedVal.text(gid.clone()), bsqlite.OwnedVal.text("a".clone()), bsqlite.OwnedVal.text("0123456789012345678901234567890123456789".clone())])
+        let id = enqueue_integration(mut db, gid.clone(), "a".clone(), "main".clone(), .None, false).ok() ?? 0
+        assert id > 0
+        let next = next_queued_integration(mut db).ok() ?? .None
+        match next {
+            .Some(i) => {
+                assert i.state == "queued"
+                assert i.graft_name == "a"
+            },
+            .None => assert false,
+        }
+        let _si = set_integration_state(mut db, id, "landed".clone(), "ok".clone(), .Some("0123456789012345678901234567890123456789".clone()))
+        let ll = last_landed_integration(mut db, gid.clone()).ok() ?? .None
+        assert ll is .Some(_)
+        let all = queue_all_integrations(mut db).ok() ?? Vec.new()
+        assert all.len() == 1
+        db.close()
+        if exists(path.clone()) { std.sys.Fs.remove(path.clone()) catch { _ => () } }
+    }
+}

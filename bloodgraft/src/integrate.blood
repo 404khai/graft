@@ -1,0 +1,2961 @@
+namespace bloodgraft
+
+pub fn va2(a: str, b: str) -> Vec<str> { let v = Vec.new(); v.push(a.clone()); v.push(b.clone()); v }
+pub fn va3(a: str, b: str, c: str) -> Vec<str> { let v = Vec.new(); v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v }
+pub fn va4(a: str, b: str, c: str, d: str) -> Vec<str> { let v = Vec.new(); v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v.push(d.clone()); v }
+pub fn va5(a: str, b: str, c: str, d: str, e: str) -> Vec<str> { let v = Vec.new(); v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v.push(d.clone()); v.push(e.clone()); v }
+pub fn va6(a: str, b: str, c: str, d: str, e: str, f: str) -> Vec<str> { let v = Vec.new(); v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v.push(d.clone()); v.push(e.clone()); v.push(f.clone()); v }
+pub fn va7(a: str, b: str, c: str, d: str, e: str, f: str, g: str) -> Vec<str> { let v = Vec.new(); v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v.push(d.clone()); v.push(e.clone()); v.push(f.clone()); v.push(g.clone()); v }
+pub fn va8(a: str, b: str, c: str, d: str, e: str, f: str, g: str, h: str) -> Vec<str> { let v = Vec.new(); v.push(a.clone()); v.push(b.clone()); v.push(c.clone()); v.push(d.clone()); v.push(e.clone()); v.push(f.clone()); v.push(g.clone()); v.push(h.clone()); v }
+
+// Integrate, queue, rebase and land for bloodgraft (ADR 0017, 0058, 0063, 0080).
+
+pub struct RunOut {
+    pub ok: bool,
+    pub code: i32,
+    pub stdout: str,
+    pub stderr: str,
+    pub timed_out: bool,
+}
+
+pub struct CmdResult {
+    pub ran: bool,
+    pub out: RunOut,
+}
+
+pub fn run_bytes_cmd(cmd: std.sys.Command, limit: u64) -> RunOut needs { std.sys.Process } {
+    let result = try { std.sys.run_bytes(cmd, limit)? } catch { _ => return RunOut { ok: false, code: -1, stdout: "", stderr: "cannot run command", timed_out: false } }
+    let code = match result.status {
+        .Code { code } => code.to_i32(),
+        .Signal { number } => 128 + number.to_i32(),
+        .Unknown => -1,
+    }
+    let out_text = std.text.from_utf8_slice(result.stdout.view_of()) ?? ""
+    let err_text = std.text.from_utf8_slice(result.stderr.view_of()) ?? ""
+    RunOut { ok: code == 0, code: code, stdout: out_text, stderr: err_text, timed_out: result.timed_out }
+}
+
+pub fn git_cmd(dir: str, argv: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "-C")
+    std.sys.arg(mut cmd, dir)
+    for a in argv {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    cmd
+}
+
+pub fn git_out(dir: str, argv: Vec<str>) -> RunOut needs { std.sys.Process } {
+    let cmd = git_cmd(dir, argv)
+    run_bytes_cmd(cmd, 64 * 1024 * 1024)
+}
+
+pub fn git_ok_text(dir: str, argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let r = git_out(dir, argv)
+    if !r.ok { return .None }
+    .Some(r.stdout.trim().clone())
+}
+
+fn trim_nl(s: str) -> str {
+    s.trim().clone()
+}
+
+// ---- config [integrate] ----
+
+pub struct IntegrateSpec {
+    pub test_cmd: Option<str>,
+    pub resolver: Option<str>,
+    pub timeout_secs: u64,
+    pub shell: Option<str>,
+    pub mode: str,
+    pub branch: Option<str>,
+    pub remote: str,
+    pub pr: bool,
+    pub sidecars: str,
+}
+
+pub fn default_integrate_spec() -> IntegrateSpec {
+    IntegrateSpec {
+        test_cmd: .None,
+        resolver: .None,
+        timeout_secs: 600,
+        shell: .None,
+        mode: "commit".clone(),
+        branch: .None,
+        remote: "origin".clone(),
+        pr: false,
+        sidecars: "drop".clone(),
+    }
+}
+
+fn cfg_str_fallback(v: toml.Value, table: str, key: str) -> Option<str> {
+    if v.get_table(table) is .Some(t) {
+        if t.get_str(key) is .Some(s) { return .Some(s.clone()) }
+    }
+    .None
+}
+
+pub fn parse_integrate_toml(text: str) -> Result<IntegrateSpec, str> {
+    if text.trim().is_empty() { return .Ok(default_integrate_spec()) }
+    let v = toml.parse(text) catch { _ => return .Err("invalid graft.toml") }
+    let spec = default_integrate_spec()
+    if cfg_str_fallback(v.clone(), "shell", "program") is .Some(prog) {
+        let p = prog.trim()
+        if !p.is_empty() && !p.starts_with("-") && find_sub(p.clone(), " ").is_none() { spec.shell = .Some(p.clone()) }
+    }
+    if v.get_table("shell") is .Some(sh) {
+        if sh.get_str("program") is .Some(p) {
+            let prog = p.trim()
+            if prog.is_empty() || prog.starts_with("-") {
+                return .Err("[shell] program is not a program name")
+            }
+            if find_sub(prog.clone(), " ").is_some() {
+                return .Err("[shell] program must be one program name or path, with no arguments")
+            }
+            spec.shell = .Some(prog.clone())
+        }
+    }
+    if v.get_table("integrate") is .None { return .Ok(spec) }
+    let t = v.get_table("integrate") ?? return .Ok(spec)
+    if t.get_str("test") is .Some(s) {
+        let cmd = s.trim()
+        if cmd.is_empty() { return .Err("integrate test command must not be empty") }
+        spec.test_cmd = .Some(cmd.clone())
+    }
+    if t.get_str("resolver") is .Some(s) {
+        let cmd = s.trim()
+        if cmd.is_empty() { return .Err("integrate resolver command must not be empty") }
+        spec.resolver = .Some(cmd.clone())
+    }
+    if t.get_str("shell") is .Some(s) {
+        let p = s.trim()
+        if p.is_empty() || p.starts_with("-") {
+            return .Err("integrate shell is not a program name")
+        }
+        if find_sub(p.clone(), " ").is_some() {
+            return .Err("integrate shell must be one program name or path, with no arguments")
+        }
+        spec.shell = .Some(p.clone())
+    }
+    if t.get_int("timeout_secs") is .Some(n) {
+        if n <= 0 { return .Err("integrate timeout_secs must be at least 1") }
+        spec.timeout_secs = n.to_u64()
+    }
+    if t.get_str("mode") is .Some(m) {
+        let mode = m.trim()
+        if mode == "commit" || mode == "branch" || mode == "push" {
+            spec.mode = mode.clone()
+        } else {
+            return .Err("integrate mode must be \"commit\", \"branch\" or \"push\"")
+        }
+    }
+    if t.get_str("branch") is .Some(b) {
+        let name = b.trim()
+        if name.is_empty() || name.starts_with("-") || name.contains("..") || name.contains(" ") {
+            return .Err("integrate branch must be a plain branch name")
+        }
+        spec.branch = .Some(name.clone())
+    }
+    if t.get_str("remote") is .Some(r) {
+        let name = r.trim()
+        if name.is_empty() || name.starts_with("-") || name.contains(" ") {
+            return .Err("integrate remote must be a remote name or URL")
+        }
+        spec.remote = name.clone()
+    }
+    if t.get_bool("pr") is .Some(b) { spec.pr = b }
+    if spec.pr && spec.mode != "push" {
+        return .Err("integrate pr = true needs mode = \"push\"")
+    }
+    if t.get_str("sidecars") is .Some(s) {
+        let p = s.trim()
+        if p == "drop" { spec.sidecars = "drop".clone() }
+        else if p == "report" { spec.sidecars = "report".clone() }
+        else { return .Err("integrate sidecars must be \"drop\" or \"report\"") }
+    }
+    .Ok(spec)
+}
+
+pub fn blob_at_path(repo: Repo, commit: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let dbj = open_object_db(repo)
+    let tree = commit_tree_db(dbj, commit) ?? return .None
+    blob_at_path_in(dbj, tree, path)
+}
+
+fn blob_at_path_in(db: ObjectDb, tree_sha: str, path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let parts = path.split("/")
+    let cur = tree_sha.clone()
+    let i: u64 = 0
+    while i < parts.len() {
+        let part = parts[i].clone()
+        let obj = db_read_object(db, cur) ?? return .None
+        if obj.kind != "tree" { return .None }
+        let entries = parse_tree(obj.data.view_of())
+        let found: Option<TreeEntry> = .None
+        for e in entries {
+            if e.name == part { found = .Some(e.clone()) }
+        }
+        let ent = found ?? return .None
+        if i + 1 == parts.len() {
+            if ent.mode == "40000" || ent.mode == "040000" { return .None }
+            let blob = db_read_object(db, ent.sha.clone()) ?? return .None
+            return .Some(blob.data)
+        }
+        if !(ent.mode == "40000" || ent.mode == "040000") { return .None }
+        cur = ent.sha.clone()
+        i += 1
+    }
+    .None
+}
+
+pub fn spec_at(repo: Repo, head: str) -> IntegrateSpec needs { std.sys.Fs } {
+    let text = match blob_at_path(repo, head, "graft.toml") {
+        .Some(b) => std.text.from_utf8_slice(b.view_of()) ?? "",
+        .None => "",
+    }
+    match parse_integrate_toml(text.clone()) {
+        .Ok(s) => s,
+        .Err(_) => default_integrate_spec(),
+    }
+}
+
+// ---- target resolution ----
+
+pub struct Target {
+    pub branch: str,
+    pub source: str,
+}
+
+pub fn target_describe(source: str) -> str {
+    if source == "onto" { "--onto".clone() }
+    else if source == "integrate_branch" { "[integrate] branch in graft.toml".clone() }
+    else { "the branch Root has checked out".clone() }
+}
+
+pub fn resolve_target(root: RootInfo, onto: Option<str>) -> Result<Target, str> needs { std.sys.Fs } {
+    match onto {
+        .Some(b) => {
+            let name = strip_refs_heads(b.trim())
+            return .Ok(Target { branch: name, source: "onto".clone() })
+        },
+        .None => (),
+    }
+    let head = resolve_head(root.repo.clone()) ?? return .Err("Root has no commits")
+    let spec = spec_at(root.repo.clone(), head)
+    if spec.branch is .Some(b) {
+        return .Ok(Target { branch: b.clone(), source: "integrate_branch".clone() })
+    }
+    match current_branch(root.repo.clone()) {
+        .Some(b) => .Ok(Target { branch: b.clone(), source: "root_head".clone() }),
+        .None => .Err("Root's HEAD is detached; choose a branch with --onto".clone()),
+    }
+}
+
+fn strip_refs_heads(b: str) -> str {
+    if b.starts_with("refs/heads/") { b[11..].clone() } else { b.clone() }
+}
+
+pub fn branch_head(root: RootInfo, branch: str) -> Option<str> needs { std.sys.Fs } {
+    read_ref_raw(root.repo.clone(), "refs/heads/$branch".clone())
+}
+
+pub struct Start {
+    pub head: str,
+    pub new_branch: bool,
+}
+
+pub fn start_of(root: RootInfo, branch: str, create: bool) -> Result<Start, str> needs { std.sys.Fs } {
+    match branch_head(root.clone(), branch.clone()) {
+        .Some(h) => .Ok(Start { head: h, new_branch: false }),
+        .None => {
+            if create {
+                let h = resolve_head(root.repo.clone()) ?? return .Err("Root has no commits")
+                .Ok(Start { head: h, new_branch: true })
+            } else {
+                .Err("no branch $branch in Root: pass --create-branch to create it")
+            }
+        },
+    }
+}
+
+// ---- queue store ----
+
+pub struct Integration {
+    pub id: i64,
+    pub graft_id: str,
+    pub graft_name: str,
+    pub target: str,
+    pub message: Option<str>,
+    pub dry_run: bool,
+    pub state: str,
+    pub commit: Option<str>,
+    pub output: str,
+    pub enqueued_at: i64,
+    pub updated_at: i64,
+}
+
+const INT_COLS: str = "id, graft_id, graft_name, target, message, dry_run, state, commit_id, output, enqueued_at, updated_at"
+
+fn int_from_row(rs: bsqlite.RowSet, i: u64) -> Option<Integration> {
+    let c0 = rs.cell(i, 0) ?? return .None
+    let c1 = rs.cell(i, 1) ?? return .None
+    let c2 = rs.cell(i, 2) ?? return .None
+    let c3 = rs.cell(i, 3) ?? return .None
+    let c5 = rs.cell(i, 5) ?? return .None
+    let c6 = rs.cell(i, 6) ?? return .None
+    let c8 = rs.cell(i, 8) ?? return .None
+    let c9 = rs.cell(i, 9) ?? return .None
+    let c10 = rs.cell(i, 10) ?? return .None
+    let msg: Option<str> = match rs.cell(i, 4) {
+        .Some(v) => if v.is_null() { .None } else { .Some((v.as_str() ?? "").clone()) },
+        .None => .None,
+    }
+    let commit: Option<str> = match rs.cell(i, 7) {
+        .Some(v) => if v.is_null() { .None } else { .Some((v.as_str() ?? "").clone()) },
+        .None => .None,
+    }
+    .Some(Integration {
+        id: c0.as_i64() ?? 0,
+        graft_id: (c1.as_str() ?? "").clone(),
+        graft_name: (c2.as_str() ?? "").clone(),
+        target: (c3.as_str() ?? "").clone(),
+        message: msg,
+        dry_run: (c5.as_i64() ?? 0) != 0,
+        state: (c6.as_str() ?? "queued").clone(),
+        commit: commit,
+        output: (c8.as_str() ?? "").clone(),
+        enqueued_at: c9.as_i64() ?? 0,
+        updated_at: c10.as_i64() ?? 0,
+    })
+}
+
+pub fn enqueue_integration(mut db: bsqlite.Database, graft_id: str, name: str, target: str, message: Option<str>, dry_run: bool) -> Result<i64, str> needs { std.sys.Fs, std.sys.Clock } {
+    let now = now_ms()
+    let msg = match message {
+        .Some(m) => bsqlite.OwnedVal.text(m),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let dry: i64 = if dry_run { 1 } else { 0 }
+    let n = exec_params(mut db, "INSERT INTO integrations (graft_id, graft_name, target, message, dry_run, state, enqueued_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'queued', ?6, ?6)", [
+        bsqlite.OwnedVal.text(graft_id),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text(target),
+        msg,
+        bsqlite.OwnedVal.Int(dry),
+        bsqlite.OwnedVal.Int(now),
+    ])?
+    .Ok(n)
+}
+
+pub fn queue_all_integrations(mut db: bsqlite.Database) -> Result<Vec<Integration>, str> needs { std.sys.Fs } {
+    let rs = try { db.query("SELECT $INT_COLS FROM integrations ORDER BY id")? } catch { _ => return .Err("cannot read the queue") }
+    let out: Vec<Integration> = Vec.new()
+    for i in 0..rs.len() {
+        let x = int_from_row(rs, i) ?? continue
+        out.push(x)
+    }
+    .Ok(out)
+}
+
+pub fn next_queued_integration(mut db: bsqlite.Database) -> Result<Option<Integration>, str> needs { std.sys.Fs } {
+    let rs = try { db.query("SELECT $INT_COLS FROM integrations WHERE state = 'queued' ORDER BY id LIMIT 1")? } catch { _ => return .Err("cannot read the queue") }
+    if rs.len() == 0 { return .Ok(.None) }
+    .Ok(int_from_row(rs, 0))
+}
+
+pub fn set_integration_state(mut db: bsqlite.Database, id: i64, state: str, output: str, commit: Option<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let cm = match commit {
+        .Some(c) => bsqlite.OwnedVal.text(c),
+        .None => bsqlite.OwnedVal.Null,
+    }
+    let _n = exec_params(mut db, "UPDATE integrations SET state = ?2, output = ?3, commit_id = COALESCE(?4, commit_id), updated_at = ?5 WHERE id = ?1", [
+        bsqlite.OwnedVal.Int(id),
+        bsqlite.OwnedVal.text(state),
+        bsqlite.OwnedVal.text(output),
+        cm,
+        bsqlite.OwnedVal.Int(now_ms()),
+    ])?
+    .Ok(())
+}
+
+pub fn requeue_running(mut db: bsqlite.Database) -> Result<(), str> needs { std.sys.Fs } {
+    let _n = exec_params(mut db, "UPDATE integrations SET state = 'queued' WHERE state = 'running'", [])?
+    .Ok(())
+}
+
+pub fn last_landed_integration(mut db: bsqlite.Database, graft_id: str) -> Result<Option<Integration>, str> needs { std.sys.Fs } {
+    let rs = try { db.query_params("SELECT $INT_COLS FROM integrations WHERE graft_id = ?1 AND state = 'landed' ORDER BY id DESC LIMIT 1", [bsqlite.OwnedVal.text(graft_id)])? } catch { _ => return .Err("cannot read the queue") }
+    if rs.len() == 0 { return .Ok(.None) }
+    .Ok(int_from_row(rs, 0))
+}
+
+pub fn delete_integration(mut db: bsqlite.Database, id: i64) -> Result<(), str> needs { std.sys.Fs } {
+    let _n = exec_params(mut db, "DELETE FROM integrations WHERE id = ?1", [bsqlite.OwnedVal.Int(id)])?
+    .Ok(())
+}
+
+pub fn update_graft_base(mut db: bsqlite.Database, id: str, base: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let _n = exec_params(mut db, "UPDATE grafts SET base_commit = ?2, base_ref = NULL, updated_at = ?3 WHERE graft_id = ?1", [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(base),
+        bsqlite.OwnedVal.Int(now_ms()),
+    ])?
+    .Ok(())
+}
+
+// ---- small utilities ----
+
+pub fn pad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    let n = out.len()
+    if n >= width { return out }
+    let i = n
+    while i < width { out.push(" "); i += 1 }
+    out
+}
+
+pub fn int_json_escape(s: str) -> str {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len() + 8)
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 { out.push(92); out.push(34) }
+        else if c == 92 { out.push(92); out.push(92) }
+        else if c == 10 { out.push(92); out.push(110) }
+        else if c == 13 { out.push(92); out.push(114) }
+        else if c == 9 { out.push(92); out.push(116) }
+        else if c < 32 {
+            out.push(92); out.push(117); out.push(48); out.push(48)
+            let hex = "0123456789abcdef"
+            out.push(hex.byte((c >> 4).to_u64()))
+            out.push(hex.byte((c & 15).to_u64()))
+        } else { out.push(c) }
+    }
+    std.text.from_utf8_slice(out.view_of()) ?? ""
+}
+
+pub fn plural_word(n: u64, one: str, many: str) -> str {
+    if n == 1 { one.clone() } else { many.clone() }
+}
+
+// ---- graft diffs ----
+
+pub struct FileDiff {
+    pub path: str,
+    pub old: Option<Vec<u8>>,
+    pub new: Option<Vec<u8>>,
+    pub mode: str,
+    pub old_mode: Option<str>,
+    pub kind: str,
+    pub is_link: bool,
+    pub old_is_link: bool,
+}
+
+pub struct FsEntry {
+    pub contents: Vec<u8>,
+    pub is_link: bool,
+    pub mode: str,
+}
+
+fn git_mode_of(st_mode: u16) -> str {
+    if (st_mode & 0o111) != 0 { "100755".clone() } else { "100644".clone() }
+}
+
+pub fn read_fs_entry(path: str) -> Option<FsEntry> needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path.clone())? } catch { _ => return .None }
+    if st.kind == std.sys.FileKind.Dir { return .None }
+    if st.kind == std.sys.FileKind.Symlink {
+        let t = try { std.sys.Fs.read_link(path)? } catch { _ => return .None }
+        return .Some(FsEntry { contents: std.bytes.of_str(t), is_link: true, mode: "120000".clone() })
+    }
+    if st.kind != std.sys.FileKind.File { return .None }
+    let data = read_bytes_file(path)? 
+    .Some(FsEntry { contents: data, is_link: false, mode: git_mode_of(st.mode) })
+}
+
+fn opt_bytes_eq(a: Option<Vec<u8>>, b: Option<Vec<u8>>) -> bool {
+    match a {
+        .None => match b { .None => true, .Some(_) => false },
+        .Some(x) => match b {
+            .None => false,
+            .Some(y) => {
+                if x.len() != y.len() { return false }
+                for i in 0..x.len() {
+                    if x.byte(i) != y.byte(i) { return false }
+                }
+                true
+            },
+        },
+    }
+}
+
+fn opt_bytes_opt(a: Option<Vec<u8>>) -> Option<Vec<u8>> {
+    match a {
+        .Some(v) => .Some(v.clone()),
+        .None => .None,
+    }
+}
+
+pub fn diff_for_graft(root: RootInfo, record: GraftRecord) -> Vec<FileDiff> needs { std.sys.Fs, std.sys.Process } {
+    let wd = graft_dir_static(root.clone(), record.clone())
+    let origs = original_commits(wd.clone(), record.base_commit.clone())
+    if origs.len() == 0 {
+        let r = git_out(wd.clone(), va6("status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--"))
+        if r.ok {
+            let paths: Vec<str> = Vec.new()
+            for rec in r.stdout.split("\u{0}") {
+                if rec.len() > 3 { paths.push(rec[3..].clone()) }
+            }
+            paths.sort()
+            if paths.len() == 0 { return Vec.new() }
+            return diffs_for_paths(root, wd, record.base_commit.clone(), paths)
+        }
+    }
+    diff_worktree_against(root, wd, record.base_commit.clone())
+}
+
+fn diffs_for_paths(root: RootInfo, wd: str, base_commit: str, paths: Vec<str>) -> Vec<FileDiff> needs { std.sys.Fs } {
+    let dbj = open_object_db(root.repo.clone())
+    let base_tree = commit_tree_db(dbj, base_commit.clone()) ?? ""
+    let base_files = flatten_tree_db(dbj, base_tree)
+    let base_map: Map<str, TreeFile> = Map.new()
+    for f in base_files { base_map.insert(f.path.clone(), f.clone()) }
+    let out: Vec<FileDiff> = Vec.new()
+    for p in paths {
+        let base = base_map.lookup(p.clone())
+        let cur = read_fs_entry(path_join(wd.clone(), p.clone()))
+        let old_mode_s: Option<str> = match base.clone() { .Some(bf) => .Some(bf.mode.clone()), .None => .None }
+        let old_is_link = match old_mode_s.clone() { .Some(m) => m == "120000", .None => false }
+        let cur_mode: Option<str> = match cur.clone() { .Some(cf) => .Some(cf.mode.clone()), .None => .None }
+        let is_link = match cur_mode.clone() { .Some(m) => m == "120000", .None => old_is_link }
+        let same = match (base.clone(), cur.clone()) {
+            (.Some(bf), .Some(cf)) => {
+                let base_sha = bf.sha.clone()
+                let cur_sha = blob_sha_of_bytes(cf.contents.view_of())
+                base_sha == cur_sha && bf.mode == cf.mode
+            },
+            (.None, .None) => true,
+            _ => false,
+        }
+        if same { continue }
+        let old_bytes: Option<Vec<u8>> = match base.clone() {
+            .Some(bf) => match db_read_object(dbj, bf.sha.clone()) { .Some(o) => .Some(o.data.clone()), .None => .None },
+            .None => .None,
+        }
+        let new_bytes: Option<Vec<u8>> = match cur.clone() { .Some(cf) => .Some(cf.contents.clone()), .None => .None }
+        let kind = match (base.clone(), cur.clone()) {
+            (.None, .Some(_)) => "A".clone(),
+            (.Some(_), .None) => "D".clone(),
+            _ => "M".clone(),
+        }
+        let mode = match cur_mode.clone() { .Some(m) => m.clone(), .None => match old_mode_s.clone() { .Some(m) => m.clone(), .None => "100644".clone() } }
+        out.push(FileDiff { path: p.clone(), old: old_bytes, new: new_bytes, mode: mode, old_mode: old_mode_s, kind: kind, is_link: is_link, old_is_link: old_is_link })
+    }
+    out
+}
+
+pub fn diff_worktree_against(root: RootInfo, wd: str, base_commit: str) -> Vec<FileDiff> needs { std.sys.Fs } {
+    let dbj = open_object_db(root.repo.clone())
+    let base_tree = commit_tree_db(dbj, base_commit.clone()) ?? ""
+    let base_files = flatten_tree_db(dbj, base_tree)
+    let base_map: Map<str, TreeFile> = Map.new()
+    for f in base_files { base_map.insert(f.path.clone(), f.clone()) }
+    let work_files = walk_worktree(wd.clone())
+    let cur_map: Map<str, FsEntry> = Map.new()
+    for w in work_files {
+        match read_fs_entry(path_join(wd.clone(), w.path.clone())) {
+            .Some(e) => cur_map.insert(w.path.clone(), e),
+            .None => (),
+        }
+    }
+    let paths: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    let wk = cur_map.keys()
+    for p in wk {
+        seen.insert(p.clone())
+        paths.push(p.clone())
+    }
+    let bk = base_map.keys()
+    for p in bk {
+        if !seen.contains(p.clone()) { paths.push(p.clone()) }
+    }
+    paths.sort()
+    let out: Vec<FileDiff> = Vec.new()
+    for p in paths {
+        let base = base_map.lookup(p.clone())
+        let cur = cur_map.lookup(p.clone())
+        let old_mode_s: Option<str> = match base.clone() {
+            .Some(bf) => .Some(bf.mode.clone()),
+            .None => .None,
+        }
+        let old_is_link = match old_mode_s.clone() {
+            .Some(m) => m == "120000",
+            .None => false,
+        }
+        let cur_mode: Option<str> = match cur.clone() {
+            .Some(cf) => .Some(cf.mode.clone()),
+            .None => .None,
+        }
+        let is_link = match cur_mode.clone() {
+            .Some(m) => m == "120000",
+            .None => old_is_link,
+        }
+        let same = match (base.clone(), cur.clone()) {
+            (.Some(bf), .Some(cf)) => {
+                let base_sha = bf.sha.clone()
+                let cur_sha = blob_sha_of_bytes(cf.contents.view_of())
+                base_sha == cur_sha && bf.mode == cf.mode
+            },
+            (.None, .None) => true,
+            _ => false,
+        }
+        if same { continue }
+        let old_bytes: Option<Vec<u8>> = match base.clone() {
+            .Some(bf) => match db_read_object(dbj, bf.sha.clone()) {
+                .Some(o) => .Some(o.data.clone()),
+                .None => .None,
+            },
+            .None => .None,
+        }
+        let new_bytes: Option<Vec<u8>> = match cur.clone() {
+            .Some(cf) => .Some(cf.contents.clone()),
+            .None => .None,
+        }
+        let kind = match (base.clone(), cur.clone()) {
+            (.None, .Some(_)) => "A".clone(),
+            (.Some(_), .None) => "D".clone(),
+            _ => "M".clone(),
+        }
+        let mode = match cur_mode.clone() {
+            .Some(m) => m.clone(),
+            .None => match old_mode_s.clone() { .Some(m) => m.clone(), .None => "100644".clone() },
+        }
+        out.push(FileDiff {
+            path: p.clone(),
+            old: old_bytes,
+            new: new_bytes,
+            mode: mode,
+            old_mode: old_mode_s,
+            kind: kind,
+            is_link: is_link,
+            old_is_link: old_is_link,
+        })
+    }
+    out
+}
+
+pub fn diff_between_commits(root: RootInfo, parent: str, commit: str) -> Vec<FileDiff> needs { std.sys.Fs } {
+    let dbj = open_object_db(root.repo.clone())
+    let ptree = commit_tree_db(dbj, parent) ?? ""
+    let ctree = commit_tree_db(dbj, commit) ?? ""
+    let pfiles = flatten_tree_db(dbj, ptree)
+    let cfiles = flatten_tree_db(dbj, ctree)
+    let pmap: Map<str, TreeFile> = Map.new()
+    for f in pfiles { pmap.insert(f.path.clone(), f.clone()) }
+    let cmap: Map<str, TreeFile> = Map.new()
+    for f in cfiles { cmap.insert(f.path.clone(), f.clone()) }
+    let paths: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    for p in cmap.keys() { seen.insert(p.clone()); paths.push(p.clone()) }
+    for p in pmap.keys() { if !seen.contains(p.clone()) { paths.push(p.clone()) } }
+    paths.sort()
+    let out: Vec<FileDiff> = Vec.new()
+    for p in paths {
+        let pf = pmap.lookup(p.clone())
+        let cf = cmap.lookup(p.clone())
+        let same = match (pf.clone(), cf.clone()) {
+            (.Some(a), .Some(b)) => a.sha == b.sha && a.mode == b.mode,
+            (.None, .None) => true,
+            _ => false,
+        }
+        if same { continue }
+        let old_mode_s: Option<str> = match pf.clone() {
+            .Some(f) => .Some(f.mode.clone()),
+            .None => .None,
+        }
+        let new_mode_s: Option<str> = match cf.clone() {
+            .Some(f) => .Some(f.mode.clone()),
+            .None => .None,
+        }
+        let old_is_link = match old_mode_s.clone() { .Some(m) => m == "120000", .None => false }
+        let is_link = match new_mode_s.clone() { .Some(m) => m == "120000", .None => old_is_link }
+        let old_bytes: Option<Vec<u8>> = match pf.clone() {
+            .Some(f) => match db_read_object(dbj, f.sha.clone()) { .Some(o) => .Some(o.data.clone()), .None => .None },
+            .None => .None,
+        }
+        let new_bytes: Option<Vec<u8>> = match cf.clone() {
+            .Some(f) => match db_read_object(dbj, f.sha.clone()) { .Some(o) => .Some(o.data.clone()), .None => .None },
+            .None => .None,
+        }
+        let kind = match (pf.clone(), cf.clone()) {
+            (.None, .Some(_)) => "A".clone(),
+            (.Some(_), .None) => "D".clone(),
+            _ => "M".clone(),
+        }
+        let mode = match new_mode_s.clone() {
+            .Some(m) => m.clone(),
+            .None => match old_mode_s.clone() { .Some(m) => m.clone(), .None => "100644".clone() },
+        }
+        out.push(FileDiff {
+            path: p.clone(),
+            old: old_bytes,
+            new: new_bytes,
+            mode: mode,
+            old_mode: old_mode_s,
+            kind: kind,
+            is_link: is_link,
+            old_is_link: old_is_link,
+        })
+    }
+    out
+}
+
+// ---- merge engine ----
+
+pub struct MergedResult {
+    pub kind: str,
+    pub contents: Option<Vec<u8>>,
+    pub method: str,
+    pub side: str,
+    pub reason: str,
+}
+
+pub struct Applied {
+    pub structural: Vec<str>,
+    pub conflicts: Vec<(str, str)>,
+    pub kept: Vec<(str, str)>,
+    pub mergiraf_untried: bool,
+}
+
+fn find_on_path(name: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path = std.sys.Env.var("PATH") ?? ""
+    for d in path.split(":") {
+        if d.is_empty() { continue }
+        let p = path_join(d.clone(), name.clone())
+        if exists(p.clone()) { return .Some(p) }
+    }
+    .None
+}
+
+pub fn detect_mergiraf() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    match std.sys.Env.var("GRAFT_MERGIRAF") {
+        .Some(v) => if !v.is_empty() { return .Some(v.clone()) },
+        .None => (),
+    }
+    find_on_path("mergiraf".clone())
+}
+
+fn ext_of_path(path: str) -> str {
+    let base = match rfind_sub(path.clone(), "/") {
+        .Some(i) => path[i + 1..].clone(),
+        .None => path.clone(),
+    }
+    match rfind_sub(base.clone(), ".") {
+        .Some(i) => base[i..].clone(),
+        .None => "".clone(),
+    }
+}
+
+fn make_bytes(data: Option<Vec<u8>>) -> Vec<u8> {
+    match data {
+        .Some(v) => v.clone(),
+        .None => Vec.new(),
+    }
+}
+
+pub fn merge_file(path: str, base: Option<Vec<u8>>, ours: Option<Vec<u8>>, theirs: Option<Vec<u8>>, scratch: str, mergiraf: Option<str>) -> MergedResult needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    if opt_bytes_eq(ours.clone(), theirs.clone()) || opt_bytes_eq(theirs.clone(), base.clone()) {
+        return MergedResult { kind: "clean".clone(), contents: opt_bytes_opt(ours), method: "taken".clone(), side: "".clone(), reason: "".clone() }
+    }
+    if opt_bytes_eq(ours.clone(), base.clone()) {
+        return MergedResult { kind: "clean".clone(), contents: opt_bytes_opt(theirs), method: "taken".clone(), side: "".clone(), reason: "".clone() }
+    }
+    // Delete/modify: the change wins (ADR 0054).
+    if ours is .Some(o) && theirs is .None {
+        return MergedResult { kind: "kept".clone(), contents: .Some(o.clone()), method: "".clone(), side: "graft".clone(), reason: "".clone() }
+    }
+    if ours is .None && theirs is .Some(t) {
+        return MergedResult { kind: "kept".clone(), contents: .Some(t.clone()), method: "".clone(), side: "root".clone(), reason: "".clone() }
+    }
+    let our_b = make_bytes(ours.clone())
+    let base_b = make_bytes(base.clone())
+    let their_b = make_bytes(theirs.clone())
+    let dir = path_join(scratch.clone(), ".graft-merge".clone())
+    std.sys.Fs.make_dir_all(dir.clone()) catch { _ => () }
+    let ext = ext_of_path(path.clone())
+    let f_ours = path_join(dir.clone(), "ours$ext".clone())
+    let f_base = path_join(dir.clone(), "base$ext".clone())
+    let f_theirs = path_join(dir.clone(), "theirs$ext".clone())
+    let _1 = write_bytes(f_ours.clone(), our_b.clone(), 420)
+    let _2 = write_bytes(f_base.clone(), base_b.clone(), 420)
+    let _3 = write_bytes(f_theirs.clone(), their_b.clone(), 420)
+    let cmd = std.sys.command("git")
+    std.sys.arg(mut cmd, "merge-file")
+    std.sys.arg(mut cmd, "-p")
+    std.sys.arg(mut cmd, "-L")
+    std.sys.arg(mut cmd, "Root")
+    std.sys.arg(mut cmd, "-L")
+    std.sys.arg(mut cmd, "base")
+    std.sys.arg(mut cmd, "-L")
+    std.sys.arg(mut cmd, "graft")
+    std.sys.arg(mut cmd, f_ours)
+    std.sys.arg(mut cmd, f_base.clone())
+    std.sys.arg(mut cmd, f_theirs.clone())
+    let r = try { std.sys.run_bytes(cmd, 256 * 1024 * 1024)? } catch { _ => {
+        std.sys.Fs.remove_tree(dir.clone()) catch { _ => () }
+        return MergedResult { kind: "conflict".clone(), contents: .None, method: "".clone(), side: "".clone(), reason: "git merge-file failed".clone() }
+    } }
+    let code = match r.status {
+        .Code { code } => code.to_i32(),
+        _ => -1,
+    }
+    if code == 0 {
+        std.sys.Fs.remove_tree(dir.clone()) catch { _ => () }
+        let out_vec: Vec<u8> = bytes_to_vec(r.stdout.view_of())
+        return MergedResult { kind: "clean".clone(), contents: .Some(out_vec), method: "line".clone(), side: "".clone(), reason: "".clone() }
+    }
+    if code < 0 {
+        std.sys.Fs.remove_tree(dir.clone()) catch { _ => () }
+        let msg = std.text.from_utf8_slice(r.stderr.view_of()) ?? ""
+        return MergedResult { kind: "conflict".clone(), contents: .None, method: "".clone(), side: "".clone(), reason: msg.trim().clone() }
+    }
+    let markers: Vec<u8> = bytes_to_vec(r.stdout.view_of())
+    if mergiraf is .Some(m) {
+        let merged_path = path_join(dir.clone(), "merged$ext".clone())
+        let cmd2 = std.sys.command(m.clone())
+        std.sys.arg(mut cmd2, "merge")
+        std.sys.arg(mut cmd2, f_base.clone())
+        std.sys.arg(mut cmd2, f_ours.clone())
+        std.sys.arg(mut cmd2, f_theirs.clone())
+        std.sys.arg(mut cmd2, "-o")
+        std.sys.arg(mut cmd2, merged_path.clone())
+        let r2 = try { std.sys.run_bytes(cmd2, 256 * 1024 * 1024)? } catch { _ => {
+            std.sys.Fs.remove_tree(dir.clone()) catch { _ => () }
+            return MergedResult { kind: "conflict".clone(), contents: .Some(markers.clone()), method: "".clone(), side: "".clone(), reason: "conflicts neither a line merge nor Mergiraf resolved".clone() }
+        } }
+        let ok2 = match r2.status { .Code { code } => code == 0, _ => false }
+        if ok2 {
+            let data = read_bytes_file(merged_path.clone()) ?? Vec.new()
+            std.sys.Fs.remove_tree(dir.clone()) catch { _ => () }
+            return MergedResult { kind: "clean".clone(), contents: .Some(data), method: "structural".clone(), side: "".clone(), reason: "".clone() }
+        }
+        std.sys.Fs.remove_tree(dir.clone()) catch { _ => () }
+        return MergedResult { kind: "conflict".clone(), contents: .Some(markers.clone()), method: "".clone(), side: "".clone(), reason: "conflicts neither a line merge nor Mergiraf resolved".clone() }
+    }
+    std.sys.Fs.remove_tree(dir.clone()) catch { _ => () }
+    MergedResult { kind: "conflict".clone(), contents: .Some(markers.clone()), method: "".clone(), side: "".clone(), reason: "conflicts a line merge could not resolve".clone() }
+}
+
+fn mode_u32(mode: str) -> u32 {
+    if mode == "100755" { 493 } else { 420 }
+}
+
+fn write_fs_entry(path: str, contents: Option<Vec<u8>>, is_link: bool, mode: str) needs { std.sys.Fs, std.os.Libc } {
+    let parent = std.path.parent(path.clone()) ?? ""
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent.clone()) catch { _ => () } }
+    if path_exists_nofollow(path.clone()) {
+        let st = try { std.sys.Fs.lstat(path.clone())? } catch { _ => return () }
+        if st.kind == std.sys.FileKind.Dir { return () }
+        std.sys.Fs.remove(path.clone()) catch { _ => () }
+    }
+    match contents {
+        .None => (),
+        .Some(c) => {
+            if is_link {
+                let t = std.text.from_utf8_slice(c.view_of()) ?? ""
+                std.os.symlink(t, path.clone()) catch { _ => () }
+            } else {
+                let _w = write_bytes(path.clone(), c, mode_u32(mode))
+            }
+        },
+    }
+}
+
+pub fn new_applied() -> Applied {
+    Applied { structural: Vec.new(), conflicts: Vec.new(), kept: Vec.new(), mergiraf_untried: false }
+}
+
+pub fn apply_diffs(dir: str, diffs: Vec<FileDiff>, scratch: str, mergiraf: Option<str>) -> Applied needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let applied = new_applied()
+    for d in diffs {
+        let target = path_join(dir.clone(), d.path.clone())
+        let cur = read_fs_entry(target.clone())
+        let ours: Option<Vec<u8>> = match cur.clone() { .Some(c) => .Some(c.contents.clone()), .None => .None }
+        let ours_link = match cur.clone() { .Some(c) => c.is_link, .None => false }
+        let theirs_link = d.is_link
+        if ours_link || theirs_link {
+            if opt_bytes_eq(ours.clone(), d.new.clone()) && ours_link == theirs_link {
+                continue
+            }
+            if opt_bytes_eq(ours.clone(), d.old.clone()) && ours_link == d.old_is_link {
+                write_fs_entry(target.clone(), d.new.clone(), theirs_link, d.mode.clone())
+                continue
+            }
+            applied.conflicts.push((d.path.clone(), "a symlink changed in both Root and the graft".clone()))
+            continue
+        }
+        let res = merge_file(d.path.clone(), d.old.clone(), ours.clone(), d.new.clone(), scratch.clone(), mergiraf.clone())
+        if res.kind == "clean" {
+            if res.method == "structural" { applied.structural.push(d.path.clone()) }
+            write_fs_entry(target.clone(), res.contents, false, d.mode.clone())
+        } else if res.kind == "kept" {
+            applied.kept.push((d.path.clone(), res.side.clone()))
+            write_fs_entry(target.clone(), res.contents, false, d.mode.clone())
+        } else {
+            applied.conflicts.push((d.path.clone(), res.reason.clone()))
+            match mergiraf { .None => { applied.mergiraf_untried = true }, .Some(_) => () }
+            match res.contents {
+                .Some(m) => write_fs_entry(target.clone(), .Some(m), false, d.mode.clone()),
+                .None => (),
+            }
+        }
+    }
+    applied
+}
+
+pub fn log_applied(applied: Applied, log_in: str) -> str {
+    let log = log_in.clone()
+    if applied.structural.len() > 0 {
+        log.push("structural merge (Mergiraf): ")
+        let first = true
+        for p in applied.structural {
+            if !first { log.push(", ") }
+            log.push(p.clone())
+            first = false
+        }
+        log.push("\n")
+    }
+    if applied.kept.len() == 0 { return log }
+    for k in applied.kept {
+        let p = k.0
+        let side = k.1.clone()
+        let desc = if side == "graft" { "deleted in the graft, changed in Root" } else { "deleted in Root, changed in the graft" }
+        let outcome = if side == "graft" { "the graft's deletion did not land" } else { "the file lands again" }
+        log.push("kept $p: $desc; $outcome\n")
+    }
+    log.push("note: a change wins over a deletion; to remove a file another thread changed, delete it in a graft based on the newer target\n")
+    log
+}
+
+pub fn conflicting_paths(applied: Applied) -> str {
+    let out = ""
+    for c in applied.conflicts {
+        out.push("  ${c.0}: ${c.1}\n")
+    }
+    out
+}
+
+// ---- landing bay (ADR 0063) ----
+
+pub const BAY_NAME: str = "landing-bay"
+
+pub struct BayState {
+    pub head: Option<str>,
+    pub leftover: bool,
+    pub dirty: bool,
+}
+
+pub fn bay_path(root: RootInfo) -> str {
+    path_join(path_join(root.dir.clone(), "integrate".clone()), BAY_NAME.clone())
+}
+
+pub fn read_bay_state(bay: str) -> BayState needs { std.sys.Fs } {
+    let path = path_join(path_join(bay.clone(), ".git".clone()), "GRAFT_BAY".clone())
+    let text = read_text_file(path.clone())
+    match text {
+        .None => BayState { head: .None, leftover: false, dirty: true },
+        .Some(t) => {
+            let lines = t.lines()
+            let head_s: Option<str> = if lines.len() > 0 {
+                let h = lines[0].trim()
+                if h.is_empty() { .None } else { .Some(h.clone()) }
+            } else { .None }
+            let st = if lines.len() > 1 { lines[1].trim().clone() } else { "dirty".clone() }
+            BayState { head: head_s, leftover: st == "leftover", dirty: st != "clean" && st != "leftover" }
+        },
+    }
+}
+
+pub fn save_bay_state(bay: str, head: str, leftover: bool, dirty: bool) needs { std.sys.Fs, std.os.Libc } {
+    let path = path_join(path_join(bay.clone(), ".git".clone()), "GRAFT_BAY".clone())
+    let state = if dirty { "dirty".clone() } else if leftover { "leftover".clone() } else { "clean".clone() }
+    let _w = write_bytes(path, std.bytes.of_str("$head\n$state\n"), 420)
+}
+
+fn bay_clean_leftovers(bay: str) needs { std.sys.Process } {
+    let _r = git_out(bay.clone(), ["clean".clone(), "-xffdq".clone()])
+}
+
+pub fn create_bay(root: RootInfo, head: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, RawFs } {
+    let base = path_join(root.dir.clone(), "integrate".clone())
+    std.sys.Fs.make_dir_all(base.clone()) catch { _ => () }
+    let bay = path_join(base.clone(), BAY_NAME.clone())
+    if path_exists_nofollow(bay.clone()) {
+        std.sys.Fs.remove_tree(bay.clone()) catch { _ => () }
+    }
+    std.sys.Fs.make_dir_all(bay.clone()) catch { _ => () }
+    let gitdir = path_join(bay.clone(), ".git".clone())
+    std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "objects/info".clone())) catch { _ => () }
+    std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "refs/heads".clone())) catch { _ => () }
+    std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "info".clone())) catch { _ => () }
+    let objects = path_join(root.repo.commondir.clone(), "objects".clone())
+    let _a = write_bytes(path_join(gitdir.clone(), "objects/info/alternates".clone()), std.bytes.of_str("$objects\n"), 420)
+    let _h = write_bytes(path_join(gitdir.clone(), "HEAD".clone()), std.bytes.of_str("$head\n"), 420)
+    let uname = "Graft".clone()
+    let uemail = "graft@localhost".clone()
+    match git_ok_text(root.repo.workdir.clone(), ["config".clone(), "user.name".clone()]) {
+        .Some(v) => if !v.is_empty() { uname = v.clone() },
+        .None => (),
+    }
+    match git_ok_text(root.repo.workdir.clone(), ["config".clone(), "user.email".clone()]) {
+        .Some(v) => if !v.is_empty() { uemail = v.clone() },
+        .None => (),
+    }
+    let cfg = "[core]\n    bare = false\n    hooksPath = /dev/null\n[user]\n    name = $uname\n    email = $uemail\n"
+    let _c = write_bytes(path_join(gitdir.clone(), "config".clone()), std.bytes.of_str(cfg), 420)
+    let _rst = git_out(bay.clone(), va4("reset", "--hard", "-q", head.clone()))
+    save_bay_state(bay.clone(), head, false, true)
+    bay
+}
+
+pub fn open_bay(root: RootInfo, head: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc, RawFs } {
+    let bay = bay_path(root.clone())
+    if !path_is_dir(bay.clone()) { return create_bay(root, head) }
+    if !path_is_dir(path_join(bay.clone(), ".git".clone())) {
+        return create_bay(root, head)
+    }
+    let state = read_bay_state(bay.clone())
+    let same = match state.head.clone() { .Some(h) => h == head, .None => false }
+    if same && !state.dirty {
+        if state.leftover { bay_clean_leftovers(bay.clone()) }
+        save_bay_state(bay.clone(), head.clone(), false, true)
+        return bay
+    }
+    let r = git_out(bay.clone(), ["reset".clone(), "--hard".clone(), "-q".clone(), head.clone()])
+    if !r.ok {
+        std.sys.Fs.remove_tree(bay.clone()) catch { _ => () }
+        return create_bay(root, head)
+    }
+    if state.dirty || !same {
+        bay_clean_leftovers(bay.clone())
+    }
+    save_bay_state(bay.clone(), head.clone(), false, true)
+    bay
+}
+
+pub fn finish_bay(bay: str, head: str, leftover: bool) needs { std.sys.Fs, std.os.Libc } {
+    save_bay_state(bay, head, leftover, false)
+}
+
+pub fn copy_loose_objects(bay: str, root: RootInfo) -> () needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let src = path_join(path_join(bay.clone(), ".git".clone()), "objects".clone())
+    let dst = path_join(root.repo.commondir.clone(), "objects".clone())
+    let dirs = std.sys.Fs.list(src.clone()) catch { _ => return }
+    for d in dirs {
+        if d.kind != std.sys.FileKind.Dir { continue }
+        if d.name.len() != 2 { continue }
+        let sdir = path_join(src.clone(), d.name.clone())
+        let ddir = path_join(dst.clone(), d.name.clone())
+        let files = std.sys.Fs.list(sdir.clone()) catch { _ => continue }
+        for f in files {
+            if f.kind != std.sys.FileKind.File { continue }
+            let sp = path_join(sdir.clone(), f.name.clone())
+            let dp = path_join(ddir.clone(), f.name.clone())
+            if exists(dp.clone()) { continue }
+            std.sys.Fs.make_dir_all(ddir.clone()) catch { _ => () }
+            match read_bytes_file(sp.clone()) {
+                .Some(b) => { let _w = write_bytes(dp.clone(), b, 420) },
+                .None => (),
+            }
+        }
+    }
+}
+
+// ---- git status helpers and Landing ----
+
+pub struct LandingChange {
+    pub path: str,
+    pub status: str,
+}
+
+pub struct Landing {
+    pub changes: Vec<LandingChange>,
+}
+
+pub fn landing_between(dir: str, from: str, to: str) -> Result<Landing, str> needs { std.sys.Process } {
+    let r = git_out(dir, va6("diff".clone(), "--name-status".clone(), "-z".clone(), "--no-renames".clone(), from.clone(), to.clone()))
+    if !r.ok { return .Err("git diff failed: ${r.stderr.trim()}") }
+    let fields = r.stdout.split("\u{0}")
+    let changes: Vec<LandingChange> = Vec.new()
+    let i: u64 = 0
+    while i + 1 < fields.len() {
+        let status = fields[i].clone()
+        let path = fields[i + 1].clone()
+        if status.is_empty() && path.is_empty() { break }
+        let first = if status.len() > 0 { status[0..1].clone() } else { "M".clone() }
+        let kind = if first == "A" { "A".clone() } else if first == "D" { "D".clone() } else { "M".clone() }
+        if !path.is_empty() {
+            changes.push(LandingChange { path: path, status: kind })
+        }
+        i += 2
+    }
+    changes.sort_by { a, b => if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal } }
+    .Ok(Landing { changes: changes })
+}
+
+pub fn landing_counts(l: Landing) -> (u64, u64, u64) {
+    let a: u64 = 0
+    let m: u64 = 0
+    let d: u64 = 0
+    for c in l.changes {
+        if c.status == "A" { a += 1 } else if c.status == "D" { d += 1 } else { m += 1 }
+    }
+    (a, m, d)
+}
+
+pub fn landing_summary(l: Landing) -> str {
+    let counts = landing_counts(l.clone())
+    let n = l.changes.len()
+    let word = if n == 1 { "path".clone() } else { "paths".clone() }
+    "$n $word (${counts.0} added, ${counts.1} modified, ${counts.2} deleted)"
+}
+
+pub fn landing_json(l: Landing) -> str {
+    let counts = landing_counts(l.clone())
+    let out = "{\"paths\":${l.changes.len()},\"added\":${counts.0},\"modified\":${counts.1},\"deleted\":${counts.2},\"changes\":["
+    let first = true
+    for c in l.changes {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"path\":\"${int_json_escape(c.path.clone())}\",\"status\":\"${c.status}\"}")
+    }
+    out.push("]}")
+    out
+}
+
+pub fn landing_paths(l: Landing) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for c in l.changes { out.push(c.path.clone()) }
+    out
+}
+
+pub fn dirty_paths_tracked(root_dir: str) -> Vec<str> needs { std.sys.Process } {
+    let r = git_out(root_dir.clone(), ["status".clone(), "--porcelain".clone(), "-z".clone(), "--no-renames".clone(), "--untracked-files=no".clone()])
+    let out: Vec<str> = Vec.new()
+    if !r.ok { return out }
+    for rec in r.stdout.split("\u{0}") {
+        if rec.len() > 3 { out.push(rec[3..].clone()) }
+    }
+    out
+}
+
+pub fn modified_paths(root_dir: str, paths: Vec<str>) -> Vec<str> needs { std.sys.Process } {
+    if paths.len() == 0 { return Vec.new() }
+    let argv: Vec<str> = Vec.new()
+    argv.push("status".clone())
+    argv.push("--porcelain".clone())
+    argv.push("-z".clone())
+    argv.push("--no-renames".clone())
+    argv.push("--untracked-files=all".clone())
+    argv.push("--".clone())
+    for p in paths { argv.push(p.clone()) }
+    let r = git_out(root_dir.clone(), argv)
+    let out: Vec<str> = Vec.new()
+    if !r.ok { return out }
+    for rec in r.stdout.split("\u{0}") {
+        if rec.len() > 3 { out.push(rec[3..].clone()) }
+    }
+    out
+}
+
+pub struct CheckoutState {
+    pub kind: str,
+    pub paths: Vec<str>,
+}
+
+pub fn checkout_state(root_dir: str, commit: str, paths: Vec<str>) -> CheckoutState needs { std.sys.Process } {
+    let uncommitted = modified_paths(root_dir.clone(), paths)
+    let head = match git_ok_text(root_dir.clone(), ["rev-parse".clone(), "HEAD".clone()]) { .Some(h) => h, .None => "".clone() }
+    if head == commit && uncommitted.len() == 0 {
+        return CheckoutState { kind: "current".clone(), paths: Vec.new() }
+    }
+    if uncommitted.len() > 0 {
+        return CheckoutState { kind: "uncommitted".clone(), paths: uncommitted }
+    }
+    CheckoutState { kind: "not_updated".clone(), paths: Vec.new() }
+}
+
+pub fn checkout_warning(state: CheckoutState, root_dir: str, branch: str, commit: Option<str>) -> Option<str> {
+    if state.kind == "current" { return .None }
+    let short = match commit { .Some(c) => if c.len() > 12 { c[0..12].clone() } else { c.clone() }, .None => "".clone() }
+    if state.kind == "uncommitted" {
+        let listed = ""
+        for p in state.paths { listed.push("  $p\n") }
+        return .Some("Root holds this landing's changes staged but uncommitted in $root_dir:\n$listed They are in no commit, so `git log` shows the old head and `git push` sends nothing. `graft land` commits them; otherwise run `git -C $root_dir commit`.")
+    }
+    .Some("the landing moved $branch to $short, but Root's checkout did not follow it; catch the checkout up with `git -C $root_dir merge --ff-only $short`")
+}
+
+// ---- commit helpers ----
+
+pub fn commit_subject(repo: Repo, sha: str) -> Option<str> needs { std.sys.Fs } {
+    let obj = read_object(repo, sha) ?? return .None
+    if obj.kind != "commit" { return .None }
+    let text = std.text.from_utf8_slice(obj.data.view_of()) ?? return .None
+    let idx = find_sub(text.clone(), "\n\n")
+    match idx {
+        .Some(i) => {
+            let rest = text[i + 2..]
+            let lines = rest.lines()
+            if lines.len() > 0 { .Some(lines[0].clone()) } else { .Some("".clone()) }
+        },
+        .None => .Some("".clone()),
+    }
+}
+
+fn git_subject_git(repo_dir: str, sha: str) -> str needs { std.sys.Process } {
+    let r = git_out(repo_dir, va4("log", "-1", "--format=%s", sha))
+    if !r.ok { return "".clone() }
+    r.stdout.trim().clone()
+}
+
+pub fn message_for(root: RootInfo, name: str, id: str, given: Option<str>, originals: Vec<str>, originals_repo: str) -> str needs { std.sys.Fs, std.sys.Process } {
+    let subject = match given {
+        .Some(g) => g.clone(),
+        .None => if originals.len() == 0 {
+            "chore: integrate graft $name".clone()
+        } else {
+            let listed = ""
+            for o in originals.clone() {
+                let subj = git_subject_git(originals_repo.clone(), o.clone())
+                let short = if o.len() > 7 { o[0..7].clone() } else { o.clone() }
+                listed.push("$subj ($short)\n")
+            }
+            "chore: integrate graft $name\n\n$listed".clone()
+        },
+    }
+    "$subject\n\nGraft: $name $id\n"
+}
+
+pub fn describe_commits(commits: Vec<str>, squash_count: Option<u64>, dry_run: bool) -> str {
+    let pair = match squash_count {
+        .Some(c) => (if dry_run { "would squash".clone() } else { "squashed".clone() }, c),
+        .None => (if dry_run { "would land".clone() } else { "landing".clone() }, commits.len()),
+    }
+    let joined = ""
+    for c in commits { joined.push("$c ") }
+    "${pair.0} ${pair.1} commits: ${joined.trim()}\n"
+}
+
+pub fn has_markers(bytes: Vec<u8>) -> bool {
+    let text = std.text.from_utf8_slice(bytes.view_of()) ?? ""
+    for l in text.lines() {
+        if l.starts_with("<<<<<<< ") || l.starts_with(">>>>>>> ") || l == "=======" { return true }
+    }
+    false
+}
+
+// ---- outcome ----
+
+pub struct Outcome {
+    pub state: str,
+    pub output: str,
+    pub commit: Option<str>,
+    pub commits: Vec<str>,
+    pub ungated: bool,
+    pub code: str,
+    pub notes: Vec<str>,
+    pub checkout: Option<CheckoutState>,
+    pub landing: Option<Landing>,
+    pub ran: bool,
+    pub bay: str,
+    pub warnings: Vec<str>,
+}
+
+pub fn outcome_stop(state: str, output: str, code: str) -> Outcome {
+    Outcome {
+        state: state.clone(),
+        output: output.clone(),
+        commit: .None,
+        commits: Vec.new(),
+        ungated: false,
+        code: code.clone(),
+        notes: Vec.new(),
+        checkout: .None,
+        landing: .None,
+        ran: false,
+        bay: "".clone(),
+        warnings: Vec.new(),
+    }
+}
+
+pub fn outcome_code(o: Outcome) -> str {
+    if !o.code.is_empty() { return o.code.clone() }
+    if o.state == "conflict" { "conflict".clone() }
+    else if o.state == "landed" { "landed".clone() }
+    else if o.state == "checked" { "checked".clone() }
+    else { "failed".clone() }
+}
+
+pub fn outcome_summary(o: Outcome) -> str {
+    let verb = if o.state == "checked" { "would land".clone() } else { "landed".clone() }
+    let n = o.commits.len()
+    let joined = ""
+    for c in o.commits.clone() { joined.push("$c ") }
+    let cw = if n == 1 { "commit".clone() } else { "commits".clone() }
+    let out = "$verb $n $cw: ${joined.trim()}\n"
+    for line in o.output.lines() {
+        if line.starts_with("squashed ") || line.starts_with("would squash ") {
+            out.push("$line\n")
+        }
+    }
+    match o.landing.clone() {
+        .Some(l) => out.push("landing: ${landing_summary(l)}\n"),
+        .None => (),
+    }
+    for nline in o.notes.clone() {
+        out.push("  $nline\n")
+    }
+    out
+}
+
+pub fn notes_of(log: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for line in log.lines() {
+        if line.starts_with("kept ") || line.starts_with("sidecar ") || line.starts_with("note: ") {
+            out.push(line.clone())
+        }
+    }
+    out
+}
+
+// ---- stale warning ----
+
+fn line_counts(bytes: Vec<u8>) -> Map<Vec<u8>, u64> {
+    let counts: Map<Vec<u8>, u64> = Map.new()
+    let cur: Vec<u8> = Vec.new()
+    for i in 0..bytes.len() {
+        let b = bytes.byte(i)
+        cur.push(b)
+        if b == 10 {
+            let key = cur.clone()
+            let old = counts.lookup(key.clone()) ?? 0
+            counts.insert(key, old + 1)
+            cur.clear()
+        }
+    }
+    if cur.len() > 0 {
+        let key = cur.clone()
+        let old = counts.lookup(key.clone()) ?? 0
+        counts.insert(key, old + 1)
+    }
+    counts
+}
+
+fn contains_nul(bytes: Vec<u8>) -> bool {
+    for i in 0..bytes.len() { if bytes.byte(i) == 0 { return true } }
+    false
+}
+
+pub fn lost_target_changes(base: Option<Vec<u8>>, ours: Option<Vec<u8>>, merged: Option<Vec<u8>>) -> bool {
+    if opt_bytes_eq(ours.clone(), base.clone()) { return false }
+    if ours is .None { return merged is .Some(_) }
+    let merged_v = match merged.clone() { .Some(m) => m.clone(), .None => return true }
+    let ours_v = match ours.clone() { .Some(o) => o.clone(), .None => Vec.new() }
+    let base_v = match base.clone() { .Some(b) => b.clone(), .None => Vec.new() }
+    if opt_bytes_eq(.Some(merged_v.clone()), .Some(ours_v.clone())) { return false }
+    if contains_nul(base_v.clone()) || contains_nul(ours_v.clone()) || contains_nul(merged_v.clone()) { return true }
+    let bc = line_counts(base_v.clone())
+    let oc = line_counts(ours_v.clone())
+    let mc = line_counts(merged_v.clone())
+    for key in oc.keys() {
+        let have = oc.lookup(key.clone()) ?? 0
+        let had_base = bc.lookup(key.clone()) ?? 0
+        let got = mc.lookup(key.clone()) ?? 0
+        if have > had_base && got < have { return true }
+    }
+    for key in bc.keys() {
+        let had = bc.lookup(key.clone()) ?? 0
+        let have = oc.lookup(key.clone()) ?? 0
+        let got = mc.lookup(key.clone()) ?? 0
+        if had > have && got > have { return true }
+    }
+    false
+}
+
+pub struct Baseline {
+    pub path: str,
+    pub base: Option<Vec<u8>>,
+    pub ours: Option<Vec<u8>>,
+}
+
+pub fn baselines(dir: str, diffs: Vec<FileDiff>) -> Vec<Baseline> needs { std.sys.Fs } {
+    let out: Vec<Baseline> = Vec.new()
+    for d in diffs {
+        let ours: Option<Vec<u8>> = match read_fs_entry(path_join(dir.clone(), d.path.clone())) {
+            .Some(e) => .Some(e.contents.clone()),
+            .None => .None,
+        }
+        out.push(Baseline { path: d.path.clone(), base: opt_bytes_opt(d.old.clone()), ours: ours })
+    }
+    out
+}
+
+pub fn lost_paths(before: Vec<Baseline>, dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let lost: Vec<str> = Vec.new()
+    for b in before {
+        let landed: Option<Vec<u8>> = match read_fs_entry(path_join(dir.clone(), b.path.clone())) {
+            .Some(e) => .Some(e.contents.clone()),
+            .None => .None,
+        }
+        if lost_target_changes(b.base.clone(), b.ours.clone(), landed) {
+            if !lost.contains(b.path.clone()) { lost.push(b.path.clone()) }
+        }
+    }
+    lost
+}
+
+pub fn stale_warning(lost: Vec<str>, graft: str, target: str, base: str) -> Option<str> {
+    if lost.len() == 0 { return .None }
+    let shown = 5u64
+    let paths = ""
+    let i: u64 = 0
+    while i < lost.len() && i < shown {
+        if i > 0 { paths.push(", ") }
+        paths.push(lost[i].clone())
+        i += 1
+    }
+    if lost.len() > shown { paths.push(" and ${lost.len() - shown} more") }
+    let b7 = if base.len() > 7 { base[0..7].clone() } else { base.clone() }
+    .Some("your branch is behind shared files you touch: landing graft $graft drops changes $target made since its base $b7 to $paths; rebase onto $target, or check the merge kept them")
+}
+
+// ---- gate ----
+
+fn tail_lines(text: str, n: u64) -> str {
+    let lines = text.lines()
+    let total = lines.len()
+    let start = if total > n { total - n } else { 0 }
+    let out = ""
+    let i = start
+    while i < total {
+        out.push("${lines[i]}\n")
+        i += 1
+    }
+    out
+}
+
+fn status_text(status: std.sys.Exit) -> str {
+    match status {
+        .Code { code } => "exit status $code".clone(),
+        .Signal { number } => "signal $number".clone(),
+        .Unknown => "unknown status".clone(),
+    }
+}
+
+fn shell_for(spec: IntegrateSpec) -> str needs { std.sys.Env, std.sys.Fs } {
+    match spec.shell {
+        .Some(s) => s.clone(),
+        .None => match find_on_path("bash".clone()) { .Some(p) => p, .None => "sh".clone() },
+    }
+}
+
+fn env_arg(prefix: str, value: str) -> str { "$prefix=$value" }
+
+pub fn run_gate(root: RootInfo, bay: str, spec: IntegrateSpec, log_in: str) -> (Option<Outcome>, str, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, RawFs } {
+    let log_out = log_in.clone()
+    let gate_cmd = match spec.test_cmd.clone() {
+        .Some(t) => t.clone(),
+        .None => {
+            log_out.push("no test gate configured ([integrate] test is not set)\n")
+            return (.None, log_out, false)
+        },
+    }
+    let shell = shell_for(spec.clone())
+    let id = random_id() ?? "gate".clone()
+    let base = path_join(path_join(root.dir.clone(), "tmp".clone()), "gate-$id".clone())
+    let home = path_join(base.clone(), "home".clone())
+    let xdg_cfg = path_join(base.clone(), "config".clone())
+    let xdg_cache = path_join(base.clone(), "cache".clone())
+    let xdg_data = path_join(base.clone(), "data".clone())
+    let xdg_state = path_join(base.clone(), "state".clone())
+    let xdg_run = path_join(base.clone(), "run".clone())
+    let tmp = path_join(base.clone(), "tmp".clone())
+    let sandbox = path_join(base.clone(), "sandbox".clone())
+    let dirs = [home.clone(), xdg_cfg.clone(), xdg_cache.clone(), xdg_data.clone(), xdg_state.clone(), xdg_run.clone(), tmp.clone(), sandbox.clone()]
+    for d in dirs { std.sys.Fs.make_dir_all(d.clone()) catch { _ => () } }
+    let cmd = std.sys.command("env".clone())
+    std.sys.arg(mut cmd, env_arg("HOME".clone(), home.clone()))
+    std.sys.arg(mut cmd, env_arg("XDG_CONFIG_HOME".clone(), xdg_cfg.clone()))
+    std.sys.arg(mut cmd, env_arg("XDG_CACHE_HOME".clone(), xdg_cache.clone()))
+    std.sys.arg(mut cmd, env_arg("XDG_DATA_HOME".clone(), xdg_data.clone()))
+    std.sys.arg(mut cmd, env_arg("XDG_STATE_HOME".clone(), xdg_state.clone()))
+    std.sys.arg(mut cmd, env_arg("XDG_RUNTIME_DIR".clone(), xdg_run.clone()))
+    std.sys.arg(mut cmd, env_arg("TMPDIR".clone(), tmp.clone()))
+    std.sys.arg(mut cmd, env_arg("GRAFT_SANDBOX_HOME".clone(), sandbox.clone()))
+    std.sys.arg(mut cmd, "GRAFT_INTEGRATE=1".clone())
+    std.sys.arg(mut cmd, "CI=1".clone())
+    std.sys.arg(mut cmd, shell.clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    std.sys.arg(mut cmd, gate_cmd.clone())
+    std.sys.in_dir(mut cmd, bay.clone())
+    std.sys.timeout(mut cmd, spec.timeout_secs * 1_000_000_000)
+    let r = run_bytes_cmd(cmd, 256 * 1024 * 1024)
+    std.sys.Fs.remove_tree(base.clone()) catch { _ => () }
+    let combined = "${r.stdout}${r.stderr}"
+    let tail = tail_lines(combined.clone(), 40)
+    if r.timed_out {
+        let out = "${log_out}test gate `$gate_cmd` timed out after ${spec.timeout_secs}s under `$shell`:\n$tail"
+        return (.Some(outcome_stop("failed".clone(), out, "gate_failed".clone())), log_out, true)
+    }
+    if r.ok {
+        log_out.push("test gate `$gate_cmd` passed\n")
+        return (.None, log_out, true)
+    }
+    let st = "exit status: ${r.code}"
+    let out = "${log_out}test gate `$gate_cmd` failed ($st) under `$shell`:\n$tail"
+    (.Some(outcome_stop("failed".clone(), out, "gate_failed".clone())), log_out, true)
+}
+
+// ---- integrate options and preflight ----
+
+pub struct IntegrateOpts {
+    pub names: Vec<str>,
+    pub onto: Option<str>,
+    pub create_branch: bool,
+    pub test_cmd: Option<str>,
+    pub message: Option<str>,
+    pub squash: bool,
+    pub dry_run: bool,
+    pub prune: bool,
+    pub update_checkout: bool,
+    pub allow_dirty: bool,
+    pub task: Option<str>,
+    pub commit: bool,
+    pub push: bool,
+    pub json: bool,
+}
+
+pub fn original_commits(graft_dir: str, base: str) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = Vec.new()
+    let r = git_out(graft_dir, va4("rev-list".clone(), "--reverse".clone(), "--topo-order".clone(), "$base..HEAD".clone()))
+    if !r.ok { return out }
+    for line in r.stdout.lines() {
+        let t = line.trim()
+        if !t.is_empty() { out.push(t.clone()) }
+    }
+    out
+}
+
+pub fn graft_head_sha(graft_dir: str) -> Option<str> needs { std.sys.Process } {
+    git_ok_text(graft_dir, va2("rev-parse".clone(), "HEAD".clone()))
+}
+
+pub fn net_merges_cleanly(root: RootInfo, head: str, diffs: Vec<FileDiff>, scratch: str, mergiraf: Option<str>) -> bool needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
+    for d in diffs {
+        let ours = blob_at_path(root.repo.clone(), head.clone(), d.path.clone())
+        let res = merge_file(d.path.clone(), d.old.clone(), ours, d.new.clone(), scratch.clone(), mergiraf.clone())
+        if res.kind == "conflict" { return false }
+    }
+    true
+}
+
+pub fn checkout_refusal_impl(root_dir: str, target: str, opts: IntegrateOpts) -> Option<Outcome> needs { std.sys.Process } {
+    if !opts.update_checkout {
+        return .Some(outcome_stop("failed".clone(), "$target is checked out in Root, so its working tree would fall behind; land elsewhere with --onto, or pass --update-checkout to fast-forward Root".clone(), "checkout_would_fall_behind".clone()))
+    }
+    let dirty = dirty_paths_tracked(root_dir.clone())
+    if dirty.len() == 0 || opts.allow_dirty { return .None }
+    let listed = ""
+    for p in dirty { listed.push("  $p\n") }
+    .Some(outcome_stop("failed".clone(), "Root's working tree has changes, so it cannot be fast-forwarded:\n$listed pass --allow-dirty to land anyway when none of those files is one being landed, or commit or stash them".clone(), "root_not_clean".clone()))
+}
+
+pub fn dirty_landing_refusal(root_dir: str, bay: str, refname: str, head: str, new: str, opts: IntegrateOpts) -> Option<Outcome> needs { std.sys.Process } {
+    if !opts.allow_dirty { return .None }
+    let head_branch = current_branch_root(root_dir.clone())
+    let checked = match head_branch { .Some(b) => "refs/heads/$b" == refname, .None => false }
+    if !checked { return .None }
+    let landing = match landing_between(bay.clone(), head.clone(), new.clone()) {
+        .Ok(l) => l,
+        .Err(_) => return .None,
+    }
+    let lpaths = landing_paths(landing)
+    let dirty = dirty_paths_tracked(root_dir.clone())
+    let overlap: Vec<str> = Vec.new()
+    for p in dirty {
+        if lpaths.contains(p.clone()) && !overlap.contains(p.clone()) { overlap.push(p.clone()) }
+    }
+    if overlap.len() == 0 { return .None }
+    let listed = ""
+    for p in overlap.clone() { listed.push("  $p\n") }
+    let noun = if overlap.len() == 1 { "a file".clone() } else { "files".clone() }
+    .Some(outcome_stop("failed".clone(), "Root's uncommitted changes include $noun this integration lands, so --allow-dirty cannot fast-forward them without overwriting them:\n$listed commit or stash those files (or leave them out of the graft), then land again; --allow-dirty never discards or merges Root's uncommitted changes".clone(), "root_dirty_overlap".clone()))
+}
+
+fn current_branch_root(root_dir: str) -> Option<str> needs { std.sys.Process } {
+    let r = git_out(root_dir.clone(), ["symbolic-ref".clone(), "--quiet".clone(), "--short".clone(), "HEAD".clone()])
+    if !r.ok { return .None }
+    .Some(r.stdout.trim().clone())
+}
+
+pub fn resolve_conflicts(root: RootInfo, bay: str, record: GraftRecord, spec: IntegrateSpec, applied: Applied, log_in: str, conflicts_list: str) -> (Option<Outcome>, str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Random, std.os.Libc, RawFs } {
+    let resolver = match spec.resolver.clone() {
+        .Some(r) => r.clone(),
+        .None => {
+            let log = log_in.clone()
+            let note = if applied.mergiraf_untried {
+                "note: Mergiraf is not installed (set GRAFT_MERGIRAF or put it on PATH); where it supports the language, it merges some conflicts structurally\n".clone()
+            } else { "".clone() }
+            let out = "${log}conflicts:\n$conflicts_list${note}"
+            return (.Some(outcome_stop("conflict".clone(), out, "conflict".clone())), log)
+        },
+    }
+    let shell = shell_for(spec.clone())
+    let id = random_id() ?? "resolve".clone()
+    let base = path_join(path_join(root.dir.clone(), "tmp".clone()), "resolve-$id".clone())
+    let home = path_join(base.clone(), "home".clone())
+    let info = path_join(base.clone(), "info".clone())
+    let _d = std.sys.Fs.make_dir_all(home.clone()) catch { _ => () }
+    let _d2 = std.sys.Fs.make_dir_all(info.clone()) catch { _ => () }
+    let joined = ""
+    let first = true
+    for c in applied.conflicts.clone() {
+        if !first { joined.push("\n") }
+        joined.push(c.0.clone())
+        first = false
+    }
+    let cmd = std.sys.command("env".clone())
+    std.sys.arg(mut cmd, env_arg("HOME".clone(), home.clone()))
+    std.sys.arg(mut cmd, env_arg("GRAFT_CONFLICTS".clone(), joined.clone()))
+    std.sys.arg(mut cmd, env_arg("GRAFT_INTEGRATE_INFO".clone(), info.clone()))
+    std.sys.arg(mut cmd, env_arg("GRAFT_NAME".clone(), record.name.clone()))
+    std.sys.arg(mut cmd, env_arg("GRAFT_SANDBOX_HOME".clone(), home.clone()))
+    std.sys.arg(mut cmd, shell.clone())
+    std.sys.arg(mut cmd, "-c".clone())
+    std.sys.arg(mut cmd, resolver.clone())
+    std.sys.in_dir(mut cmd, bay.clone())
+    std.sys.timeout(mut cmd, spec.timeout_secs * 1_000_000_000)
+    let r = run_bytes_cmd(cmd, 256 * 1024 * 1024)
+    std.sys.Fs.remove_tree(base.clone()) catch { _ => () }
+    let unresolved = false
+    for c in applied.conflicts.clone() {
+        match read_bytes_file(path_join(bay.clone(), c.0.clone())) {
+            .Some(b) => { if has_markers(b) { unresolved = true } },
+            .None => unresolved = true,
+        }
+    }
+    if !r.ok || unresolved {
+        let tail = tail_lines("${r.stdout}${r.stderr}", 40)
+        let log = log_in.clone()
+        let out = "${log}conflicts:\n$conflicts_list resolver `$resolver` did not resolve them:\n$tail"
+        return (.Some(outcome_stop("conflict".clone(), out, "conflict".clone())), log)
+    }
+    let log = log_in.clone()
+    let names = ""
+    for c in applied.conflicts { names.push("${c.0}, ") }
+    let ntrim = names.trim().clone()
+    log.push("resolver `$resolver` resolved: ${ntrim.trim()}\n")
+    (.None, log)
+}
+
+// ---- committing in the bay ----
+
+pub fn commit_bay_work(bay: str, msg_path: str, squash: bool, pending_nonempty: bool, known: Vec<str>) -> Result<Option<str>, str> needs { std.sys.Process } {
+    let st = git_out(bay.clone(), va6("status", "--porcelain", "-z", "--no-renames", "--untracked-files=all", "--"))
+    let paths: Vec<str> = Vec.new()
+    if st.ok {
+        for rec in st.stdout.split("\u{0}") {
+            if rec.len() > 3 {
+                let p = rec[3..].clone()
+                if !paths.contains(p.clone()) { paths.push(p) }
+            }
+        }
+    }
+    for p in known {
+        if !paths.contains(p.clone()) { paths.push(p.clone()) }
+    }
+    if paths.len() > 0 {
+        let args: Vec<str> = Vec.new()
+        args.push("add".clone()); args.push("-A".clone()); args.push("--".clone())
+        for p in paths { args.push(p.clone()) }
+        let add = git_out(bay.clone(), args)
+        if !add.ok { return .Err("staging the merged tree failed: ${add.stderr.trim()}") }
+    }
+    let dq = git_out(bay.clone(), va4("diff-index", "--cached", "--quiet", "HEAD"))
+    let changed = dq.code != 0
+    if changed || squash || pending_nonempty {
+        let cm = git_out(bay.clone(), ["commit".clone(), "--allow-empty".clone(), "--cleanup=verbatim".clone(), "-q".clone(), "-F".clone(), msg_path.clone()])
+        if !cm.ok { return .Err("committing the merge failed: ${cm.stderr.trim()}") }
+        let nh = git_ok_text(bay.clone(), ["rev-parse".clone(), "HEAD".clone()]) ?? return .Err("cannot read the new commit".clone())
+        return .Ok(.Some(nh))
+    }
+    .Ok(.None)
+}
+
+pub fn landed_ref(spec: IntegrateSpec, target: str, record: GraftRecord) -> str {
+    if spec.mode == "commit" { "refs/heads/$target".clone() }
+    else { "refs/heads/graft/${record.name}".clone() }
+}
+
+fn zero_sha(len: u64) -> str {
+    let z = ""
+    let i: u64 = 0
+    while i < len { z.push("0"); i += 1 }
+    z
+}
+
+fn short_n(s: str, n: u64) -> str {
+    if s.len() > n { s[0..n].clone() } else { s.clone() }
+}
+
+pub fn publish_push(root_dir: str, spec: IntegrateSpec, target: str, record: GraftRecord, log_in: str) -> str needs { std.sys.Process } {
+    let log = log_in.clone()
+    let branch = "graft/${record.name}".clone()
+    let refspec = "refs/heads/$branch:refs/heads/$branch".clone()
+    let r = git_out(root_dir.clone(), ["push".clone(), "-q".clone(), "--force-with-lease".clone(), spec.remote.clone(), refspec])
+    if !r.ok { return log.clone() }
+    log.push("pushed $branch to ${spec.remote}\n")
+    log.clone()
+}
+
+// ---- one queue request ----
+
+pub fn attempt(root: RootInfo, entry: Integration, record: GraftRecord, opts: IntegrateOpts) -> Result<Outcome, str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, RawFs } {
+    let start = start_of(root.clone(), entry.target.clone(), opts.create_branch)?
+    let head = start.head.clone()
+    let spec = spec_at(root.repo.clone(), head.clone())
+    if opts.names.contains(entry.graft_name.clone()) {
+        if opts.test_cmd is .Some(t) { spec.test_cmd = .Some(t.clone()) }
+    }
+    let graft_dir = graft_dir_static(root.clone(), record.clone())
+    let diffs = diff_for_graft(root.clone(), record.clone())
+    let originals = original_commits(graft_dir.clone(), record.base_commit.clone())
+    if diffs.len() == 0 && originals.len() == 0 {
+        return .Ok(outcome_stop("failed".clone(), "nothing to integrate: no changes since base".clone(), "nothing_to_integrate".clone()))
+    }
+    let root_dir = root.repo.workdir.clone()
+    let root_checked = false
+    if spec.mode == "commit" {
+        match current_branch_root(root_dir.clone()) {
+            .Some(b) => {
+                if b == entry.target {
+                    root_checked = true
+                    match checkout_refusal_impl(root_dir.clone(), entry.target.clone(), opts.clone()) {
+                        .Some(o) => return .Ok(o),
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    let bay = open_bay(root.clone(), head.clone())
+    let before = baselines(bay.clone(), diffs.clone())
+    let mergiraf = detect_mergiraf()
+    let scratch = path_join(root.dir.clone(), "integrate".clone())
+    let log = "".clone()
+    let warnings: Vec<str> = Vec.new()
+    let commits: Vec<str> = Vec.new()
+    let pending: Vec<FileDiff> = Vec.new()
+    let net_only = opts.squash || originals.len() == 0
+    let ran = false
+    if originals.len() > 0 && !opts.squash {
+        let fetched = git_out(bay.clone(), ["fetch".clone(), "--no-tags".clone(), graft_dir.clone(), "HEAD".clone()])
+        if !fetched.ok {
+            net_only = true
+        } else if head == record.base_commit {
+            let co = git_out(bay.clone(), ["checkout".clone(), "--detach".clone(), "FETCH_HEAD".clone()])
+            if co.ok {
+                for o in originals.clone() { commits.push(o.clone()) }
+            } else {
+                net_only = true
+            }
+        } else {
+            for o in originals.clone() {
+                let parent = match git_ok_text(graft_dir.clone(), ["rev-parse".clone(), "$o^".clone()]) {
+                    .Some(p) => p,
+                    .None => {
+                        net_only = true
+                        break
+                    },
+                }
+                let part = diff_between_commits_git(graft_dir.clone(), parent, o.clone())
+                let applied = apply_diffs(bay.clone(), part, scratch.clone(), mergiraf.clone())
+                log = log_applied(applied.clone(), log)
+                if applied.conflicts.len() > 0 {
+                    let net_clean = match spec.resolver.clone() { .None => true, .Some(_) => net_merges_cleanly(root.clone(), head.clone(), diffs.clone(), scratch.clone(), mergiraf.clone()) }
+                    if net_clean {
+                        let cnt = originals.len()
+                        let cw = if cnt == 1 { "commit".clone() } else { "commits".clone() }
+                        let c7 = short_n(o.clone(), 7)
+                        log.push("merging the graft's $cnt $cw one at a time conflicted (at $c7), so its changes are merged as a whole\n")
+                        let _r1 = git_out(bay.clone(), ["reset".clone(), "--hard".clone(), "-q".clone(), head.clone()])
+                        let _r2 = git_out(bay.clone(), ["clean".clone(), "-xffdq".clone()])
+                        commits.clear()
+                        net_only = true
+                        break
+                    }
+                    let (stop, nlog) = resolve_conflicts(root.clone(), bay.clone(), record.clone(), spec.clone(), applied.clone(), log.clone(), conflicting_paths(applied.clone()))
+                    log = nlog
+                    if stop is .Some(os) {
+                        let out = os
+                        out.bay = bay.clone()
+                        out.ran = ran
+                        return .Ok(out)
+                    }
+                    ran = true
+                }
+                let _add = git_out(bay.clone(), ["add".clone(), "-A".clone()])
+                let cm = git_out(bay.clone(), ["commit".clone(), "--allow-empty".clone(), "--cleanup=verbatim".clone(), "-q".clone(), "-C".clone(), o.clone()])
+                if !cm.ok { net_only = true; break }
+                let nh = git_ok_text(bay.clone(), ["rev-parse".clone(), "HEAD".clone()]) ?? return .Err("cannot read the replayed commit".clone())
+                commits.push(nh)
+            }
+        }
+    }
+    if net_only {
+        pending = diffs.clone()
+    } else {
+        let gh = graft_head_sha(graft_dir.clone()) ?? record.base_commit.clone()
+        pending = diff_worktree_against_git(graft_dir.clone(), graft_dir.clone(), gh)
+    }
+    if pending.len() > 0 {
+        let applied = apply_diffs(bay.clone(), pending.clone(), scratch.clone(), mergiraf.clone())
+        log = log_applied(applied.clone(), log)
+        if applied.conflicts.len() > 0 {
+            let (stop, nlog) = resolve_conflicts(root.clone(), bay.clone(), record.clone(), spec.clone(), applied.clone(), log.clone(), conflicting_paths(applied.clone()))
+            log = nlog
+            if stop is .Some(os) {
+                let out = os
+                out.bay = bay.clone()
+                out.ran = ran
+                return .Ok(out)
+            }
+            ran = true
+        }
+    }
+    let lost = lost_paths(before, bay.clone())
+    match stale_warning(lost, record.name.clone(), entry.target.clone(), record.base_commit.clone()) {
+        .Some(w) => { warnings.push(w.clone()); log.push("$w\n") },
+        .None => (),
+    }
+    let (gate_stop, glog, gate_ran) = run_gate(root.clone(), bay.clone(), spec.clone(), log.clone())
+    log = glog
+    if gate_ran { ran = true }
+    if gate_stop is .Some(os) {
+        let out = os
+        out.bay = bay.clone()
+        out.ran = ran
+        return .Ok(out)
+    }
+    let msg = message_for(root.clone(), record.name.clone(), record.id.clone(), entry.message.clone(), originals.clone(), graft_dir.clone())
+    let msg_path = path_join(path_join(bay.clone(), ".git".clone()), "GRAFT_INTEGRATE_MSG".clone())
+    let _w = write_bytes(msg_path.clone(), std.bytes.of_str(msg), 420)
+    let known: Vec<str> = Vec.new()
+    for d in pending.clone() { known.push(d.path.clone()) }
+    let extra = commit_bay_work(bay.clone(), msg_path.clone(), opts.squash, pending.len() > 0, known)?
+    let new = match extra {
+        .Some(c) => { commits.push(c.clone()); c },
+        .None => git_ok_text(bay.clone(), ["rev-parse".clone(), "HEAD".clone()]) ?? return .Err("cannot read the merged commit".clone()),
+    }
+    let ungated = match spec.test_cmd.clone() { .None => true, .Some(_) => false }
+    if opts.dry_run {
+        let squash_count: Option<u64> = if opts.squash { .Some(originals.len()) } else { .None }
+        log.push(describe_commits(commits.clone(), squash_count, true).clone())
+        let out = Outcome {
+            state: "checked".clone(),
+            output: log.clone(),
+            commit: .None,
+            commits: commits,
+            ungated: ungated,
+            code: "checked".clone(),
+            notes: notes_of(log),
+            checkout: .None,
+            landing: .None,
+            ran: ran,
+            bay: bay.clone(),
+            warnings: warnings,
+        }
+        return .Ok(out)
+    }
+    let refname = landed_ref(spec.clone(), entry.target.clone(), record.clone())
+    if spec.mode == "commit" {
+        match dirty_landing_refusal(root_dir.clone(), bay.clone(), refname.clone(), head.clone(), new.clone(), opts.clone()) {
+            .Some(o) => return .Ok(o),
+            .None => (),
+        }
+    }
+    copy_loose_objects(bay.clone(), root.clone())
+    if spec.mode != "commit" {
+        let r = git_out(root_dir.clone(), ["update-ref".clone(), refname.clone(), new.clone()])
+        if !r.ok { return .Err("update-ref failed: ${r.stderr.trim()}") }
+    } else {
+        let checked = match current_branch_root(root_dir.clone()) {
+            .Some(b) => "refs/heads/$b" == refname,
+            .None => false,
+        }
+        if !checked {
+            let old = if start.new_branch { zero_sha(head.len()) } else { head.clone() }
+            let r = git_out(root_dir.clone(), ["update-ref".clone(), refname.clone(), new.clone(), old])
+            if !r.ok { return .Err("update-ref failed: ${r.stderr.trim()}") }
+        } else {
+            if !root_checked {
+                match checkout_refusal_impl(root_dir.clone(), entry.target.clone(), opts.clone()) {
+                    .Some(o) => return .Ok(o),
+                    .None => (),
+                }
+            }
+            let hnow = git_ok_text(root_dir.clone(), ["rev-parse".clone(), "HEAD".clone()]) ?? "".clone()
+            if hnow != head { return .Err("${entry.target} moved while integrating".clone()) }
+            let r = git_out(root_dir.clone(), ["merge".clone(), "--ff-only".clone(), "-q".clone(), new.clone()])
+            if !r.ok { return .Err("git merge --ff-only failed: ${r.stderr.trim()}") }
+        }
+    }
+    if spec.mode == "push" {
+        log = publish_push(root_dir.clone(), spec.clone(), entry.target.clone(), record.clone(), log)
+    }
+    log.push("landed ${short_n(new.clone(), 12)} on $refname\n")
+    let landing = match landing_between(root_dir.clone(), head.clone(), new.clone()) {
+        .Ok(l) => l,
+        .Err(_) => Landing { changes: Vec.new() },
+    }
+    let checkout = checkout_state(root_dir.clone(), new.clone(), landing_paths(landing.clone()))
+    match checkout_warning(checkout.clone(), root_dir.clone(), entry.target.clone(), .Some(new.clone())) {
+        .Some(w) => { warnings.push(w.clone()); log.push("$w\n") },
+        .None => (),
+    }
+    finish_bay(bay.clone(), new.clone(), ran)
+    let out = Outcome {
+        state: "landed".clone(),
+        output: log.clone(),
+        commit: .Some(new.clone()),
+        commits: commits,
+        ungated: ungated,
+        code: "landed".clone(),
+        notes: notes_of(log),
+        checkout: .Some(checkout),
+        landing: .Some(landing),
+        ran: ran,
+        bay: bay.clone(),
+        warnings: warnings,
+    }
+    .Ok(out)
+}
+
+// ---- queue processing ----
+
+pub struct IntegrateItem {
+    pub graft: str,
+    pub target: str,
+    pub state: str,
+    pub code: str,
+    pub commit: Option<str>,
+    pub commits: Vec<str>,
+    pub landing: Option<Landing>,
+    pub checkout: Option<CheckoutState>,
+    pub output: str,
+}
+
+pub struct IntegrateRun {
+    pub items: Vec<IntegrateItem>,
+    pub output: str,
+    pub all_ok: bool,
+    pub ungated: bool,
+    pub warnings: Vec<str>,
+}
+
+pub fn item_json(it: IntegrateItem) -> str {
+    let commit_s = match it.commit.clone() { .Some(c) => "\"$c\"".clone(), .None => "null".clone() }
+    let commits_s = ""
+    let first = true
+    for c in it.commits {
+        if !first { commits_s.push(",") }
+        first = false
+        commits_s.push("\"$c\"")
+    }
+    let landing_s = match it.landing.clone() { .Some(l) => landing_json(l), .None => "null".clone() }
+    let checkout_s = match it.checkout.clone() { .Some(c) => "\"${c.kind}\"".clone(), .None => "null".clone() }
+    let out_s = int_json_escape(it.output.trim().clone())
+    "{\"graft\":\"${int_json_escape(it.graft)}\",\"target\":\"${int_json_escape(it.target)}\",\"state\":\"${it.state}\",\"code\":\"${it.code}\",\"commit\":$commit_s,\"commits\":[$commits_s],\"commit_count\":${it.commits.len()},\"landing\":$landing_s,\"checkout\":$checkout_s,\"output\":\"$out_s\"}"
+}
+
+pub fn item_from_outcome(entry: Integration, o: Outcome) -> IntegrateItem {
+    let code = outcome_code(o.clone())
+    IntegrateItem {
+        graft: entry.graft_name.clone(),
+        target: entry.target.clone(),
+        state: o.state.clone(),
+        code: code,
+        commit: o.commit.clone(),
+        commits: o.commits.clone(),
+        landing: o.landing.clone(),
+        checkout: o.checkout.clone(),
+        output: o.output.clone(),
+    }
+}
+
+pub fn prune_graft_silent(root: RootInfo, g: GraftRecord) needs { std.sys.Fs, std.os.Libc } {
+    let wd = graft_dir_static(root.clone(), g.clone())
+    match g.workdir {
+        .None => { if exists(wd.clone()) { std.sys.Fs.remove_tree(wd.clone()) catch { _ => () } } },
+        .Some(_) => (),
+    }
+    let pin = path_join(path_join(root.repo.commondir.clone(), "refs/graft".clone()), g.id.clone())
+    if exists(pin.clone()) { std.sys.Fs.remove(pin) catch { _ => () } }
+}
+
+pub fn process_integrate(root: RootInfo, opts: IntegrateOpts) -> IntegrateRun needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Random, std.os.Libc, RawFs } {
+    let output = "".clone()
+    let items: Vec<IntegrateItem> = Vec.new()
+    let warnings: Vec<str> = Vec.new()
+    let all_ok = true
+    let ungated = false
+    let db = open_store(root.db_path.clone()) ?? return IntegrateRun { items: items, output: "cannot open the store\n".clone(), all_ok: false, ungated: true, warnings: warnings }
+    let _rq = requeue_running(mut db)
+    // process queue in order
+    let guard: u64 = 0
+    while guard < 1000u64 {
+        guard += 1
+        let next = next_queued_integration(mut db).ok() ?? .None
+        let entry = match next {
+            .Some(e) => e,
+            .None => break,
+        }
+        let _sr = set_integration_state(mut db, entry.id, "running".clone(), "".clone(), .None)
+        let record_opt = find_graft_by_id(mut db, entry.graft_id.clone()).ok() ?? .None
+        let outcome = match record_opt {
+            .Some(r) => {
+                if r.state == "live" {
+                    let res = attempt(root.clone(), entry.clone(), r.clone(), opts.clone())
+                    match res {
+                        .Ok(o) => o,
+                        .Err(e) => {
+                            if e.contains("update-ref") {
+                                match attempt(root.clone(), entry.clone(), r.clone(), opts.clone()) {
+                                    .Ok(o) => o,
+                                    .Err(e2) => outcome_stop("failed".clone(), e2, "failed".clone()),
+                                }
+                            } else {
+                                outcome_stop("failed".clone(), e, "failed".clone())
+                            }
+                        },
+                    }
+                } else {
+                    outcome_stop("failed".clone(), "graft ${r.name} is ${r.state}, not live".clone(), "failed".clone())
+                }
+            },
+            .None => outcome_stop("failed".clone(), "the graft no longer exists".clone(), "failed".clone()),
+        }
+        let code = outcome_code(outcome.clone())
+        let _si = set_integration_state(mut db, entry.id, outcome.state.clone(), outcome.output.clone(), outcome.commit.clone())
+        ungated = ungated || outcome.ungated
+        items.push(item_from_outcome(entry.clone(), outcome.clone()))
+        let short = match outcome.commit.clone() { .Some(c) => short_n(c, 12), .None => "".clone() }
+        let st = pad_right(outcome.state.clone(), 8)
+        output.push("$st ${entry.graft_name} → ${entry.target} $short\n")
+        output.push(outcome_summary(outcome.clone()))
+        if outcome.state == "landed" {
+            if opts.prune {
+                let rp_opt = find_graft_by_id(mut db, entry.graft_id.clone()).ok() ?? .None
+                match rp_opt {
+                    .Some(rp) => {
+                        prune_graft_silent(root.clone(), rp.clone())
+                        let _dr = delete_graft_row(mut db, rp.id.clone())
+                    },
+                    .None => (),
+                }
+            } else {
+                let _s = set_graft_state(mut db, entry.graft_id.clone(), "integrated".clone(), now_ms())
+            }
+        } else if outcome.state != "checked" {
+            all_ok = false
+            for line in outcome.output.lines() {
+                output.push("    $line\n")
+            }
+        }
+        for w in outcome.warnings.clone() { warnings.push(w.clone()) }
+    }
+    db.close()
+    IntegrateRun { items: items, output: output, all_ok: all_ok, ungated: ungated, warnings: warnings }
+}
+
+fn record_from_entry(root: RootInfo, entry: Integration) -> GraftRecord {
+    let wd: Option<Vec<u8>> = .None
+    GraftRecord {
+        id: entry.graft_id.clone(),
+        name: entry.graft_name.clone(),
+        base_commit: "".clone(),
+        state: "integrated".clone(),
+        created_at: 0,
+        updated_at: 0,
+        backend: "reflink".clone(),
+        budded_from: .None,
+        blueprint: .None,
+        workdir: wd,
+        base_ref: .None,
+        kind: "graft".clone(),
+        refname: .None,
+        overlays: .None,
+    }
+}
+
+pub fn cmd_integrate(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, RawFs } {
+    let value_flags = va6("--root", "--onto", "--test", "--message", "-m", "--task")
+    let pos = positionals(args.clone(), value_flags.clone())
+    let opts = IntegrateOpts {
+        names: pos.clone(),
+        onto: flag_value(args.clone(), "--onto".clone()),
+        create_branch: flag_present(args.clone(), "--create-branch".clone()),
+        test_cmd: flag_value(args.clone(), "--test".clone()),
+        message: match flag_value(args.clone(), "--message".clone()) { .Some(m) => .Some(m), .None => flag_value(args.clone(), "-m".clone()) },
+        squash: flag_present(args.clone(), "--squash".clone()),
+        dry_run: flag_present(args.clone(), "--dry-run".clone()),
+        prune: flag_present(args.clone(), "--prune".clone()),
+        update_checkout: flag_present(args.clone(), "--update-checkout".clone()),
+        allow_dirty: flag_present(args.clone(), "--allow-dirty".clone()),
+        task: flag_value(args.clone(), "--task".clone()),
+        commit: flag_present(args.clone(), "--commit".clone()),
+        push: flag_present(args.clone(), "--push".clone()),
+        json: flag_present(args.clone(), "--json".clone()),
+    }
+    if opts.names.len() == 0 { return fail_code("invalid_arguments", "usage: graft integrate <graft>...") }
+    if opts.commit || opts.push {
+        let land_opts = LandOpts {
+            names: opts.names.clone(),
+            onto: opts.onto.clone(),
+            message: opts.message.clone(),
+            squash: opts.squash,
+            no_push: !opts.push,
+            prune: opts.prune,
+            allow_dirty: opts.allow_dirty,
+            dry_run: opts.dry_run,
+            json: opts.json,
+        }
+        return cmd_land_opts(ctx, land_opts)
+    }
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let target = match resolve_target(root.clone(), opts.onto.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return fail_code("failed", e),
+    }
+    match start_of(root.clone(), target.branch.clone(), opts.create_branch) {
+        .Err(e) => return fail_code("failed", e),
+        .Ok(_) => (),
+    }
+    if opts.task is .Some(t) {
+        if !exists(t.clone()) { return fail_code("invalid_arguments", "task file $t does not exist") }
+    }
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    for n in opts.names.clone() {
+        let rec_opt = find_graft(mut db, n.clone()).ok() ?? .None
+        match rec_opt {
+            .None => { db.close(); return fail_code("not_found", "no graft named $n") },
+            .Some(r) => {
+                if r.state != "live" {
+                    db.close()
+                    return fail_code("not_live", "graft $n is ${r.state}; only live grafts can be integrated")
+                }
+            },
+        }
+    }
+    for n in opts.names.clone() {
+        let rec = match find_graft(mut db, n.clone()).ok() ?? .None {
+            .Some(r) => r,
+            .None => { db.close(); return fail_code("not_found", "no graft named $n") },
+        }
+        let _enq = enqueue_integration(mut db, rec.id.clone(), n.clone(), target.branch.clone(), opts.message.clone(), opts.dry_run)
+    }
+    db.close()
+    let run = process_integrate(root.clone(), opts.clone())
+    let text = run.output.clone()
+    if opts.json {
+        let rs = ""
+        let first = true
+        for it in run.items.clone() {
+            if !first { rs.push(",") }
+            first = false
+            rs.push(item_json(it))
+        }
+        let gated = if run.ungated { "false" } else { "true" }
+        text = "{\"results\":[$rs],\"gated\":$gated,\"radar\":[]}\n".clone()
+    } else if run.ungated {
+        text.push("note: no test gate configured; grafts land untested (set [integrate] test in graft.toml)\n")
+    }
+    std.sys.Stdio.write_out(text) catch { _ => return 1 }
+    if !run.all_ok { return 1 }
+    0
+}
+
+// ---- graft queue ----
+
+fn int_json(i: Integration) -> str {
+    let commit_s = match i.commit.clone() { .Some(c) => "\"$c\"".clone(), .None => "null".clone() }
+    let msg_s = match i.message.clone() { .Some(m) => "\"${int_json_escape(m)}\"".clone(), .None => "null".clone() }
+    let dry = if i.dry_run { "true" } else { "false" }
+    "{\"id\":${i.id},\"state\":\"${i.state}\",\"graft\":\"${int_json_escape(i.graft_name)}\",\"target\":\"${int_json_escape(i.target)}\",\"commit\":$commit_s,\"dry_run\":$dry,\"message\":$msg_s,\"output\":\"${int_json_escape(i.output)}\",\"enqueued_at\":\"${i.enqueued_at}\",\"updated_at\":\"${i.updated_at}\"}"
+}
+
+pub fn cmd_queue(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    let limit_val = flag_value(args.clone(), "--limit".clone())
+    let limit: u64 = match limit_val { .Some(v) => std.num.parse_u64(v) ?? 20, .None => 20 }
+    let verbose = flag_present(args.clone(), "--verbose".clone()) || flag_present(args.clone(), "-v".clone())
+    let do_prune = flag_present(args.clone(), "--prune".clone())
+    let do_all = flag_present(args.clone(), "--all".clone())
+    let dry_run = flag_present(args.clone(), "--dry-run".clone())
+    let want_json = flag_present(args.clone(), "--json".clone())
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let all_opt = queue_all_integrations(mut db).ok()
+    let all = match all_opt {
+        .Some(v) => v,
+        .None => { db.close(); return fail_code("failed", "cannot read the queue") },
+    }
+    if all.len() == 0 {
+        db.close()
+        if want_json {
+            let t = "{\"requests\":[],\"total\":0,\"limit\":$limit}\n"
+            std.sys.Stdio.write_out(t) catch { _ => return 1 }
+        } else {
+            std.sys.Stdio.write_out("The integrate queue is empty.\n") catch { _ => return 1 }
+        }
+        return 0
+    }
+    let out_text = "".clone()
+    if do_prune {
+        let chosen: Vec<Integration> = Vec.new()
+        let reasons: Vec<str> = Vec.new()
+        for i in all.clone() {
+            if do_all {
+                chosen.push(i.clone())
+                reasons.push("cleared by --all".clone())
+            } else {
+                if i.state == "landed" || i.state == "checked" { continue }
+                let gopt = find_graft_by_id(mut db, i.graft_id.clone()).ok() ?? .None
+                match gopt {
+                    .None => { chosen.push(i.clone()); reasons.push("its graft no longer exists".clone()) },
+                    .Some(r) => {
+                        if r.state != "live" {
+                            chosen.push(i.clone())
+                            reasons.push("its graft is ${r.state}, not live".clone())
+                        }
+                    },
+                }
+            }
+        }
+        if chosen.len() == 0 {
+            let rw = plural_word(all.len(), "request".clone(), "requests".clone())
+            out_text.push("Nothing to prune: no request's graft is gone or no longer live; ${all.len()} $rw in the queue.\n")
+            if want_json {
+                let dry_s0 = if dry_run { "true" } else { "false" }
+                out_text = "{\"prune\":true,\"dry_run\":$dry_s0,\"removed\":[],\"removed_count\":0,\"remaining\":${all.len()}}\n"
+            }
+        } else {
+            if !dry_run {
+                for i in chosen.clone() {
+                    let _d = delete_integration(mut db, i.id)
+                }
+            }
+            let verb = if dry_run { "would remove".clone() } else { "removed".clone() }
+            let rw = plural_word(chosen.len(), "request".clone(), "requests".clone())
+            out_text.push("$verb ${chosen.len()} $rw:\n")
+            let k: u64 = 0
+            while k < chosen.len() {
+                let i = chosen[k].clone()
+                let reason = reasons[k].clone()
+                out_text.push("${i.id}  ${pad_right(i.state.clone(), 9)} ${pad_right(i.graft_name.clone(), 20)} ${pad_right(i.target.clone(), 20)} $reason\n")
+                k += 1
+            }
+            let left = if dry_run { all.len() } else { all.len() - chosen.len() }
+            let lw = plural_word(left, "request".clone(), "requests".clone())
+            out_text.push("$left $lw left in the queue.\n")
+            if want_json {
+                let removed = ""
+                let first = true
+                k = 0
+                while k < chosen.len() {
+                    let i = chosen[k].clone()
+                    if !first { removed.push(",") }
+                    first = false
+                    removed.push("{\"id\":${i.id},\"state\":\"${i.state}\",\"graft\":\"${int_json_escape(i.graft_name)}\",\"target\":\"${int_json_escape(i.target)}\",\"reason\":\"${int_json_escape(reasons[k].clone())}\"}")
+                    k += 1
+                }
+                let dry_s = if dry_run { "true" } else { "false" }
+                out_text = "{\"prune\":true,\"dry_run\":$dry_s,\"removed\":[$removed],\"removed_count\":${chosen.len()},\"remaining\":$left}\n"
+            }
+        }
+        db.close()
+        std.sys.Stdio.write_out(out_text) catch { _ => return 1 }
+        return 0
+    }
+    let total = all.len()
+    let start = if total > limit { total - limit } else { 0 }
+    let table = pad_left("ID".clone(), 4)
+    let h_state = pad_right("STATE".clone(), 9)
+    let h_graft = pad_right("GRAFT".clone(), 20)
+    let h_target = pad_right("TARGET".clone(), 20)
+    let h_commit = pad_right("COMMIT".clone(), 12)
+    table.push("  $h_state $h_graft $h_target $h_commit WHEN\n")
+    let json_reqs = ""
+    let jfirst = true
+    let k = start
+    while k < total {
+        let i = all[k].clone()
+        let state_s = if i.dry_run && i.state == "queued" { "queued*".clone() } else { i.state.clone() }
+        let commit_s = match i.commit.clone() { .Some(c) => short_n(c, 12), .None => "".clone() }
+        let id_s = pad_left("${i.id}".clone(), 4)
+        let st_p = pad_right(state_s.clone(), 9)
+        let gn_p = pad_right(i.graft_name.clone(), 20)
+        let tg_p = pad_right(i.target.clone(), 20)
+        let cm_p = pad_right(commit_s, 12)
+        let when = rfc3339(i.updated_at)
+        table.push("$id_s  $st_p $gn_p $tg_p $cm_p $when\n")
+        let stopped = i.state == "conflict" || i.state == "failed"
+        if stopped || (verbose && !i.output.is_empty()) {
+            let lines = i.output.lines()
+            let shown = if verbose { lines.len() } else { if lines.len() > 3 { 3 } else { lines.len() } }
+            let li: u64 = 0
+            while li < shown {
+                table.push("        ${lines[li]}\n")
+                li += 1
+            }
+            if !verbose && lines.len() > shown {
+                table.push("        ... (graft queue --verbose for all ${lines.len()} lines)\n")
+            }
+        }
+        if want_json {
+            if !jfirst { json_reqs.push(",") }
+            jfirst = false
+            json_reqs.push(int_json(i.clone()))
+        }
+        k += 1
+    }
+    if want_json {
+        out_text = "{\"requests\":[$json_reqs],\"total\":$total,\"limit\":$limit}\n".clone()
+    } else {
+        out_text = table
+    }
+    db.close()
+    std.sys.Stdio.write_out(out_text) catch { _ => return 1 }
+    0
+}
+
+fn pad_left(s: str, width: u64) -> str {
+    if s.len() >= width { return s.clone() }
+    let out = ""
+    let i = s.len()
+    while i < width { out.push(" "); i += 1 }
+    out.push(s.clone())
+    out
+}
+
+// ---- graft rebase ----
+
+fn rebase_notes_output(notes: Vec<str>) -> str {
+    let kept: Vec<str> = Vec.new()
+    let sidecars: Vec<str> = Vec.new()
+    let conflicts: Vec<str> = Vec.new()
+    for n in notes {
+        if n.starts_with("kept ") { kept.push(n.clone()) }
+        else if n.starts_with("sidecar ") { sidecars.push(n.clone()) }
+        else { conflicts.push(n.clone()) }
+    }
+    let out = ""
+    if kept.len() > 0 {
+        out.push("Kept (a change wins over a deletion):\n")
+        for k in kept { out.push("  $k\n") }
+    }
+    if sidecars.len() > 0 {
+        out.push("Sidecars:\n")
+        for s in sidecars { out.push("  $s\n") }
+    }
+    if conflicts.len() > 0 {
+        out.push("Conflicts to resolve in the graft (marked with <<<<<<<):\n")
+        for c in conflicts { out.push("  $c\n") }
+    }
+    out
+}
+
+pub fn cmd_rebase(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, RawFs } {
+    let pos = positionals(args.clone(), ["--root".clone(), "--onto".clone()])
+    if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft rebase <graft> [--onto <branch>]") }
+    let want_json = flag_present(args.clone(), "--json".clone())
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let rec = match find_graft(mut db, pos[0].clone()).ok() ?? .None {
+        .Some(r) => r,
+        .None => { db.close(); return fail_code("not_found", "no graft named ${pos[0]}") },
+    }
+    if rec.state != "live" {
+        db.close()
+        return fail_code("not_live", "graft ${pos[0]} is ${rec.state}; only live grafts can be rebased")
+    }
+    let target = match resolve_target(root.clone(), flag_value(args.clone(), "--onto".clone())) {
+        .Ok(t) => t,
+        .Err(e) => { db.close(); return fail_code("failed", e) },
+    }
+    let head = match branch_head(root.clone(), target.branch.clone()) {
+        .Some(h) => h,
+        .None => { db.close(); return fail_code("failed", "no branch ${target.branch} in Root") },
+    }
+    if head == rec.base_commit {
+        db.close()
+        if want_json {
+            let js = "{\"graft\":\"${rec.name}\",\"target\":\"${target.branch}\",\"base\":\"$head\",\"already_based\":true,\"rebased\":false,\"notes\":[]}\n"
+            std.sys.Stdio.write_out(js) catch { _ => return 1 }
+        } else {
+            std.sys.Stdio.write_out("graft ${rec.name} is already based on ${target.branch} (${short_n(head.clone(), 7)})\n") catch { _ => return 1 }
+        }
+        return 0
+    }
+    let dir = graft_dir_static(root.clone(), rec.clone())
+    let diffs = diff_for_graft(root.clone(), rec.clone())
+    let touched: Set<str> = Set.new()
+    for d in diffs.clone() { touched.insert(d.path.clone()) }
+    let root_changes = diff_between_commits(root.clone(), rec.base_commit.clone(), head.clone())
+    for rc in root_changes.clone() {
+        if touched.contains(rc.path.clone()) { continue }
+        match rc.new.clone() {
+            .Some(content) => write_fs_entry(path_join(dir.clone(), rc.path.clone()), .Some(content), rc.is_link, rc.mode.clone()),
+            .None => write_fs_entry(path_join(dir.clone(), rc.path.clone()), .None, false, "100644".clone()),
+        }
+    }
+    let scratch = path_join(root.dir.clone(), "integrate".clone())
+    let _mk = std.sys.Fs.make_dir_all(scratch.clone()) catch { _ => () }
+    let mergiraf = detect_mergiraf()
+    let notes: Vec<str> = Vec.new()
+    for d in diffs.clone() {
+        let ours = blob_at_path(root.repo.clone(), head.clone(), d.path.clone())
+        let res = merge_file(d.path.clone(), d.old.clone(), ours, d.new.clone(), scratch.clone(), mergiraf.clone())
+        let target_path = path_join(dir.clone(), d.path.clone())
+        if res.kind == "clean" {
+            write_fs_entry(target_path, res.contents, d.is_link, d.mode.clone())
+        } else if res.kind == "kept" {
+            write_fs_entry(target_path, res.contents, d.is_link, d.mode.clone())
+            let desc = if res.side == "graft" { "the graft has Root's version" } else { "the graft keeps its version" }
+            notes.push("kept ${d.path}: $desc")
+        } else {
+            match res.contents {
+                .Some(m) => write_fs_entry(target_path, .Some(m), d.is_link, d.mode.clone()),
+                .None => (),
+            }
+            notes.push("${d.path}: ${res.reason}")
+        }
+    }
+    let _reset = git_out(dir.clone(), ["reset".clone(), "-q".clone(), "--mixed".clone(), head.clone()])
+    let pin = path_join(path_join(root.repo.commondir.clone(), "refs/graft".clone()), rec.id.clone())
+    let _pinw = write_bytes(pin, std.bytes.of_str("$head\n"), 420)
+    let _ub = update_graft_base(mut db, rec.id.clone(), head.clone())
+    db.close()
+    if want_json {
+        let ns = ""
+        let first = true
+        for n in notes.clone() {
+            if !first { ns.push(",") }
+            first = false
+            ns.push("\"${int_json_escape(n)}\"")
+        }
+        let js = "{\"graft\":\"${rec.name}\",\"target\":\"${target.branch}\",\"base\":\"$head\",\"already_based\":false,\"rebased\":true,\"notes\":[$ns]}\n"
+        std.sys.Stdio.write_out(js) catch { _ => return 1 }
+    } else {
+        let out = "Rebased graft ${rec.name} onto ${target.branch} (${short_n(head.clone(), 7)})\n"
+        out.push(rebase_notes_output(notes))
+        std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    }
+    0
+}
+
+// ---- graft land (ADR 0058) ----
+
+pub struct LandOpts {
+    pub names: Vec<str>,
+    pub onto: Option<str>,
+    pub message: Option<str>,
+    pub squash: bool,
+    pub no_push: bool,
+    pub prune: bool,
+    pub allow_dirty: bool,
+    pub dry_run: bool,
+    pub json: bool,
+}
+
+pub struct LandedDone {
+    pub name: str,
+    pub integration: Integration,
+}
+
+pub fn cmd_land(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, RawFs } {
+    let pos = positionals(args.clone(), ["--root".clone(), "--onto".clone(), "--message".clone(), "-m".clone()])
+    let opts = LandOpts {
+        names: pos.clone(),
+        onto: flag_value(args.clone(), "--onto".clone()),
+        message: match flag_value(args.clone(), "--message".clone()) { .Some(m) => .Some(m), .None => flag_value(args.clone(), "-m".clone()) },
+        squash: flag_present(args.clone(), "--squash".clone()),
+        no_push: flag_present(args.clone(), "--no-push".clone()),
+        prune: flag_present(args.clone(), "--prune".clone()),
+        allow_dirty: flag_present(args.clone(), "--allow-dirty".clone()),
+        dry_run: flag_present(args.clone(), "--dry-run".clone()),
+        json: flag_present(args.clone(), "--json".clone()),
+    }
+    if opts.names.len() == 0 { return fail_code("invalid_arguments", "usage: graft land <graft>...") }
+    cmd_land_opts(ctx, opts)
+}
+
+fn in_history(root_dir: str, branch: str, commit: str) -> bool needs { std.sys.Process } {
+    if commit.is_empty() { return false }
+    let r = git_out(root_dir, va4("merge-base".clone(), "--is-ancestor".clone(), commit.clone(), branch.clone()))
+    r.ok
+}
+
+fn upstream_of(root_dir: str, branch: str) -> Result<(str, str), (str, str)> needs { std.sys.Process } {
+    let r = git_out(root_dir.clone(), ["rev-parse".clone(), "--abbrev-ref".clone(), "--symbolic-full-name".clone(), "@{upstream}".clone()])
+    if !r.ok {
+        return .Err(("no_upstream".clone(), "${branch} has no upstream branch, and graft land only pushes to the upstream a branch is configured for. Set one with `git push -u <remote> <branch>`, or land without pushing with `graft land --no-push`".clone()))
+    }
+    let full = r.stdout.trim().clone()
+    let slash = match find_sub(full.clone(), "/".clone()) {
+        .Some(i) => i,
+        .None => return .Err(("no_upstream".clone(), "${branch}'s upstream is $full, which names no remote branch".clone())),
+    }
+    let remote = full[0..slash].clone()
+    let rb = full[slash + 1..].clone()
+    if rb != branch {
+        return .Err(("no_upstream".clone(), "${branch}'s upstream is $full, so pushing would update $rb; graft land pushes only the branch it lands on. Set ${branch}'s own upstream, or land without pushing with --no-push".clone()))
+    }
+    let remotes = git_ok_text(root_dir.clone(), ["remote".clone()]) ?? "".clone()
+    let known = false
+    for l in remotes.lines() { if l.trim() == remote { known = true } }
+    if !known {
+        return .Err(("no_upstream".clone(), "$full names $remote, which is not a remote of this repository".clone()))
+    }
+    .Ok((remote, rb))
+}
+
+fn land_commit_message(given: Option<str>, live: Vec<GraftRecord>, paths: Vec<str>) -> str {
+    match given {
+        .Some(g) => g.clone(),
+        .None => {
+            let subject = if live.len() == 0 {
+                let n = paths.len()
+                let w = if n == 1 { "file".clone() } else { "files".clone() }
+                "chore: integrate $n changed $w".clone()
+            } else if live.len() == 1 {
+                "chore: integrate graft ${live[0].name}".clone()
+            } else {
+                let names = ""
+                let first = true
+                for r in live.clone() {
+                    if !first { names.push(", ") }
+                    first = false
+                    names.push(r.name.clone())
+                }
+                "chore: integrate grafts $names".clone()
+            }
+            let body = ""
+            for r in live {
+                body.push("Graft: ${r.name} ${r.id}\n")
+            }
+            "$subject\n\n$body".clone()
+        },
+    }
+}
+
+fn commit_paths(root_dir: str, paths: Vec<str>, message: str) -> Result<str, str> needs { std.sys.Process } {
+    let add_args: Vec<str> = Vec.new()
+    add_args.push("add".clone()); add_args.push("-A".clone()); add_args.push("--".clone())
+    for p in paths.clone() { add_args.push(p.clone()) }
+    let add2 = git_out(root_dir.clone(), add_args)
+    if !add2.ok { return .Err("staging the landed files failed: ${add2.stderr.trim()}") }
+    let cm_args: Vec<str> = Vec.new()
+    cm_args.push("commit".clone()); cm_args.push("-q".clone()); cm_args.push("-m".clone()); cm_args.push(message.clone()); cm_args.push("--".clone())
+    for p in paths { cm_args.push(p.clone()) }
+    let cm = git_out(root_dir.clone(), cm_args)
+    if !cm.ok { return .Err("committing the landed files failed: ${cm.stderr.trim()}") }
+    let head = git_ok_text(root_dir, va2("rev-parse".clone(), "HEAD".clone())) ?? return .Err("cannot read HEAD".clone())
+    .Ok(head)
+}
+
+fn land_message_subject(message: str) -> str {
+    let lines = message.lines()
+    if lines.len() > 0 { lines[0].clone() } else { "".clone() }
+}
+
+pub fn cmd_land_opts(ctx: Ctx, opts: LandOpts) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.sys.Random, std.os.Libc, RawFs } {
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let root_dir = root.repo.workdir.clone()
+    let names_joined = ""
+    let njf = true
+    for n in opts.names.clone() { if !njf { names_joined.push(" ") }; njf = false; names_joined.push(n.clone()) }
+    let target = match resolve_target(root.clone(), opts.onto.clone()) {
+        .Ok(t) => t,
+        .Err(e) => return fail_code("failed", e),
+    };
+    let branch = target.branch.clone()
+    match current_branch_root(root_dir.clone()) {
+        .Some(b) => {
+            if b != branch {
+                return fail_code("not_checked_out", "Root has $b checked out, not $branch; graft land lands into the branch Root has checked out. Check it out, or use `graft integrate --onto <branch>` to land on a branch Root does not hold")
+            }
+        },
+        .None => return fail_code("not_checked_out", "Root's HEAD is detached, so there is no branch to land on; check one out, or use `graft integrate --onto <branch>`"),
+    }
+    let upstream_res: Result<(str, str), (str, str)> = if opts.no_push { .Ok(("".clone(), "".clone())) } else { upstream_of(root_dir.clone(), branch.clone()) }
+    let upstream_pair = match upstream_res {
+        .Ok(p) => p,
+        .Err(e) => return fail_code(e.0, e.1),
+    }
+    let has_upstream = !opts.no_push
+    let remote = upstream_pair.0.clone()
+    let rb = upstream_pair.1.clone()
+    // classify grafts
+    let live: Vec<GraftRecord> = Vec.new()
+    let done: Vec<LandedDone> = Vec.new()
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    for n in opts.names.clone() {
+        let rec_opt = find_graft(mut db, n.clone()).ok() ?? .None
+        match rec_opt {
+            .None => { db.close(); return fail_code("not_found", "no graft named $n") },
+            .Some(r) => {
+                if r.state == "live" {
+                    live.push(r.clone())
+                } else {
+                    let ll = last_landed_integration(mut db, r.id.clone()).ok() ?? .None
+                    match ll {
+                        .Some(i) => done.push(LandedDone { name: n.clone(), integration: i }),
+                        .None => { db.close(); return fail_code("not_live", "graft $n is ${r.state} and has not landed; graft land lands live grafts") },
+                    }
+                }
+            },
+        }
+    }
+    let before = match branch_head(root.clone(), branch.clone()) { .Some(h) => h, .None => { db.close(); return fail_code("failed", "no branch $branch in Root") } }
+    // enqueue live grafts
+    if live.len() > 0 {
+        for r in live.clone() {
+            let _e = enqueue_integration(mut db, r.id.clone(), r.name.clone(), branch.clone(), opts.message.clone(), opts.dry_run)
+        }
+    }
+    db.close()
+    let steps: Vec<str> = Vec.new()
+    let results: Vec<IntegrateItem> = Vec.new()
+    let code = if live.len() == 0 { "already_landed".clone() } else { "landed".clone() }
+    let stop = false
+    let failed_msg: Option<str> = .None
+    let stopped_reason: Option<str> = .None
+    let warnings: Vec<str> = Vec.new()
+    let notes: Vec<str> = Vec.new()
+    for d in done.clone() {
+        let commit = match d.integration.commit.clone() { .Some(c) => c.clone(), .None => "".clone() }
+        let short = short_n(commit.clone(), 12)
+        if !in_history(root_dir.clone(), branch.clone(), commit.clone()) {
+            let note = "graft ${d.name} landed $short on ${d.integration.target}, which is no longer in ${branch}'s history (a rebase or amend since then). If its changes are missing, bring it back with `graft reopen ${d.name}` and land it again."
+            warnings.push(note.clone())
+            steps.push("integrate: $note")
+            code = "landed_rewritten".clone()
+            results.push(IntegrateItem { graft: d.name.clone(), target: branch.clone(), state: "landed".clone(), code: "landed_rewritten".clone(), commit: .Some(commit.clone()), commits: Vec.new(), landing: .None, checkout: .None, output: "".clone() })
+        } else {
+            steps.push("integrate: graft ${d.name} already landed $short on ${d.integration.target}")
+            results.push(IntegrateItem { graft: d.name.clone(), target: branch.clone(), state: "landed".clone(), code: "already_landed".clone(), commit: .Some(commit.clone()), commits: Vec.new(), landing: .None, checkout: .None, output: "".clone() })
+        }
+    }
+    if live.len() > 0 {
+        let iopts = IntegrateOpts {
+            names: opts.names.clone(),
+            onto: .Some(branch.clone()),
+            create_branch: false,
+            test_cmd: .None,
+            message: opts.message.clone(),
+            squash: opts.squash,
+            dry_run: opts.dry_run,
+            prune: opts.prune,
+            update_checkout: true,
+            allow_dirty: opts.allow_dirty,
+            task: .None,
+            commit: false,
+            push: false,
+            json: false,
+        }
+        let run = process_integrate(root.clone(), iopts)
+        for w in run.warnings.clone() { warnings.push(w.clone()) }
+        let verb = if opts.dry_run { "would land".clone() } else { "integrate".clone() }
+        for it in run.items.clone() {
+            results.push(it.clone())
+            let ok = it.state == "landed" || it.state == "checked"
+            if ok {
+                let short = match it.commit.clone() { .Some(c) => " ${short_n(c, 12)}".clone(), .None => "".clone() }
+                let cnt = it.commits.len()
+                let w = if cnt == 1 { "".clone() } else { "s".clone() }
+                steps.push("$verb: ${it.graft} → $branch$short ($cnt commit$w)")
+            } else if it.code == "nothing_to_integrate" {
+                code = "nothing_to_land".clone()
+                steps.push("$verb: graft ${it.graft} has nothing to land (no changes since its base)")
+                failed_msg = .Some("graft ${it.graft} has nothing to land: no changes since its base".clone())
+                stopped_reason = .Some("graft ${it.graft} has nothing to land: no changes since its base".clone())
+                stop = true
+            } else {
+                code = "landing_failed".clone()
+                steps.push("$verb: ${it.graft} → $branch stopped (${it.code})")
+                failed_msg = .Some(it.output.trim().clone())
+                stopped_reason = .Some(it.output.trim().clone())
+                stop = true
+            }
+        }
+    }
+    let after = if opts.dry_run { before.clone() } else { match branch_head(root.clone(), branch.clone()) { .Some(h) => h, .None => before.clone() } }
+    let landing: Landing = if opts.dry_run {
+        Landing { changes: Vec.new() }
+    } else {
+        match landing_between(root_dir.clone(), before.clone(), after.clone()) { .Ok(l) => l, .Err(_) => Landing { changes: Vec.new() } }
+    }
+    let committed: Option<str> = .None
+    let pushed = false
+    if !stop && !opts.dry_run {
+        let lpaths = landing_paths(landing.clone())
+        if lpaths.len() == 0 {
+            steps.push("commit: nothing new on the branch to commit")
+        } else {
+            let short_after = short_n(after.clone(), 12)
+            let cs = checkout_state(root_dir.clone(), after.clone(), lpaths.clone())
+            if cs.kind == "current" {
+                steps.push("commit: Root's $branch is at $short_after, nothing uncommitted")
+            } else if cs.kind == "not_updated" {
+                steps.push("commit: Root's checkout did not follow $branch to $short_after; catch it up with `git -C $root_dir merge --ff-only $short_after`")
+            } else {
+                let msg = land_commit_message(opts.message.clone(), live.clone(), lpaths.clone())
+                match commit_paths(root_dir.clone(), lpaths.clone(), msg.clone()) {
+                    .Ok(sha) => {
+                        committed = .Some(sha.clone())
+                        let subj = land_message_subject(msg)
+                        steps.push("commit: committed ${short_n(sha, 12)} on $branch ($subj)")
+                    },
+                    .Err(e) => {
+                        stop = true
+                        code = "commit_failed".clone()
+                        failed_msg = .Some(e.clone())
+                        steps.push("commit: failed ($e)")
+                    },
+                }
+            }
+        }
+    }
+    if !stop && has_upstream {
+        let full = "$remote/$rb"
+        let short_after = short_n(after.clone(), 12)
+        if opts.dry_run {
+            steps.push("push: would push $branch to $full")
+        } else {
+            let refspec = "refs/heads/$branch:refs/heads/$rb".clone()
+            let r = git_out(root_dir.clone(), ["push".clone(), remote.clone(), refspec])
+            if r.ok {
+                let at = git_ok_text(root_dir.clone(), ["rev-parse".clone(), "refs/remotes/$full".clone()]) ?? "".clone()
+                let short_at = short_n(at, 12)
+                let line = if r.stderr.contains("Everything up-to-date") {
+                    "push: $full already at $short_at".clone()
+                } else {
+                    "push: $full now at $short_at".clone()
+                }
+                steps.push(line)
+                pushed = true
+            } else {
+                let why = ""
+                for l in r.stderr.lines() {
+                    let t = l.trim()
+                    if t.contains("rejected") || t.contains("non-fast-forward") || t.contains("fetch first") || t.contains("stale info") || t.starts_with("fatal:") || t.starts_with("error:") { why = t.clone(); break }
+                }
+                if why.is_empty() {
+                    let last = r.stderr.lines()
+                    if last.len() > 0 { why = last[last.len() - 1].trim().clone() }
+                }
+                let rejected = r.stderr.contains("rejected") || r.stderr.contains("non-fast-forward") || r.stderr.contains("fetch first") || r.stderr.contains("stale info")
+                if rejected {
+                    steps.push("push: rejected by $full")
+                    code = "push_rejected".clone()
+                    failed_msg = .Some("$full has commits this branch does not ($why). The landing is committed locally at $short_after and is safe; reconcile, then land again:\n  git -C $root_dir pull --rebase\n  graft land $names_joined".clone())
+                } else {
+                    steps.push("push: failed ($why)")
+                    code = "push_failed".clone()
+                    failed_msg = .Some("the landing is committed locally at $short_after but did not reach $full: $why".clone())
+                }
+                stop = true
+            }
+        }
+    }
+    if stopped_reason is .Some(sr) {
+        let sr2 = sr.clone()
+        if !sr2.is_empty() { steps.push("stopped: $sr2") }
+    }
+    if !landing.changes.is_empty() { steps.push("landing: ${landing_summary(landing.clone())}") }
+    let summary = if opts.dry_run {
+        "would land on $branch; nothing was committed or pushed (dry run)\n".clone()
+    } else if stop {
+        let tgt = if has_upstream { "$remote/$rb".clone() } else { branch.clone() }
+        let short_after = short_n(after.clone(), 12)
+        "landing stopped; $branch is at $short_after and $tgt was not updated\n"
+    } else {
+        let tgt = if has_upstream { "; pushed to $remote/$rb".clone() } else { "".clone() }
+        let short_after = short_n(after.clone(), 12)
+        "landed $names_joined on $branch$tgt ($short_after)\n"
+    }
+    if opts.json {
+        let upstream_json = if has_upstream { "\"$remote/$rb\"".clone() } else { "null".clone() }
+        let commit_json = if stop { "null".clone() } else { "\"$after\"".clone() }
+        let committed_json = match committed.clone() { .Some(c) => "\"$c\"".clone(), .None => "null".clone() }
+        let res_s = ""
+        let rf = true
+        for it in results.clone() {
+            if !rf { res_s.push(",") }
+            rf = false
+            let commit_s2 = match it.commit.clone() { .Some(c) => "\"$c\"".clone(), .None => "null".clone() }
+            let commits_s2 = ""
+            let cf = true
+            for c in it.commits { if !cf { commits_s2.push(",") }; cf = false; commits_s2.push("\"$c\"") }
+            let landing_s2 = match it.landing.clone() { .Some(l) => landing_json(l), .None => "null".clone() }
+            res_s.push("{\"graft\":\"${int_json_escape(it.graft)}\",\"state\":\"${it.state}\",\"code\":\"${it.code}\",\"commit\":$commit_s2,\"commits\":[$commits_s2],\"landing\":$landing_s2}")
+        }
+        let steps_s = ""
+        let sf = true
+        for s in steps.clone() {
+            if !sf { steps_s.push(",") }
+            sf = false
+            steps_s.push("\"${int_json_escape(s)}\"")
+        }
+        let pj = if pushed { "true" } else { "false" }
+        let js = "{\"branch\":\"${int_json_escape(branch.clone())}\",\"target_source\":\"${target.source}\",\"upstream\":$upstream_json,\"code\":\"${int_json_escape(code)}\",\"commit\":$commit_json,\"committed\":$committed_json,\"landing\":${landing_json(landing.clone())},\"pushed\":$pj,\"results\":[$res_s],\"steps\":[$steps_s]}\n"
+        std.sys.Stdio.write_out(js) catch { _ => return 1 }
+        if stop { return 1 }
+        return 0
+    }
+    let src_desc = target_describe(target.source.clone())
+    let text = "land $names_joined → $branch (target from $src_desc)\n"
+    let si: u64 = 0
+    while si < steps.len() {
+        text.push("  ${si + 1}. ${steps[si]}\n")
+        si += 1
+    }
+    text.push(summary.clone())
+    std.sys.Stdio.write_out(text) catch { _ => return 1 }
+    if stop {
+        let em = match failed_msg.clone() { .Some(m) => m.trim().clone(), .None => summary.trim().clone() }
+        std.sys.Stdio.eprintln("graft: error: [$code] $em".clone())
+        return 1
+    }
+    0
+}
+
+// ---- git-backed tree read helpers (for commit trees in graft repos) ----
+
+pub fn git_ls_tree(repo_dir: str, rev: str) -> Map<str, TreeFile> needs { std.sys.Process } {
+    let map: Map<str, TreeFile> = Map.new()
+    let r = git_out(repo_dir, va4("ls-tree", "-r", "-z", rev))
+    if !r.ok { return map }
+    for rec in r.stdout.split("\u{0}") {
+        if rec.is_empty() { continue }
+        // mode type sha\tpath
+        let tab = match find_sub(rec.clone(), "\t") { .Some(t) => t, .None => continue }
+        let meta = rec[0..tab].clone()
+        let path = rec[tab + 1..].clone()
+        let sp1 = match find_sub(meta.clone(), " ") { .Some(s) => s, .None => continue }
+        let rest = meta[sp1 + 1..].clone()
+        let sp2 = match find_sub(rest.clone(), " ") { .Some(s) => s, .None => continue }
+        let mode = meta[0..sp1].clone()
+        let sha = rest[sp2 + 1..].clone()
+        map.insert(path, TreeFile { path: "".clone(), mode: mode, sha: sha })
+    }
+    map
+}
+
+pub fn git_cat_blob(repo_dir: str, sha: str) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let cmd2 = git_cmd(repo_dir, va3("cat-file", "blob", sha))
+    let r = try { std.sys.run_bytes(cmd2, 256 * 1024 * 1024)? } catch { _ => return .None }
+    let code = match r.status { .Code { code } => code.to_i32(), _ => -1 }
+    if code != 0 { return .None }
+    .Some(bytes_to_vec(r.stdout.view_of()))
+}
+
+pub fn diff_between_commits_git(repo_dir: str, parent: str, commit: str) -> Vec<FileDiff> needs { std.sys.Process } {
+    let pmap = git_ls_tree(repo_dir.clone(), parent)
+    let cmap = git_ls_tree(repo_dir.clone(), commit)
+    let paths: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    for p in cmap.keys() { seen.insert(p.clone()); paths.push(p.clone()) }
+    for p in pmap.keys() { if !seen.contains(p.clone()) { paths.push(p.clone()) } }
+    paths.sort()
+    let out: Vec<FileDiff> = Vec.new()
+    for p in paths {
+        let pf = pmap.lookup(p.clone())
+        let cf = cmap.lookup(p.clone())
+        let same = match (pf.clone(), cf.clone()) {
+            (.Some(a), .Some(b)) => a.sha == b.sha && a.mode == b.mode,
+            (.None, .None) => true,
+            _ => false,
+        }
+        if same { continue }
+        let old_mode_s: Option<str> = match pf.clone() { .Some(f) => .Some(f.mode.clone()), .None => .None }
+        let new_mode_s: Option<str> = match cf.clone() { .Some(f) => .Some(f.mode.clone()), .None => .None }
+        let old_is_link = match old_mode_s.clone() { .Some(m) => m == "120000", .None => false }
+        let is_link = match new_mode_s.clone() { .Some(m) => m == "120000", .None => old_is_link }
+        let old_bytes: Option<Vec<u8>> = match pf.clone() { .Some(f) => git_cat_blob(repo_dir.clone(), f.sha.clone()), .None => .None }
+        let new_bytes: Option<Vec<u8>> = match cf.clone() { .Some(f) => git_cat_blob(repo_dir.clone(), f.sha.clone()), .None => .None }
+        let kind = match (pf.clone(), cf.clone()) {
+            (.None, .Some(_)) => "A".clone(),
+            (.Some(_), .None) => "D".clone(),
+            _ => "M".clone(),
+        }
+        let mode = match new_mode_s.clone() { .Some(m) => m.clone(), .None => match old_mode_s.clone() { .Some(m) => m.clone(), .None => "100644".clone() } }
+        out.push(FileDiff { path: p.clone(), old: old_bytes, new: new_bytes, mode: mode, old_mode: old_mode_s, kind: kind, is_link: is_link, old_is_link: old_is_link })
+    }
+    out
+}
+
+pub fn diff_worktree_against_git(repo_dir: str, wd: str, commit: str) -> Vec<FileDiff> needs { std.sys.Process, std.sys.Fs } {
+    let base_map = git_ls_tree(repo_dir.clone(), commit)
+    let work_files = walk_worktree(wd.clone())
+    let cur_map: Map<str, FsEntry> = Map.new()
+    for w in work_files {
+        match read_fs_entry(path_join(wd.clone(), w.path.clone())) {
+            .Some(e) => cur_map.insert(w.path.clone(), e),
+            .None => (),
+        }
+    }
+    let paths: Vec<str> = Vec.new()
+    let seen: Set<str> = Set.new()
+    for p in cur_map.keys() { seen.insert(p.clone()); paths.push(p.clone()) }
+    for p in base_map.keys() { if !seen.contains(p.clone()) { paths.push(p.clone()) } }
+    paths.sort()
+    let out: Vec<FileDiff> = Vec.new()
+    for p in paths {
+        let bf = base_map.lookup(p.clone())
+        let cf = cur_map.lookup(p.clone())
+        let same = match (bf.clone(), cf.clone()) {
+            (.Some(b), .Some(c)) => b.sha == blob_sha_of_bytes(c.contents.view_of()) && b.mode == c.mode,
+            (.None, .None) => true,
+            _ => false,
+        }
+        if same { continue }
+        let old_mode_s: Option<str> = match bf.clone() { .Some(f) => .Some(f.mode.clone()), .None => .None }
+        let new_mode_s: Option<str> = match cf.clone() { .Some(c) => .Some(c.mode.clone()), .None => .None }
+        let old_is_link = match old_mode_s.clone() { .Some(m) => m == "120000", .None => false }
+        let is_link = match new_mode_s.clone() { .Some(m) => m == "120000", .None => old_is_link }
+        let old_bytes: Option<Vec<u8>> = match bf.clone() { .Some(f) => git_cat_blob(repo_dir.clone(), f.sha.clone()), .None => .None }
+        let new_bytes: Option<Vec<u8>> = match cf.clone() { .Some(c) => .Some(c.contents.clone()), .None => .None }
+        let kind = match (bf.clone(), cf.clone()) {
+            (.None, .Some(_)) => "A".clone(),
+            (.Some(_), .None) => "D".clone(),
+            _ => "M".clone(),
+        }
+        let mode = match new_mode_s.clone() { .Some(m) => m.clone(), .None => match old_mode_s.clone() { .Some(m) => m.clone(), .None => "100644".clone() } }
+        out.push(FileDiff { path: p.clone(), old: old_bytes, new: new_bytes, mode: mode, old_mode: old_mode_s, kind: kind, is_link: is_link, old_is_link: old_is_link })
+    }
+    out
+}

@@ -37,7 +37,7 @@ Blood as it stands (no such item yet).
 | 11 | graft-blueprint: layers (`[[layer]]`, layer cache, trust) | done for layers — `[[layer]]` parsing/validation, content-keyed cache, build once and reuse, reflink-or-copy sharing, `.git/info/exclude`, `[shell] program`, `graft trust`, `graft gc` (never removes referenced layers); lock held by in-process registry + OS flock (ADR 0092) | layer key and 242-file layer tree byte-identical to Rust on the `rust` fixture; build-once/reuse, unsafe-path, tracked-path, failing-build and gc parity checked | table below |
 | 12 | graft-mcp: 36 tools + radar resources (ADR 0019/0088/0089) | partial — stdio JSON-RPC server with the exact tools/list snapshot and `graft://radar` resources; 14 tools run the Blood CLI, 22 return a clear refusal naming the unported seam | initialize/tools/list/resources and list/path/status/diff/init/new/prune match Rust on the same fixture; JSON bodies are subsets | `results/mcp.csv` (`mcp_bench.py`) |
 | 13 | graft-daemon: graftd IPC, stats, mount lifecycle, `graft doctor` real probes | partial — graftd (`build/graftd`), JSON-RPC socket, `graft daemon status/stop`, `graft stats`, version ping, log path (`run/graftd.log`), real doctor probes (fs type, reflink, FUSE/NFS, sandbox, schema, space, deps); virtual mount is a single dispatch hook refused until the FUSE/NFS backend lands | daemon/doctor parity vs Rust 0.5.0 on the `rust` fixture (see below) | `results/daemon.csv` |
-| 14 | graft-integrate: queue, rebase, merge, test gate, land, landing bay | todo | — | — |
+| 14 | graft-integrate: queue, rebase, merge, test gate, land, landing bay | partial — `integrate`, `queue`, `rebase`, `land`, landing bay at `integrate/landing-bay`, Mergiraf/resolver/conflict verdicts, delete/modify, push rejection; gate from graft.toml runs (trust from the layers seam exists); gaps: `gh pr create` not invoked, radar overlap warnings missing, staging without the ctime sweep, `reopen` not ported | Rust-vs-Blood runs: different files land, same hunk conflicts, failing gate keeps graft live, dry-run, delete/modify, history+gate-edit landing match | integrate 4 grafts: tree-10k Rust 2.86 s / Blood 5.12 s; tree-100k Rust 11.04 s / Blood 29.51 s (`results/integrate.csv`) |
 | 15 | telemetry (opt-in), crash reports, doctor `--report` | todo | — | — |
 | 16 | Property tests (op-log replay) + backend conformance suite | todo | — | — |
 
@@ -256,7 +256,7 @@ echo "pub fn b() -> u8 { 2 }" >> "$(bloodgraft path auth)/src/lib.rs"
 3. `graft-sched`: dependency graph, `plan`, `claim`/`claims`, admissions.
 4. `graft-cli` remaining verbs and full JSON shapes (`ls --disk`,
    `root.second_roots`, `status` split counts).
-5. `graft-integrate`: queue, landing bay, test gate, `integrate`/`land`/`rebase`/`reopen`.
+5. `graft-integrate` remaining gaps: `gh pr create`, radar overlap warnings, staging ctime sweep, `reopen`.
 6. `graft-daemon`: `graftd`, JSON-RPC over the Unix socket, `stats`, mount lifecycle.
 7. `graft-mcp`: the 22 tools that still refuse for unported seams, full error codes per `docs/mcp.md`.
 8. `graft-sandbox`: Landlock (Linux) / Seatbelt (macOS), `run`.

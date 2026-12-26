@@ -752,7 +752,7 @@ pub fn update_branch(repo: Repo, branch: str, commit: str) -> bool needs { std.s
     true
 }
 
-pub fn branch_head(repo: Repo, branch: str) -> Option<str> needs { std.sys.Fs } {
+pub fn repo_branch_head(repo: Repo, branch: str) -> Option<str> needs { std.sys.Fs } {
     read_ref_raw(repo, "refs/heads/$branch")
 }
 
