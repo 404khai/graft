@@ -39,7 +39,7 @@ Blood as it stands (no such item yet).
 | 13 | graft-daemon: graftd IPC, stats, mount lifecycle, `graft doctor` real probes | done on Linux — graftd (`build/graftd`), JSON-RPC socket, `graft daemon status/stop`, `graft stats`, version ping, log path (`run/graftd.log`), real doctor probes (fs type, reflink, FUSE/NFS, sandbox, schema, space, deps); IPC `mount`/`unmount`/`prune` drive the FUSE server on Linux (NFS wired for macOS via the `graft nfs` server, not exercised on macOS), remount live grafts on start and unmount them on shutdown; wrong-platform and non-virtual mounts refused with Rust 0.5.0's exact messages | daemon/doctor parity vs Rust 0.5.0 on the `rust` fixture (see below); mount/unmount/prune/mounts responses identical to Rust across 13 requests | `results/daemon.csv` |
 | 14 | graft-integrate: queue, rebase, merge, test gate, land, landing bay | partial — `integrate`, `queue`, `rebase`, `land`, landing bay at `integrate/landing-bay`, Mergiraf/resolver/conflict verdicts, delete/modify, push rejection; gate from graft.toml runs (trust from the layers seam exists); gaps: `gh pr create` not invoked, radar overlap warnings missing, staging without the ctime sweep, `reopen` not ported | Rust-vs-Blood runs: different files land, same hunk conflicts, failing gate keeps graft live, dry-run, delete/modify, history+gate-edit landing match | integrate 4 grafts: tree-10k Rust 2.86 s / Blood 5.12 s; tree-100k Rust 11.04 s / Blood 29.51 s (`results/integrate.csv`) |
 | 15 | telemetry (opt-in), crash reports, doctor `--report` | partial — telemetry consent/queue/show/send (HTTP loopback + HTTPS via curl), event recording after public commands, config endpoint, env overrides; `doctor --report`/`--report-to` redacted JSON bundle (ADR 0030); crash files are listed when present but no panic hook writes them | `parity_sandbox.sh`: telemetry text/JSON byte-identical, event payload match, bundle key set identical | — |
-| 16 | Property tests (op-log replay) + backend conformance suite | done for the harness — `props_tests.blood` ports overlay-vs-filesystem and op-log replay (300 cases each, `blood test` 42/42); `conformance.sh` runs the 12 backend checks against reflink/fuse/nfs servers (reflink: 12/12 after the conformance seam (mode-only changes visible, prune removes read-only trees and unmounts live fuse grafts), chmod mode not in delta and prune leaves read-only subtree); `crash.sh` SIGKILLs graftd mid-write and reopens the store; `parity.sh` now runs every 0.5.0 CLI verb and compares exit/JSON shape/files | `./bloodgraft/parity.sh` (47 steps: 40 pass, 0 gap, 5 verb failures), `./bloodgraft/parity_virtual.sh` (7/7), `./bloodgraft/conformance.sh`, `./bloodgraft/crash.sh` | — |
+| 16 | Property tests (op-log replay) + backend conformance suite | done for the harness — `props_tests.blood` ports overlay-vs-filesystem and op-log replay (300 cases each, `blood test` 77/77); `conformance.sh` runs the 12 backend checks against reflink/fuse/nfs servers (reflink: 12/12 after the conformance seam (mode-only changes visible, prune removes read-only trees and unmounts live fuse grafts), chmod mode not in delta and prune leaves read-only subtree); `crash.sh` SIGKILLs graftd mid-write and reopens the store; `parity.sh` now runs every 0.5.0 CLI verb and compares exit/JSON shape/files | `./bloodgraft/parity.sh` (47 steps: 40 pass, 0 gap, 5 verb failures), `./bloodgraft/parity_virtual.sh` (7/7), `./bloodgraft/conformance.sh`, `./bloodgraft/crash.sh` | — |
 
 Not in this table yet but required for 1:1: `graft env`, `graft shell`,
 `graft help` text, `--version` parity (done), JSON shapes for every verb,
@@ -276,6 +276,17 @@ binary. The Blood double copy is the same per-file clone path as the
 The write loss is a per-operation journal transaction/fsync in the SQLite
 delta store (one commit per write). It is a correctness-preserving cost,
 not a correctness gap; batching would need care with the durability rule.
+
+**Scheduler (`results/sched.csv`)**
+
+| fixture | Rust `plan --json` | Blood `plan --json` | speedup |
+| --- | --- | --- | --- |
+| radar-10k | 2.54 s | 352 ms | 7.2x faster |
+| rust-219 | 60.1 ms | 10.8 ms | 5.5x faster |
+| tree-10k (empty graph) | 14.5 ms | 42.5 ms | 2.9x slower |
+
+The sched seam also fixed `apply_delta` in `src/git.blood`, which skipped a
+varint twice so 8,651 of 10,000 packed source blobs failed to read.
 
 **Virtual-mount seam (`results/virtual.csv`)**
 

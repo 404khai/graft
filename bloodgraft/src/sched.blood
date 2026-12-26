@@ -1741,7 +1741,7 @@ pub fn sched_plan_id(head: str, task: str) -> str {
     hex_lower(h.finish())[0..16].clone()
 }
 
-pub fn cmd_plan_sched(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, RawFs, std.sys.Random, std.sys.Process } {
+pub fn cmd_plan_sched(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, RawFs, std.sys.Random, std.sys.Process, std.sys.Unix, std.sys.Net } {
     let pos = positionals(args.clone(), va3("--root".clone(), "--backend".clone(), "--task".clone()))
     if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft plan <task.md>") }
     let task = read_text_file(pos[0].clone()) ?? return fail_code("failed", "reading ${pos[0]}: No such file or directory")
