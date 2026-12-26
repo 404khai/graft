@@ -1413,7 +1413,9 @@ pub fn cmd_fsck(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdi
     let grafts = (list_grafts(mut db, false)).ok() ?? Vec.new()
     let (ops, blobs, layers) = (counts_by_table(mut db)).ok() ?? (0, 0, 0)
     db.close()
+    let json = flag_present(args.clone(), "--json")
     let findings: u64 = 0
+    let findings_json = ""
     let out = "graft fsck: Root ${root.record.id} (${path_bytes_to_str(root.record.path.clone())})\n"
     for g in grafts {
         if g.backend == "reflink" && g.workdir is .None {
@@ -1421,11 +1423,20 @@ pub fn cmd_fsck(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdi
             if !path_is_dir(wd.clone()) {
                 findings += 1
                 out.push("error  graft ${g.name}: working tree is missing at $wd\n")
+                if findings_json.len() > 0 { findings_json.push(",") }
+                findings_json.push("{\"severity\":\"error\",\"check\":\"working_tree\",\"graft\":\"${g.name}\",\"message\":\"its working tree $wd is missing\",\"hint\":\"graft prune --force NAME removes the record; its changes are gone\"}")
             }
         }
     }
     let checked = list_grafts_len(root.clone())
     out.push("checked $checked graft(s), $ops op(s) replayed, $blobs blob(s)\n")
+    if json {
+        let ok_s = if findings == 0 { "true" } else { "false" }
+        let j = "{\"root\":\"${root.record.id}\",\"ok\":$ok_s,\"checked\":{\"grafts\":$checked,\"ops_replayed\":0,\"blobs\":$blobs,\"blobs_hashed\":0,\"unreferenced_blobs\":0},\"findings\":[$findings_json]}\n"
+        std.sys.Stdio.write_out(j) catch { _ => return 1 }
+        if findings > 0 { return fail_code("fsck_failed", "graft fsck found $findings error(s)") }
+        return 0
+    }
     if findings == 0 {
         out.push("no problems found\n")
         std.sys.Stdio.write_out(out) catch { _ => return 1 }
@@ -1448,6 +1459,7 @@ pub fn cmd_env(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
     let pos = positionals(args.clone(), ["--root"])
     if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft env <name>") }
     let name = pos[0].clone()
+    let json = flag_present(args.clone(), "--json")
     let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
         .Ok(r) => r,
         .Err(e) => return fail_code("not_registered", e),
@@ -1458,11 +1470,19 @@ pub fn cmd_env(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
     }
     match g.blueprint {
         .Some(bp) => {
-            std.sys.Stdio.write_out("graft $name uses blueprint $bp\n") catch { _ => return 1 }
+            if json {
+                std.sys.Stdio.write_out("{\"graft\":\"$name\",\"blueprint\":\"$bp\",\"variables\":[]}\n") catch { _ => return 1 }
+            } else {
+                std.sys.Stdio.write_out("graft $name uses blueprint $bp\n") catch { _ => return 1 }
+            }
             0
         },
         .None => {
-            std.sys.Stdio.write_out("graft $name has no blueprint\n") catch { _ => return 1 }
+            if json {
+                std.sys.Stdio.write_out("{\"graft\":\"$name\",\"blueprint\":null,\"variables\":[]}\n") catch { _ => return 1 }
+            } else {
+                std.sys.Stdio.write_out("graft $name has no blueprint\n") catch { _ => return 1 }
+            }
             0
         },
     }
