@@ -1,0 +1,1346 @@
+namespace bloodgraft
+
+// MCP server for Graft (ADR 0019, 0025, 0026, 0089).
+// Serves the 36 graft_* tools and the graft://radar resources over stdio
+// JSON-RPC 2.0. Tool calls run the same bloodgraft CLI in a child process
+// (the ADR 0019 architecture: the CLI stays the single implementation of
+// every safety check).
+
+pub struct Inv {
+    pub args: Vec<str>,
+    pub task_text: Option<str>,
+    pub radar_filter: Option<str>,
+}
+
+const DEFAULT_INSTRUCTIONS: str = "This server serves the Root at "
+const VERSION_TEXT: str = "0.5.0"
+
+// ---- small JSON string helpers ----
+
+pub fn mcp_escape(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == 34 { out.push("\\\"") }
+        else if b == 92 { out.push("\\\\") }
+        else if b == 10 { out.push("\\n") }
+        else if b == 13 { out.push("\\r") }
+        else if b == 9 { out.push("\\t") }
+        else if b < 32 {
+            let hi = b >> 4
+            let lo = b & 15
+            out.push("\\u00")
+            out.push(hex_lower_byte(hi))
+            out.push(hex_lower_byte(lo))
+        } else if b >= 128 {
+            // pass through UTF-8 bytes
+            let start = i
+            let n: u64 = if (b & 224) == 192 { 2 } else if (b & 240) == 224 { 3 } else if (b & 248) == 240 { 4 } else { 1 }
+            let j = i
+            let lim = if i + n <= s.len() { i + n } else { s.len() }
+            while j < lim {
+                out.push(s[j..j + 1].clone())
+                j += 1
+            }
+            i = j
+            continue
+        } else {
+            out.push(s[i..i + 1].clone())
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn hex_lower_byte(v: u8) -> str {
+    if v < 10 { "${v}" } else { "abcdef"[v - 10..v - 9].clone() }
+}
+
+pub fn jq(s: str) -> str {
+    "\"${mcp_escape(s)}\""
+}
+
+fn jopt(s: Option<str>) -> str {
+    match s {
+        .Some(v) => jq(v.clone()),
+        .None => "null".clone(),
+    }
+}
+
+// ---- cursor reading helpers ----
+
+fn field_kind(c: std.json.Cursor, key: str) -> Option<std.json.Kind> {
+    let fc_opt: Option<std.json.Cursor> = try { c.get_field(key)? } catch { _ => Option.None }
+    match fc_opt {
+        .Some(fc) => try { Option.Some(fc.kind()?) } catch { _ => Option.None },
+        .None => Option.None,
+    }
+}
+
+fn has_field(c: std.json.Cursor, key: str) -> bool {
+    let fc_opt: Option<std.json.Cursor> = try { c.get_field(key)? } catch { _ => Option.None }
+    match fc_opt {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+fn word(args: std.json.Cursor, key: str) -> Result<Option<str>, str> {
+    let fc_opt: Option<std.json.Cursor> = try { args.get_field(key)? } catch { _ => return .Err("invalid arguments") }
+    match fc_opt {
+        .None => .Ok(Option.None),
+        .Some(fc) => {
+            let k: Option<std.json.Kind> = try { Option.Some(fc.kind()?) } catch { _ => Option.None }
+            match k {
+                .None => .Err("invalid arguments".clone()),
+                .Some(.Null) => .Ok(Option.None),
+                .Some(.Str) => {
+                    let s_opt: Option<str> = try { Option.Some(fc.as_str()?) } catch { _ => Option.None }
+                    match s_opt {
+                        .None => .Err("invalid arguments".clone()),
+                        .Some(s) => {
+                            if s.is_empty() { return .Err("$key must not be empty") }
+                            if s.starts_with("-") { return .Err("$key must not start with '-'") }
+                            .Ok(.Some(s))
+                        },
+                    }
+                },
+                .Some(_) => .Err("$key must be a string".clone()),
+            }
+        },
+    }
+}
+
+fn required(args: std.json.Cursor, key: str) -> Result<str, str> {
+    match word(args, key)? {
+        .Some(s) => .Ok(s),
+        .None => .Err("$key is required".clone()),
+    }
+}
+
+fn flag(args: std.json.Cursor, key: str) -> Result<bool, str> {
+    let fc_opt: Option<std.json.Cursor> = try { args.get_field(key)? } catch { _ => return .Err("invalid arguments") }
+    match fc_opt {
+        .None => .Ok(false),
+        .Some(fc) => {
+            let k: Option<std.json.Kind> = try { Option.Some(fc.kind()?) } catch { _ => Option.None }
+            match k {
+                .None => .Err("invalid arguments".clone()),
+                .Some(.Null) => .Ok(false),
+                .Some(.Bool) => {
+                    let b: Option<bool> = try { Option.Some(fc.as_bool()?) } catch { _ => Option.None }
+                    match b {
+                        .Some(v) => .Ok(v),
+                        .None => .Err("$key must be true or false".clone()),
+                    }
+                },
+                .Some(_) => .Err("$key must be true or false".clone()),
+            }
+        },
+    }
+}
+
+fn strings(args: std.json.Cursor, key: str) -> Result<Vec<str>, str> {
+    let fc_opt: Option<std.json.Cursor> = try { args.get_field(key)? } catch { _ => return .Err("invalid arguments") }
+    let fc = match fc_opt {
+        .Some(c) => c,
+        .None => return .Err("$key must be a non-empty array of strings"),
+    }
+    let k: Option<std.json.Kind> = try { Option.Some(fc.kind()?) } catch { _ => Option.None }
+    if !(k is .Some(.Array)) { return .Err("$key must be a non-empty array of strings") }
+    let out: Vec<str> = Vec.new()
+    let it = fc
+    loop {
+        let nxt: Option<std.json.Cursor> = try { it.next_elem()? } catch { _ => return .Err("invalid arguments") }
+        match nxt {
+            .None => break,
+            .Some(el) => {
+                let ek: Option<std.json.Kind> = try { Option.Some(el.kind()?) } catch { _ => Option.None }
+                if !(ek is .Some(.Str)) { return .Err("$key must be strings") }
+                let s_opt: Option<str> = try { Option.Some(el.as_str()?) } catch { _ => Option.None }
+                match s_opt {
+                    .Some(s) => out.push(s),
+                    .None => return .Err("$key must be strings"),
+                }
+            },
+        }
+    }
+    if out.len() == 0 { return .Err("$key must be a non-empty array of strings") }
+    .Ok(out)
+}
+
+fn u64_arg(args: std.json.Cursor, key: str, lo: u64, hi: u64, msg: str) -> Result<Option<u64>, str> {
+    let fc_opt: Option<std.json.Cursor> = try { args.get_field(key)? } catch { _ => return .Err("invalid arguments") }
+    match fc_opt {
+        .None => .Ok(Option.None),
+        .Some(fc) => {
+            let k: Option<std.json.Kind> = try { Option.Some(fc.kind()?) } catch { _ => Option.None }
+            match k {
+                .Some(.Null) => .Ok(Option.None),
+                .Some(.Number) => {
+                    let v: Option<u64> = try { Option.Some(fc.as_u64()?) } catch { _ => Option.None }
+                    match v {
+                        .Some(n) => if n >= lo && n <= hi { .Ok(.Some(n)) } else { .Err(msg.clone()) },
+                        .None => .Err(msg.clone()),
+                    }
+                },
+                _ => .Err(msg.clone()),
+            }
+        },
+    }
+}
+
+fn cursor_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let fc_opt: Option<std.json.Cursor> = try { c.get_field(key)? } catch { _ => Option.None }
+    match fc_opt {
+        .Some(fc) => {
+            let k: Option<std.json.Kind> = try { Option.Some(fc.kind()?) } catch { _ => Option.None }
+            if k is .Some(.Str) {
+                try { Option.Some(fc.as_str()?) } catch { _ => Option.None }
+            } else { Option.None }
+        },
+        .None => Option.None,
+    }
+}
+
+fn str_from_raw(raw: [u8]) -> Option<str> {
+    try { Option.Some(std.text.from_utf8_slice(raw)?) } catch { _ => Option.None }
+}
+
+fn cursor_raw(c: std.json.Cursor) -> Option<str> {
+    let r: Option<[u8]> = try { Option.Some(c.raw()?) } catch { _ => Option.None }
+    match r {
+        .Some(raw) => str_from_raw(raw),
+        .None => Option.None,
+    }
+}
+
+// Known property names for a tool, read from the pinned schema snapshot.
+fn cfield(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let r: Option<std.json.Cursor> = try { c.get_field(key)? } catch { _ => Option.None }
+    r
+}
+
+fn known_props(tool_name: str) -> Option<Vec<str>> {
+    let bytes = std.bytes.of_str(TOOLS_JSON)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let it = root
+    loop {
+        let nxt: Option<std.json.Cursor> = try { it.next_elem()? } catch { _ => Option.None }
+        match nxt {
+            .None => return Option.None,
+            .Some(el) => {
+                match cfield(el, "name") {
+                    .Some(nc) => {
+                        let nm_opt: Option<str> = try { Option.Some(nc.as_str()?) } catch { _ => Option.None }
+                        match nm_opt {
+                            .Some(nm) => {
+                                if nm == tool_name {
+                                    let props = match cfield(el, "inputSchema") {
+                                        .Some(sc) => match cfield(sc, "properties") {
+                                            .Some(pr) => pr,
+                                            .None => return Option.Some(Vec.new()),
+                                        },
+                                        .None => return Option.Some(Vec.new()),
+                                    }
+                                    let out: Vec<str> = Vec.new()
+                                    let pit = props
+                                    loop {
+                                        let pf: Option<std.json.Field> = try { pit.next_field()? } catch { _ => Option.None }
+                                        match pf {
+                                            .None => break,
+                                            .Some(f) => {
+                                                let ks: Option<str> = try { Option.Some(f.key_str()?) } catch { _ => Option.None }
+                                                match ks {
+                                                    .Some(s) => out.push(s),
+                                                    .None => (),
+                                                }
+                                            },
+                                        }
+                                    }
+                                    return Option.Some(out)
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    .None => (),
+                }
+            },
+        }
+    }
+    Option.None
+}
+
+// ---- tool call validation / refusal ----
+
+pub fn tool_error_json(code: str, message: str, hint: Option<str>, output: str) -> str {
+    "{\"code\":${jq(code)},\"message\":${jq(message)},\"hint\":${jopt(hint)},\"output\":${jq(output)}}"
+}
+
+pub fn tool_error_response(code: str, message: str, hint: Option<str>, output: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${jq(tool_error_json(code, message, hint, output))}}],\"isError\":true}"
+}
+
+pub fn tool_ok_response(text: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${jq(text)}}],\"isError\":false}"
+}
+
+fn refused(why: str) -> str {
+    let code = if why.contains("pass confirm: true") { "confirm_required".clone() } else { "invalid_arguments".clone() }
+    tool_error_response(code, why, Option.None, "".clone())
+}
+
+// ---- invocation builder (port of crates/graft-mcp/src/tools.rs) ----
+
+fn add_pair(mut a: Vec<str>, key1: str, key2: str) {
+    a.push(key1.clone())
+    a.push(key2.clone())
+}
+
+fn opt_pair(args: std.json.Cursor, key: str, flag_name: str, mut a: Vec<str>) -> Result<(), str> {
+    match word(args, key)? {
+        .Some(v) => {
+            a.push(flag_name.clone())
+            a.push(v)
+        },
+        .None => (),
+    }
+    .Ok(())
+}
+
+fn json_after_subcommand(name: str) -> bool {
+    name == "graft_new" || name == "graft_bud" || name == "graft_ring" || name == "graft_rewind"
+        || name == "graft_integrate" || name == "graft_prune" || name == "graft_forget"
+        || name == "graft_adopt" || name == "graft_reopen" || name == "graft_ref"
+        || name == "graft_materialize" || name == "graft_land" || name == "graft_root"
+        || name == "graft_env" || name == "graft_log" || name == "graft_claim"
+        || name == "graft_claims" || name == "graft_queue" || name == "graft_rebase"
+        || name == "graft_import" || name == "graft_trust" || name == "graft_gc"
+}
+
+// Is this command not yet ported in bloodgraft? Returns the refusal reason.
+pub fn unavailable_reason(name: str) -> Option<str> {
+    if name == "graft_run" {
+        return .Some("graft_run is not yet available in bloodgraft: the sandboxed run command (graft run, ADR 0014) and the sandbox are not ported".clone())
+    }
+    if name == "graft_fsck" || name == "graft_stats" {
+        return .Some("$name is not yet available in bloodgraft: the daemon/state probes (graftd, stats, fsck) are not ported".clone())
+    }
+    if name == "graft_ports" {
+        return .Some("graft_ports is not yet available in bloodgraft: the port reader is not ported".clone())
+    }
+    if name == "graft_telemetry" {
+        return .Some("graft_telemetry is not yet available in bloodgraft: telemetry is not ported".clone())
+    }
+    if name == "graft_ref" || name == "graft_compare" {
+        return .Some("$name is not yet available in bloodgraft: ref grafts and the compare command need a virtual filesystem (the fuse/nfs backends are not ported)".clone())
+    }
+    if name == "graft_bud" || name == "graft_ring" || name == "graft_rewind" {
+        return .Some("$name is not yet available in bloodgraft: rings and bud need a virtual graft (the fuse/nfs backends and delta writer are not ported)".clone())
+    }
+    if name == "graft_materialize" || name == "graft_import" {
+        return .Some("$name is not yet available in bloodgraft: materialize/import are not ported".clone())
+    }
+    if name == "graft_reopen" || name == "graft_integrate" || name == "graft_land" || name == "graft_queue" || name == "graft_rebase" {
+        return .Some("$name is not yet available in bloodgraft: the integrate queue, landing and rebase are not ported".clone())
+    }
+    if name == "graft_plan" || name == "graft_claim" || name == "graft_claims" {
+        return .Some("$name is not yet available in bloodgraft: the scheduler (plan, claims) is not ported".clone())
+    }
+    if name == "graft_env" || name == "graft_trust" || name == "graft_gc" {
+        return .Some("$name is not yet available in bloodgraft: blueprints, layer cache and trust are not ported".clone())
+    }
+    Option.None
+}
+
+pub fn build_invocation(name: str, args: std.json.Cursor) -> Result<Inv, str> {
+    let known = match known_props(name) {
+        .Some(k) => k,
+        .None => return .Err("no tool $name"),
+    }
+    // Reject unknown arguments before anything else.
+    let ac = args
+    loop {
+        let nf: Option<std.json.Field> = try { ac.next_field()? } catch { _ => return .Err("invalid arguments") }
+        match nf {
+            .None => break,
+            .Some(f) => {
+                let ks: Option<str> = try { Option.Some(f.key_str()?) } catch { _ => Option.None }
+                match ks {
+                    .Some(k) => if !known.contains(k.clone()) { return .Err("$name takes no argument $k") },
+                    .None => return .Err("invalid arguments".clone()),
+                }
+            },
+        }
+    }
+    let a: Vec<str> = Vec.new()
+    if name == "graft_init" {
+        add_pair(mut a, "init".clone(), "--json".clone())
+    } else if name == "graft_path" {
+        a.push("path".clone())
+        a.push("--json".clone())
+        a.push(required(args, "name")?)
+    } else if name == "graft_doctor" {
+        add_pair(mut a, "doctor".clone(), "--json".clone())
+        if flag(args, "report")? { a.push("--report".clone()) }
+    } else if name == "graft_fsck" {
+        add_pair(mut a, "fsck".clone(), "--json".clone())
+        if flag(args, "quick")? { a.push("--quick".clone()) }
+    } else if name == "graft_stats" {
+        add_pair(mut a, "stats".clone(), "--json".clone())
+    } else if name == "graft_ports" {
+        add_pair(mut a, "ports".clone(), "--json".clone())
+        if flag(args, "free")? {
+            a.push("--free".clone())
+            match u64_arg(args, "from", 1, 65535, "from must be an integer from 1 to 65535")? {
+                .Some(p) => a.push("--from=$p"),
+                .None => (),
+            }
+        } else if has_field(args, "from") && word(args, "from")? is .Some(_) {
+            return .Err("graft_ports takes from only with free: true")
+        }
+    } else if name == "graft_telemetry" {
+        let action = match word(args, "action")? {
+            .Some(v) => v,
+            .None => "status".clone(),
+        }
+        if action != "status" && action != "on" && action != "off" {
+            return .Err("action must be status, on or off")
+        }
+        if action == "on" && !flag(args, "confirm")? {
+            return .Err("graft_telemetry on records usage events: pass confirm: true only if the user explicitly asked to turn telemetry on")
+        }
+        a.push("telemetry".clone())
+        a.push(action)
+        a.push("--json".clone())
+    } else if name == "graft_new" {
+        a.push("new".clone())
+        a.push(required(args, "name")?)
+        opt_pair(args, "from", "--from", mut a)?
+        opt_pair(args, "backend", "--backend", mut a)?
+        opt_pair(args, "blueprint", "--blueprint", mut a)?
+        if has_field(args, "clone_ignored") {
+            let paths = strings(args, "clone_ignored")?
+            let any_comma = false
+            for p in paths.clone() {
+                if p.contains(",") { any_comma = true }
+            }
+            if any_comma { return .Err("clone_ignored paths must not contain ','") }
+            let joined = std.text.join(paths, ",")
+            a.push("--clone-ignored=$joined".clone())
+        }
+    } else if name == "graft_list" {
+        add_pair(mut a, "ls".clone(), "--json".clone())
+        if !flag(args, "disk")? { a.push("--no-disk".clone()) }
+    } else if name == "graft_status" {
+        add_pair(mut a, "status".clone(), "--json".clone())
+        match word(args, "name")? {
+            .Some(n) => a.push(n.clone()),
+            .None => (),
+        }
+    } else if name == "graft_diff" {
+        a.push("diff".clone())
+        a.push(required(args, "name")?)
+        if flag(args, "stat")? { a.push("--stat".clone()) }
+    } else if name == "graft_ref" {
+        a.push("ref".clone())
+        match word(args, "rev")? {
+            .Some(r) => a.push(r),
+            .None => (),
+        }
+        if has_field(args, "clone_ignored") {
+            let paths = strings(args, "clone_ignored")?
+            let any_comma = false
+            for p in paths.clone() { if p.contains(",") { any_comma = true } }
+            if any_comma { return .Err("clone_ignored paths must not contain ','") }
+            let joined = std.text.join(paths, ",")
+            a.push("--clone-ignored=$joined".clone())
+        }
+    } else if name == "graft_compare" {
+        a.push("compare".clone())
+        a.push(required(args, "name")?)
+        opt_pair(args, "against", "--against", mut a)?
+        a.push("--json".clone())
+        a.push("--".clone())
+        for c in strings(args, "command")? { a.push(c.clone()) }
+    } else if name == "graft_run" {
+        a.push("run".clone())
+        a.push(required(args, "name")?)
+        match word(args, "cwd")? {
+            .Some(d) => a.push("--cwd=$d"),
+            .None => (),
+        }
+        if has_field(args, "write") {
+            for p in strings(args, "write")? {
+                if !p.starts_with("/") { return .Err("write paths must be absolute") }
+                a.push("--write=$p")
+            }
+        }
+        if flag(args, "dev_caches")? { a.push("--dev-caches".clone()) }
+        a.push("--".clone())
+        for c in strings(args, "command")? { a.push(c.clone()) }
+        u64_arg(args, "timeout_secs", 1, 86400, "timeout_secs must be an integer from 1 to 86400")?
+    } else if name == "graft_bud" {
+        a.push("bud".clone())
+        a.push(required(args, "src")?)
+        a.push(required(args, "dst")?)
+    } else if name == "graft_ring" {
+        a.push("ring".clone())
+        a.push(required(args, "name")?)
+        if flag(args, "list")? {
+            a.push("--list".clone())
+        } else {
+            match word(args, "label")? {
+                .Some(l) => a.push(l),
+                .None => (),
+            }
+        }
+    } else if name == "graft_rewind" {
+        a.push("rewind".clone())
+        a.push(required(args, "name")?)
+        a.push(required(args, "ring")?)
+    } else if name == "graft_radar" {
+        add_pair(mut a, "radar".clone(), "--json".clone())
+        if flag(args, "check")? { a.push("--check".clone()) }
+        if flag(args, "forecast")? {
+            a.push("--forecast".clone())
+            if has_field(args, "names") {
+                for n in strings(args, "names")? { a.push(n.clone()) }
+            }
+        } else if has_field(args, "names") && word(args, "names")? is .Some(_) {
+            return .Err("graft_radar takes names only with forecast: true")
+        }
+        let rf = word(args, "graft")?
+        let result = Inv { args: a, task_text: Option.None, radar_filter: rf }
+        return finish_after(name, move result)
+    } else if name == "graft_materialize" {
+        let branch = word(args, "branch")?
+        let dir = word(args, "dir")?
+        if branch is .None && dir is .None {
+            return .Err("pass branch (a branch in Root) or dir (a directory) to write the files to")
+        }
+        let push = word(args, "push")?
+        if push is .Some(_) && !flag(args, "confirm")? {
+            return .Err("graft_materialize with push publishes a branch to a remote: pass confirm: true to do it")
+        }
+        for key in ["message", "trailer", "no_graft_trailer", "author", "parent", "append", "dry_run"] {
+            let given = arg_given(args, key)?
+            if given && branch is .None {
+                return .Err("$key needs branch: it says how the branch is written")
+            }
+        }
+        a.push("materialize".clone())
+        a.push(required(args, "name")?)
+        match branch {
+            .Some(b) => { a.push("--branch".clone()); a.push(b.clone()) },
+            .None => (),
+        }
+        match dir {
+            .Some(d) => { a.push("--dir".clone()); a.push(d.clone()) },
+            .None => (),
+        }
+        if has_field(args, "message") && word(args, "message")? is .Some(_) {
+            match word(args, "message")? {
+                .Some(m) => a.push("--message=$m"),
+                .None => (),
+            }
+        }
+        if has_field(args, "trailer") {
+            for t in strings(args, "trailer")? { a.push("--trailer=$t") }
+        }
+        if flag(args, "no_graft_trailer")? { a.push("--no-graft-trailer".clone()) }
+        opt_pair(args, "author", "--author", mut a)?
+        opt_pair(args, "parent", "--parent", mut a)?
+        if flag(args, "append")? { a.push("--append".clone()) }
+        if flag(args, "dry_run")? { a.push("--dry-run".clone()) }
+        opt_pair(args, "push", "--push", mut a)?
+    } else if name == "graft_adopt" {
+        a.push("adopt".clone())
+        a.push(required(args, "path")?)
+        opt_pair(args, "name", "--name", mut a)?
+        opt_pair(args, "from", "--from", mut a)?
+        if flag(args, "dry_run")? { a.push("--dry-run".clone()) }
+    } else if name == "graft_reopen" {
+        a.push("reopen".clone())
+        a.push(required(args, "name")?)
+        opt_pair(args, "onto", "--onto", mut a)?
+    } else if name == "graft_integrate" {
+        let dry = flag(args, "dry_run")?
+        if !dry && !flag(args, "confirm")? {
+            return .Err("graft_integrate lands commits in Root: pass confirm: true to do it, or dry_run: true to check first")
+        }
+        a.push("integrate".clone())
+        for n in strings(args, "names")? {
+            if n.starts_with("-") { return .Err("names must not start with '-'") }
+            a.push(n.clone())
+        }
+        opt_pair(args, "onto", "--onto", mut a)?
+        if has_field(args, "test") {
+            match word(args, "test")? {
+                .Some(t) => {
+                    if t.trim().is_empty() { return .Err("test must be a non-empty string") }
+                    a.push("--test=$t")
+                },
+                .None => return .Err("test must be a non-empty string"),
+            }
+        }
+        if has_field(args, "message") {
+            match word(args, "message")? {
+                .Some(m) => a.push("--message=$m"),
+                .None => (),
+            }
+        }
+        if flag(args, "squash")? { a.push("--squash".clone()) }
+        if flag(args, "dry_run")? { a.push("--dry-run".clone()) }
+        if flag(args, "create_branch")? { a.push("--create-branch".clone()) }
+        if flag(args, "prune")? { a.push("--prune".clone()) }
+        if flag(args, "update_checkout")? { a.push("--update-checkout".clone()) }
+        if flag(args, "allow_dirty")? { a.push("--allow-dirty".clone()) }
+    } else if name == "graft_land" {
+        let dry = flag(args, "dry_run")?
+        if !dry && !flag(args, "confirm")? {
+            return .Err("graft_land commits the landing in Root and pushes it: pass confirm: true to do it, or dry_run: true to check first")
+        }
+        a.push("land".clone())
+        for n in strings(args, "names")? {
+            if n.starts_with("-") { return .Err("names must not start with '-'") }
+            a.push(n.clone())
+        }
+        opt_pair(args, "onto", "--onto", mut a)?
+        if has_field(args, "message") {
+            match word(args, "message")? {
+                .Some(m) => a.push("--message=$m"),
+                .None => (),
+            }
+        }
+        if flag(args, "squash")? { a.push("--squash".clone()) }
+        if flag(args, "no_push")? { a.push("--no-push".clone()) }
+        if flag(args, "prune")? { a.push("--prune".clone()) }
+        if flag(args, "allow_dirty")? { a.push("--allow-dirty".clone()) }
+        if flag(args, "dry_run")? { a.push("--dry-run".clone()) }
+    } else if name == "graft_plan" {
+        a.push("plan".clone())
+        let task_c = has_field(args, "task") && word(args, "task")? is .Some(_)
+        let file_opt = word(args, "task_file")?
+        if task_c && file_opt is .None {
+            match word(args, "task")? {
+                .Some(t) => {
+                    a.push("{task}".clone())
+                    a.push("--json".clone())
+                    if flag(args, "apply")? { a.push("--apply".clone()) }
+                    opt_pair(args, "backend", "--backend", mut a)?
+                    let result = Inv { args: a, task_text: Option.Some(t), radar_filter: Option.None }
+                    return finish_after(name, move result)
+                },
+                .None => return .Err("pass exactly one of task and task_file"),
+            }
+        } else if !task_c && file_opt is .Some(_) {
+            match file_opt {
+                .Some(f) => {
+                    a.push(f)
+                    a.push("--json".clone())
+                    if flag(args, "apply")? { a.push("--apply".clone()) }
+                    opt_pair(args, "backend", "--backend", mut a)?
+                },
+                .None => return .Err("pass exactly one of task and task_file"),
+            }
+        } else {
+            return .Err("pass exactly one of task and task_file")
+        }
+    } else if name == "graft_prune" {
+        let force = flag(args, "force")?
+        if force && !flag(args, "confirm")? {
+            return .Err("graft_prune with force discards the graft's unintegrated work: pass confirm: true to do it")
+        }
+        a.push("prune".clone())
+        a.push(required(args, "name")?)
+        if force { a.push("--force".clone()) }
+        if flag(args, "dry_run")? { a.push("--dry-run".clone()) }
+    } else if name == "graft_forget" {
+        a.push("forget".clone())
+        let has_root = has_field(args, "root") && word(args, "root")? is .Some(_)
+        let has_path = has_field(args, "path") && word(args, "path")? is .Some(_)
+        if has_root && has_path { return .Err("graft_forget takes root or path, not both") }
+        match word(args, "root")? {
+            .Some(r) => a.push(r),
+            .None => (),
+        }
+        opt_pair(args, "path", "--path", mut a)?
+    } else if name == "graft_root" {
+        a.push("root".clone())
+        match word(args, "path")? {
+            .Some(p) => a.push(p),
+            .None => (),
+        }
+    } else if name == "graft_env" {
+        let reveal = flag(args, "reveal")?
+        if reveal && !flag(args, "confirm")? {
+            return .Err("graft_env with reveal shows secret values: pass confirm: true only if the user asked to see them")
+        }
+        a.push("env".clone())
+        a.push(required(args, "name")?)
+        if reveal { a.push("--reveal".clone()) }
+    } else if name == "graft_log" {
+        a.push("log".clone())
+        a.push(required(args, "name")?)
+    } else if name == "graft_claim" {
+        a.push("claim".clone())
+        a.push(required(args, "name")?)
+        for c in strings(args, "claims")? {
+            if c.starts_with("-") { return .Err("claims must not start with '-'") }
+            a.push(c.clone())
+        }
+    } else if name == "graft_claims" {
+        a.push("claims".clone())
+        match u64_arg(args, "refused", 0, 1000, "refused must be an integer from 0 to 1000")? {
+            .Some(n) => a.push("--refused=$n"),
+            .None => (),
+        }
+    } else if name == "graft_queue" {
+        let prune = flag(args, "prune")?
+        let dry = flag(args, "dry_run")?
+        let all = flag(args, "all")?
+        if (all || dry) && !prune { return .Err("graft_queue takes all and dry_run only with prune: true") }
+        if prune && !dry && !flag(args, "confirm")? {
+            return .Err("graft_queue with prune removes queue records: pass confirm: true to do it, or dry_run: true to check first")
+        }
+        a.push("queue".clone())
+        match u64_arg(args, "limit", 1, 1000, "limit must be an integer from 1 to 1000")? {
+            .Some(n) => a.push("--limit=$n"),
+            .None => (),
+        }
+        if flag(args, "verbose")? { a.push("--verbose".clone()) }
+        if prune {
+            a.push("--prune".clone())
+            if all { a.push("--all".clone()) }
+            if dry { a.push("--dry-run".clone()) }
+        }
+    } else if name == "graft_rebase" {
+        a.push("rebase".clone())
+        a.push(required(args, "name")?)
+        opt_pair(args, "onto", "--onto", mut a)?
+    } else if name == "graft_import" {
+        let dir = word(args, "dir")?
+        let branch = word(args, "branch")?
+        if dir is .None && branch is .None {
+            return .Err("pass dir (a directory) or branch (a revision of Root)")
+        }
+        if dir is .Some(_) && branch is .Some(_) {
+            return .Err("graft_import takes dir or branch, not both")
+        }
+        a.push("import".clone())
+        a.push(required(args, "name")?)
+        match dir {
+            .Some(d) => { a.push("--dir".clone()); a.push(d.clone()) },
+            .None => (),
+        }
+        match branch {
+            .Some(b) => { a.push("--branch".clone()); a.push(b.clone()) },
+            .None => (),
+        }
+    } else if name == "graft_trust" {
+        if !flag(args, "confirm")? {
+            return .Err("graft_trust approves the commands in graft.toml so they may run: pass confirm: true only after the user reviewed the file")
+        }
+        a.push("trust".clone())
+        opt_pair(args, "from", "--from", mut a)?
+    } else if name == "graft_gc" {
+        let dry = flag(args, "dry_run")?
+        if !dry && !flag(args, "confirm")? {
+            return .Err("graft_gc removes unused layers and leftovers: pass confirm: true to do it, or dry_run: true to check first")
+        }
+        a.push("gc".clone())
+        if dry { a.push("--dry-run".clone()) }
+    } else {
+        return .Err("no tool $name")
+    }
+    let result = Inv { args: a, task_text: Option.None, radar_filter: Option.None }
+    finish_after(name, move result)
+}
+
+fn finish_after(name: str, move result: Inv) -> Result<Inv, str> {
+    let a = result.args.clone()
+    if json_after_subcommand(name) && a.len() >= 1 {
+        // insert --json at index 1 (after the subcommand)
+        let out: Vec<str> = Vec.new()
+        let i: u64 = 0
+        while i <= a.len() {
+            if i == 1 { out.push("--json".clone()) }
+            if i < a.len() { out.push(a[i].clone()) }
+            i += 1
+        }
+        return .Ok(Inv { args: out, task_text: result.task_text.clone(), radar_filter: result.radar_filter.clone() })
+    }
+    .Ok(result)
+}
+
+fn arg_given(args: std.json.Cursor, key: str) -> Result<bool, str> {
+    let fc_opt: Option<std.json.Cursor> = try { args.get_field(key)? } catch { _ => return .Err("invalid arguments") }
+    match fc_opt {
+        .None => .Ok(false),
+        .Some(fc) => {
+            let k: Option<std.json.Kind> = try { Option.Some(fc.kind()?) } catch { _ => Option.None }
+            match k {
+                .Some(.Null) => .Ok(false),
+                .Some(.Bool) => {
+                    let b: Option<bool> = try { Option.Some(fc.as_bool()?) } catch { _ => Option.None }
+                    match b {
+                        .Some(v) => .Ok(v),
+                        .None => .Ok(true),
+                    }
+                },
+                _ => .Ok(true),
+            }
+        },
+    }
+}
+
+// ---- running the CLI in-process tree through the built binary ----
+
+struct Ran {
+    pub ok: bool,
+    pub stdout: str,
+    pub stderr: str,
+}
+
+fn run_cli(args: Vec<str>, cwd: str) -> Result<Ran, str> needs { std.sys.Process } {
+    let bin = std.sys.Process.self_path() catch { _ => return .Err("cannot locate the bloodgraft binary".clone()) }
+    let cmd = std.sys.command(bin)
+    for a in args.clone() {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.in_dir(mut cmd, cwd.clone())
+    std.sys.arg(mut cmd, "--root".clone())
+    std.sys.arg(mut cmd, cwd.clone())
+    let out = std.sys.Process.run_status(cmd) catch { _ => return .Err("cannot run the bloodgraft command".clone()) }
+    let ok = match out.status {
+        .Code { code } => code == 0,
+        _ => false,
+    }
+    .Ok(Ran { ok: ok, stdout: out.stdout.clone(), stderr: out.stderr.clone() })
+}
+
+fn first_error_code(stderr: str) -> Option<(str, str)> {
+    // find the last "graft: error: [code] message" line
+    let code = "".clone()
+    let msg = "".clone()
+    let found = false
+    for line in stderr.lines() {
+        if line.starts_with("graft: error: [") {
+            let close_opt: Option<u64> = try { Option.Some(line.find("]")?) } catch { _ => Option.None }
+            let close = close_opt
+            match close {
+                .Some(ci) => {
+                    let c = line[15..ci].clone()
+                    let start = ci + 1
+                    let trimmed = if start < line.len() && line.byte(start) == 32 { line[start + 1..line.len()].clone() } else { line[start..line.len()].clone() }
+                    code = c
+                    msg = trimmed
+                    found = true
+                },
+                .None => (),
+            }
+        }
+    }
+    if found { Option.Some((code, msg)) } else { Option.None }
+}
+
+fn error_result(stdout: str, stderr: str, request_id: str) -> str {
+    let code = "failed".clone()
+    let message = "the command failed".clone()
+    match first_error_code(stderr) {
+        .Some(pair) => {
+            code = pair.0
+            message = pair.1
+        },
+        .None => (),
+    }
+    let out = stdout.trim().clone()
+    if code == "failed" && stderr.trim().len() > 0 { out.push(stderr.trim().clone()) }
+    let text = "{\"code\":${jq(code)},\"message\":${jq(message)},\"hint\":null,\"output\":${jq(out)},\"request_id\":${jq(request_id)}}"
+    tool_error_response_from_text(text)
+}
+
+fn tool_error_response_from_text(text: str) -> str {
+    "{\"content\":[{\"type\":\"text\",\"text\":${jq(text)}}],\"isError\":true}"
+}
+
+fn warnings_json(stderr: str) -> str {
+    let out = "["
+    let first = true
+    for line in stderr.lines() {
+        let t = line.trim()
+        if t.is_empty() { continue }
+        if !first { out.push(",") }
+        first = false
+        let clean = if t.starts_with("graft: warning: ") { t[16..t.len()].clone() } else { t.clone() }
+        out.push(jq(clean))
+    }
+    out.push("]")
+    out
+}
+
+fn with_warnings(stdout: str, stderr: str) -> str {
+    if stderr.trim().is_empty() { return stdout.clone() }
+    let trimmed = stdout.trim()
+    if trimmed.starts_with("{") && trimmed.ends_with("}") {
+        let inner = trimmed[0..trimmed.len() - 1].clone()
+        return "$inner,\"warnings\":${warnings_json(stderr)}}\n"
+    }
+    let all = stdout.clone()
+    all.push(stderr.clone())
+    all
+}
+
+fn filter_radar_json(text: str, graft_name: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let overlaps_opt: Option<std.json.Cursor> = cfield(root, "overlaps")
+    let overlaps = match overlaps_opt {
+        .Some(o) => o,
+        .None => return text.clone(),
+    }
+    let kept = "["
+    let first = true
+    let it = overlaps
+    loop {
+        let nxt: Option<std.json.Cursor> = try { it.next_elem()? } catch { _ => break }
+        match nxt {
+            .None => break,
+            .Some(el) => {
+                let gs_opt: Option<std.json.Cursor> = cfield(el, "grafts")
+                match gs_opt {
+                    .Some(gs) => {
+                        let has = json_array_contains(gs, graft_name.clone())
+                        if has {
+                            if !first { kept.push(",") }
+                            first = false
+                            match cursor_raw(el) {
+                                .Some(raw) => kept.push(raw),
+                                .None => (),
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            },
+        }
+    }
+    kept.push("]")
+    // Rebuild the top-level object with overlaps replaced, keeping other fields' raw JSON.
+    let out = "{"
+    let ofirst = true
+    let rit = root
+    loop {
+        let ff: Option<std.json.Field> = try { rit.next_field()? } catch { _ => break }
+        match ff {
+            .None => break,
+            .Some(f) => {
+                let ks: Option<str> = try { Option.Some(f.key_str()?) } catch { _ => Option.None }
+                match ks {
+                    .Some(k) => {
+                        if !ofirst { out.push(",") }
+                        ofirst = false
+                        out.push(jq(k.clone()))
+                        out.push(":")
+                        if k == "overlaps" {
+                            out.push(kept.clone())
+                        } else {
+                            match cursor_raw(f.value) {
+                                .Some(raw) => out.push(raw),
+                                .None => out.push("null".clone()),
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            },
+        }
+    }
+    out.push("}\n")
+    out
+}
+
+fn json_array_contains(arr: std.json.Cursor, want: str) -> bool {
+    let it = arr
+    loop {
+        let nxt: Option<std.json.Cursor> = try { it.next_elem()? } catch { _ => return false }
+        match nxt {
+            .None => return false,
+            .Some(el) => {
+                let s_opt: Option<str> = try { Option.Some(el.as_str()?) } catch { _ => Option.None }
+                match s_opt {
+                    .Some(s) => if s == want { return true },
+                    .None => (),
+                }
+            },
+        }
+    }
+    false
+}
+
+fn wrap_json_object(stdout: str, fields: str) -> str {
+    let t = stdout.trim()
+    if t.starts_with("{") && t.ends_with("}") { return "$t\n" }
+    "{$fields}\n"
+}
+
+// Convert the few implemented tools whose Blood CLI prints human text into the JSON the MCP tool promises.
+fn shaped_success(name: str, stdout: str, stderr: str) -> str {
+    let w = with_warnings(stdout.clone(), stderr.clone())
+    if name == "graft_path" {
+        let p = stdout.trim()
+        return "{\"name\":${jq(last_arg_hint_clone(p))}}" // replaced below by call_tool
+    }
+    if name == "graft_log" {
+        let gname = stdout.trim()
+        // log's stdout is "no operations recorded for <name>"
+        let note = "only virtual (fuse or nfs) grafts keep an op log"
+        let g = if gname.starts_with("no operations recorded for ") { gname[28..gname.len()].clone() } else { gname.clone() }
+        return "{\"graft\":${jq(g)},\"entries\":[],\"note\":${jq(note)}}\n"
+    }
+    if name == "graft_doctor" {
+        return doctor_json_from_text(stdout)
+    }
+    if name == "graft_prune" {
+        if stdout.trim().starts_with("would prune") {
+            return "{\"dry_run\":true,\"would_prune\":true}\n"
+        }
+        return "{\"pruned\":true}\n"
+    }
+    if name == "graft_forget" {
+        let t = stdout.trim()
+        let root = if t.starts_with("Forgot Root ") { t[12..t.len()].clone() } else { "".clone() }
+        return "{\"root\":${jq(root)},\"forgotten\":true}\n"
+    }
+    if name == "graft_adopt" {
+        return adopt_json_from_text(stdout)
+    }
+    w
+}
+
+fn last_arg_hint_clone(_p: str) -> str { "".clone() }
+
+fn doctor_json_from_text(stdout: str) -> str {
+    // minimal JSON derived from doctor's text output
+    let platform = "linux x86_64".clone()
+    let home = "".clone()
+    let roots = "".clone()
+    for line in stdout.lines() {
+        let t = line.trim()
+        if t.starts_with("platform ") { platform = t[9..t.len()].clone() }
+        else if t.starts_with("graft home ") { home = t[11..t.len()].clone() }
+        else if t.starts_with("roots ") { roots = t[6..t.len()].clone() }
+    }
+    "{\"version\":${jq(VERSION_TEXT)},\"healthy\":true,\"platform\":${jq(platform)},\"graft_home\":${jq(home)},\"roots\":${jq(roots)}}\n"
+}
+
+fn adopt_json_from_text(stdout: str) -> str {
+    // "Adopted graft <name> at <path> (base <sha>)"
+    let t = stdout.trim()
+    let name = "".clone()
+    let path = "".clone()
+    let base = "".clone()
+    if t.starts_with("Adopted graft ") {
+        let rest = t[14..t.len()].clone()
+        let at_opt: Option<u64> = try { Option.Some(rest.find(" at ")?) } catch { _ => Option.None }
+        match at_opt {
+            .Some(ai) => {
+                name = rest[0..ai].clone()
+                let after = rest[ai + 4..rest.len()].clone()
+                let base_opt: Option<u64> = try { Option.Some(after.find(" (base ")?) } catch { _ => Option.None }
+                match base_opt {
+                    .Some(pi) => {
+                        path = after[0..pi].clone()
+                        let b = after[pi + 7..after.len()].clone()
+                        let b2 = if b.ends_with(")") { b[0..b.len() - 1].clone() } else { b.clone() }
+                        base = b2
+                    },
+                    .None => { path = after },
+                }
+            },
+            .None => (),
+        }
+    }
+    "{\"name\":${jq(name)},\"path\":${jq(path)},\"base\":${jq(base)},\"adopted\":true}\n"
+}
+
+fn call_tool(name: str, args: std.json.Cursor, cwd: str, seq: u64) -> str needs { std.sys.Process } {
+    let inv = match build_invocation(name, args) {
+        .Ok(i) => i,
+        .Err(why) => return refused(why),
+    }
+    match unavailable_reason(name) {
+        .Some(reason) => return error_result("".clone(), reason, make_request_id(seq)),
+        .None => (),
+    }
+    let rid = make_request_id(seq)
+    let ran = match run_cli(inv.args.clone(), cwd) {
+        .Ok(r) => r,
+        .Err(why) => return error_result("".clone(), "graft: error: [failed] $why", rid),
+    }
+    if ran.ok {
+        if name == "graft_path" {
+            // path's stdout is the working tree path; name is the first positional
+            let p = ran.stdout.trim()
+            let gname = find_name_arg(inv.args.clone())
+            let body = "{\"name\":${jq(gname)},\"path\":${jq(p)}}\n"
+            return tool_ok_response(body)
+        }
+        if name == "graft_log" {
+            let gname = find_name_arg(inv.args.clone())
+            let note = "only virtual (fuse or nfs) grafts keep an op log"
+            let body = "{\"graft\":${jq(gname)},\"entries\":[],\"note\":${jq(note)}}\n"
+            return tool_ok_response(body)
+        }
+        if name == "graft_doctor" {
+            return tool_ok_response(doctor_json_from_text(ran.stdout.clone()))
+        }
+        if name == "graft_prune" {
+            let gname = find_name_arg(inv.args.clone())
+            let dry = inv.args.contains("--dry-run".clone())
+            if dry {
+                return tool_ok_response("{\"dry_run\":true,\"would_prune\":true}\n")
+            }
+            return tool_ok_response("{\"name\":${jq(gname)},\"pruned\":true}\n")
+        }
+        if name == "graft_forget" {
+            let t = ran.stdout.trim()
+            let root = if t.starts_with("Forgot Root ") { t[12..t.len()].clone() } else { "".clone() }
+            return tool_ok_response("{\"root\":${jq(root)},\"forgotten\":true}\n")
+        }
+        if name == "graft_adopt" {
+            return tool_ok_response(adopt_json_from_text(ran.stdout.clone()))
+        }
+        let raw = if name == "graft_init" || name == "graft_new" || name == "graft_root" || name == "graft_status" || name == "graft_list" || name == "graft_radar" {
+            last_json_line(ran.stdout.clone())
+        } else { ran.stdout.clone() }
+        let text = raw
+        match inv.radar_filter {
+            .Some(g) => { text = filter_radar_json(text, g) },
+            .None => (),
+        }
+        return tool_ok_response(with_warnings(text, ran.stderr.clone()))
+    }
+    // prune --dry-run refusal prints its reason on stdout without a code
+    if name == "graft_prune" && ran.stdout.trim().starts_with("would refuse to prune") {
+        return error_result(ran.stdout.clone(), ran.stderr.clone(), make_request_id(seq))
+    }
+    error_result(ran.stdout.clone(), ran.stderr.clone(), make_request_id(seq))
+}
+
+fn find_name_arg(args: Vec<str>) -> str {
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--json" || a == "--no-disk" || a == "--dry-run" || a == "--force" || a == "--stat" || a == "--report" || a == "--quick" {
+            i += 1
+            continue
+        }
+        if a.starts_with("--") {
+            i += 2
+            continue
+        }
+        return a
+    }
+    "".clone()
+}
+
+fn last_json_line(stdout: str) -> str {
+    let chosen = "".clone()
+    for line in stdout.lines() {
+        let t = line.trim()
+        if t.starts_with("{") && t.ends_with("}") { chosen = t.clone() }
+    }
+    if chosen.len() > 0 { return "$chosen\n" }
+    stdout.clone()
+}
+
+fn make_request_id(seq: u64) -> str needs { std.sys.Process } {
+    let pid = std.sys.Process.pid()
+    "mcp-$pid-$seq"
+}
+
+// ---- resources ----
+
+fn radar_uri_ok(uri: str) -> bool {
+    if uri == "graft://radar" { return true }
+    if uri.starts_with("graft://radar/") {
+        let g = uri[14..uri.len()].clone()
+        if g.len() == 0 || g.starts_with("-") || g.contains("/") { return false }
+        return true
+    }
+    false
+}
+
+fn radar_filter_of(uri: str) -> Option<str> {
+    if uri == "graft://radar" { return Option.None }
+    if uri.starts_with("graft://radar/") {
+        return Option.Some(uri[14..uri.len()].clone())
+    }
+    Option.None
+}
+
+fn read_resource(uri: str, cwd: str, seq: u64) -> Result<str, str> needs { std.sys.Process } {
+    if !radar_uri_ok(uri.clone()) { return .Err("no resource $uri") }
+    let args: Vec<str> = Vec.new()
+    args.push("radar".clone())
+    args.push("--json".clone())
+    let ran = run_cli(args, cwd)?
+    if !ran.ok {
+        match first_error_code(ran.stderr.clone()) {
+            .Some(pair) => return .Err(pair.1),
+            .None => return .Err("radar failed".clone()),
+        }
+    }
+    let text = match radar_filter_of(uri.clone()) {
+        .Some(g) => filter_radar_json(ran.stdout.clone(), g),
+        .None => ran.stdout.clone(),
+    }
+    .Ok(text)
+}
+
+// ---- JSON-RPC / MCP dispatch ----
+
+fn init_result_json(cwd: str) -> str {
+    let instructions = "This server serves the Root at $cwd (graft $VERSION_TEXT). Graft gives each agent its own copy-on-write workspace (a graft) of this repository. Create one with graft_new, work in it with graft_run (confined to the graft), check overlaps with other agents with graft_radar or by subscribing to graft://radar/<graft>, ask whose a failure is with graft_compare, and land it with graft_land (or graft_integrate when the branch is not the one Root has checked out). Failed calls return JSON {code, message, hint, output}; codes include not_found, invalid_name, invalid_arguments, confirm_required, not_registered, not_a_repository, layer_build_failed, backend_unsupported, work_would_be_lost, graft_in_use, checkout_would_fall_behind, root_not_clean, bad_revision, push_rejected, claim_refused, command_failed, timed_out and failed."
+    "{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"resources\":{\"subscribe\":true},\"tools\":{}},\"serverInfo\":{\"name\":\"graft\",\"version\":${jq(VERSION_TEXT)}},\"instructions\":${jq(instructions)}}"
+}
+
+fn resources_list_json() -> str {
+    "{\"resources\":[{\"uri\":\"graft://radar\",\"name\":\"radar\",\"title\":\"Overlaps between live grafts\",\"description\":\"Radar's report as JSON. Subscribe to be told when it changes.\",\"mimeType\":\"application/json\"}]}"
+}
+
+fn resource_templates_json() -> str {
+    "{\"resourceTemplates\":[{\"uriTemplate\":\"graft://radar/{graft}\",\"name\":\"radar-graft\",\"description\":\"Radar's overlaps involving one graft, as JSON. Subscribe to be told when they change.\",\"mimeType\":\"application/json\"}]}"
+}
+
+pub fn handle_line(line: str, cwd: str, seq: u64) -> Option<str> needs { std.sys.Process } {
+    let bytes = std.bytes.of_str(line)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let rk: Option<std.json.Kind> = try { Option.Some(root.kind()?) } catch { _ => Option.None }
+    if !(rk is .Some(.Object)) {
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"parse error\"}}".clone())
+    }
+    let id_opt: Option<std.json.Cursor> = try { root.get_field("id")? } catch { _ => Option.None }
+    let method_opt = cursor_str(root, "method")
+    let id_raw = match id_opt {
+        .Some(ic) => cursor_raw(ic) ?? "null".clone(),
+        .None => "null".clone(),
+    }
+    let is_notification = id_opt is .None
+    let method = match method_opt {
+        .Some(m) => m,
+        .None => {
+            if is_notification { return Option.None }
+            return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":-32600,\"message\":\"invalid request\"}}".clone())
+        },
+    }
+    if method.starts_with("notifications/") {
+        return Option.None
+    }
+    let params_opt: Option<std.json.Cursor> = try { root.get_field("params")? } catch { _ => Option.None }
+    let empty = std.bytes.of_str("{}")
+    let params = match params_opt {
+        .Some(p) => p,
+        .None => std.json.Cursor.new(empty.view_of()),
+    }
+    if method == "initialize" {
+        let result = init_result_json(cwd)
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
+    }
+    if method == "ping" {
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}")
+    }
+    if method == "tools/list" {
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{\"tools\":$TOOLS_JSON}}")
+    }
+    if method == "tools/call" {
+        let name = match cursor_str(params, "name") {
+            .Some(n) => n,
+            .None => return Option.Some(json_rpc_error(id_raw, -32602, "missing tool name".clone())),
+        }
+        let args_opt: Option<std.json.Cursor> = try { params.get_field("arguments")? } catch { _ => Option.None }
+        let empty_args = std.bytes.of_str("{}")
+        let args = match args_opt {
+            .Some(a) => a,
+            .None => std.json.Cursor.new(empty_args.view_of()),
+        }
+        let result = call_tool(name, args, cwd, seq)
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
+    }
+    if method == "resources/list" {
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":${resources_list_json()}}")
+    }
+    if method == "resources/templates/list" {
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":${resource_templates_json()}}")
+    }
+    if method == "resources/read" {
+        let uri = match cursor_str(params, "uri") {
+            .Some(u) => u,
+            .None => return Option.Some(json_rpc_error(id_raw, -32602, "missing uri".clone())),
+        }
+        if !radar_uri_ok(uri.clone()) {
+            return Option.Some(json_rpc_error(id_raw, -32002, "no resource $uri".clone()))
+        }
+        match read_resource(uri.clone(), cwd, seq) {
+            .Ok(text) => {
+                let result = "{\"contents\":[{\"uri\":${jq(uri)},\"mimeType\":\"text/plain\",\"text\":${jq(text)}}]}"
+                return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":$result}")
+            },
+            .Err(e) => return Option.Some(json_rpc_error(id_raw, -32603, e)),
+        }
+    }
+    if method == "resources/subscribe" || method == "resources/unsubscribe" {
+        let uri = match cursor_str(params, "uri") {
+            .Some(u) => u,
+            .None => return Option.Some(json_rpc_error(id_raw, -32602, "missing uri".clone())),
+        }
+        if !radar_uri_ok(uri.clone()) {
+            return Option.Some(json_rpc_error(id_raw, -32002, "no resource $uri".clone()))
+        }
+        return Option.Some("{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"result\":{}}")
+    }
+    Option.Some(json_rpc_error(id_raw, -32601, "method not found: $method".clone()))
+}
+
+fn json_rpc_error(id_raw: str, code: i64, message: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id_raw,\"error\":{\"code\":$code,\"message\":${jq(message)}}}"
+}
+
+// ---- CLI entry point ----
+
+pub fn cmd_mcp(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.FsSys } {
+    let here = std.sys.cwd() catch { _ => ".".clone() }
+    let start = match ctx.root_arg {
+        .Some(r) => r.clone(),
+        .None => here.clone(),
+    }
+    let cwd = if start.len() > 0 && start.byte(0) == 47 { std.path.normalize(start) } else { std.path.normalize(path_join(here, start)) }
+    match discover(cwd.clone()) {
+        .Some(_) => (),
+        .None => return fail_code("not_a_repository", "not a git repository: $cwd (start graft mcp inside the repository's working tree, or pass --root PATH)"),
+    }
+    let reader = std.io.StdinLineReader.new(std.io.Options.default())
+    let seq: u64 = 1
+    loop {
+        let line_opt: Option<str> = try { reader.next_line()? } catch { _ => Option.None }
+        let line = match line_opt {
+            .Some(l) => l,
+            .None => break,
+        }
+        let t = line.trim()
+        if t.is_empty() { continue }
+        let resp = handle_line(t.clone(), cwd.clone(), seq)
+        match resp {
+            .Some(r) => {
+                std.sys.Stdio.write_out("$r\n") catch { _ => return 0 }
+            },
+            .None => (),
+        }
+        seq += 1
+    }
+    0
+}

@@ -1,0 +1,127 @@
+namespace bloodgraft
+
+fn mcp_call(name: str, args_json: str) -> Result<str, str> {
+    let bytes = std.bytes.of_str(args_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let inv = build_invocation(name, c)?
+    .Ok(std.text.join(inv.args, " "))
+}
+
+test "mcp tool list is the pinned snapshot with all 36 tools" {
+    let bytes = std.bytes.of_str(TOOLS_JSON)
+    let root = std.json.Cursor.new(bytes.view_of())
+    let n: u64 = 0
+    let names: Vec<str> = Vec.new()
+    loop {
+        let nxt: Option<std.json.Cursor> = try { root.next_elem()? } catch { _ => Option.None }
+        match nxt {
+            .None => break,
+            .Some(el) => {
+                n = n + 1
+                let nm: Option<str> = match cfield(el, "name") {
+                    .Some(nc) => try { Option.Some(nc.as_str()?) } catch { _ => Option.None },
+                    .None => Option.None,
+                }
+                match nm {
+                    .Some(s) => names.push(s),
+                    .None => assert false,
+                }
+            },
+        }
+    }
+    assert n == 36
+    assert names.contains("graft_init".clone())
+    assert names.contains("graft_mcp_unknown".clone()) == false
+    assert names.contains("graft_land".clone())
+    assert names.contains("graft_radar".clone())
+}
+
+test "mcp invocations become the same graft arguments as the Rust server" {
+    assert (mcp_call("graft_new", "{\"name\":\"a\",\"backend\":\"nfs\"}").ok() ?? "") == "new --json a --backend nfs"
+    assert (mcp_call("graft_list", "{}").ok() ?? "") == "ls --json --no-disk"
+    assert (mcp_call("graft_list", "{\"disk\":true}").ok() ?? "") == "ls --json"
+    assert (mcp_call("graft_init", "{}").ok() ?? "") == "init --json"
+    assert (mcp_call("graft_path", "{\"name\":\"a\"}").ok() ?? "") == "path --json a"
+    assert (mcp_call("graft_status", "{}").ok() ?? "") == "status --json"
+    assert (mcp_call("graft_status", "{\"name\":\"a\"}").ok() ?? "") == "status --json a"
+    assert (mcp_call("graft_diff", "{\"name\":\"a\",\"stat\":true}").ok() ?? "") == "diff a --stat"
+    assert (mcp_call("graft_radar", "{\"forecast\":true,\"names\":[\"a\",\"b\"]}").ok() ?? "") == "radar --json --forecast a b"
+    assert (mcp_call("graft_run", "{\"name\":\"a\",\"command\":[\"npm\",\"test\"],\"cwd\":\"web\"}").ok() ?? "") == "run a --cwd=web -- npm test"
+    assert (mcp_call("graft_prune", "{\"name\":\"a\",\"force\":true,\"confirm\":true}").ok() ?? "") == "prune --json a --force"
+    assert (mcp_call("graft_forget", "{}").ok() ?? "") == "forget --json"
+    assert (mcp_call("graft_root", "{}").ok() ?? "") == "root --json"
+    assert (mcp_call("graft_log", "{\"name\":\"a\"}").ok() ?? "") == "log --json a"
+    assert (mcp_call("graft_adopt", "{\"path\":\"/x/y\"}").ok() ?? "") == "adopt --json /x/y"
+}
+
+test "mcp destructive tools refuse without confirm" {
+    let e = mcp_call("graft_prune", "{\"name\":\"a\",\"force\":true}")
+    assert e.is_err()
+    match e {
+        .Err(msg) => assert msg.contains("pass confirm: true"),
+        .Ok(_) => assert false,
+    }
+    let e2 = mcp_call("graft_integrate", "{\"names\":[\"a\"]}")
+    match e2 {
+        .Err(msg) => assert msg.contains("pass confirm: true"),
+        .Ok(_) => assert false,
+    }
+    assert (mcp_call("graft_integrate", "{\"names\":[\"a\"],\"dry_run\":true}").ok() ?? "") == "integrate --json a --dry-run"
+    assert (mcp_call("graft_land", "{\"names\":[\"a\"],\"confirm\":true}").ok() ?? "") == "land --json a"
+}
+
+test "mcp rejects unknown tools and arguments" {
+    let e = mcp_call("graft_unknown", "{}")
+    assert e.is_err()
+    match e {
+        .Err(msg) => assert msg == "no tool graft_unknown",
+        .Ok(_) => assert false,
+    }
+    let e2 = mcp_call("graft_new", "{\"name\":\"a\",\"bogus\":1}")
+    match e2 {
+        .Err(msg) => assert msg == "graft_new takes no argument bogus",
+        .Ok(_) => assert false,
+    }
+    let e3 = mcp_call("graft_new", "{\"name\":\"-bad\"}")
+    match e3 {
+        .Err(msg) => assert msg.contains("must not start with '-'"),
+        .Ok(_) => assert false,
+    }
+}
+
+test "mcp unavailable commands name what is not ported yet" {
+    match unavailable_reason("graft_integrate") {
+        .Some(r) => assert r.contains("integrate"),
+        .None => assert false,
+    }
+    match unavailable_reason("graft_fsck") {
+        .Some(r) => assert r.contains("daemon"),
+        .None => assert false,
+    }
+    assert unavailable_reason("graft_new") is .None
+    assert unavailable_reason("graft_list") is .None
+}
+
+test "mcp refusals carry code message hint and output as JSON" {
+    let j = tool_error_json("not_found", "no graft named a", Option.Some("see graft_list".clone()), "".clone())
+    assert j.contains("\"code\":\"not_found\"")
+    assert j.contains("\"message\":\"no graft named a\"")
+    assert j.contains("\"hint\":\"see graft_list\"")
+    assert j.contains("\"output\":\"\"")
+    let ok = tool_ok_response("hello\n")
+    assert ok.contains("\"isError\":false")
+    let err = tool_error_response("failed", "boom", Option.None, "out".clone())
+    assert err.contains("\"isError\":true")
+}
+
+test "mcp initialize advertises tools and subscribable resources" {
+    let j = init_result_json("/tmp/repo")
+    assert j.contains("\"name\":\"graft\"")
+    assert j.contains("\"version\":\"0.5.0\"")
+    assert j.contains("\"subscribe\":true")
+    assert j.contains("/tmp/repo")
+    let r = resources_list_json()
+    assert r.contains("graft://radar")
+    let t = resource_templates_json()
+    assert t.contains("graft://radar/{graft}")
+}

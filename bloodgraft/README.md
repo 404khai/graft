@@ -35,7 +35,7 @@ Blood as it stands (no such item yet).
 | 9 | graft-sched: plan/claims/admissions | todo (claims/admissions tables exist in schema v14) | — | — |
 | 10 | graft-sandbox: Landlock / Seatbelt | todo | — | — |
 | 11 | graft-blueprint: layers (`[[layer]]`, layer cache, trust) | todo — `new` refuses layer-declaring repos differently (does not build layers) | — | — |
-| 12 | graft-mcp: 37 tools + 3 resources (ADR 0088) | todo | — | — |
+| 12 | graft-mcp: 36 tools + radar resources (ADR 0019/0088/0089) | partial — stdio JSON-RPC server with the exact tools/list snapshot and `graft://radar` resources; 14 tools run the Blood CLI, 22 return a clear refusal naming the unported seam | initialize/tools/list/resources and list/path/status/diff/init/new/prune match Rust on the same fixture; JSON bodies are subsets | `results/mcp.csv` (`mcp_bench.py`) |
 | 13 | graft-daemon: graftd IPC, stats, mount lifecycle | todo | — | — |
 | 14 | graft-integrate: queue, rebase, merge, test gate, land, landing bay | todo | — | — |
 | 15 | telemetry (opt-in), crash reports, doctor `--report` | todo | — | — |
