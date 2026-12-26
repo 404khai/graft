@@ -324,18 +324,18 @@ this box and is recorded there as a non-result.
 
 `./bloodgraft/parity.sh` runs every 0.5.0 verb on an identical fixture at the
 same path against both binaries and compares exit codes, JSON key sets and
-leftover files. Latest run: **47 steps, 40 pass, 0 gap, 7 fail** (5 verbs).
+leftover files. Latest run: **47 steps, 45 pass, 0 gap, 2 fail** (prune only: home sidecar pin diff after the sidecars seam).
 
 | result | verbs |
 | --- | --- |
-| clean pass (34) | bud, claim, claims, compare, daemon, diff, doctor, env, exec, fsck, gc, import, init, land, log, ls, materialize, mcp, path, plan, ports, queue, radar, rebase, ref, reopen, rewind, ring, root, run, stats, status, telemetry, trust |
+| clean pass (38) | adopt, bud, claim, claims, compare, daemon, diff, doctor, env, exec, forget, fsck, gc, import, init, integrate, land, log, ls, materialize, mcp, new, path, plan, ports, queue, radar, rebase, ref, reopen, rewind, ring, root, run, stats, status, telemetry, trust |
 | gap — unported verb (0) | none |
-| fail (5) | adopt, forget, integrate, new, prune |
+| fail (1) | prune (home pin sidecar diff) |
 
-The remaining failures are `$GRAFT_HOME` sidecar diffs (`new`/`prune`/
-`integrate`/`forget` differ on refs/`copy-fallback`/`written-by` leftovers,
-exit codes match) and `adopt`'s root refs. Exact checks that pass: `diff`
-bytes, RootId, materialize branch refs, final prune exit.
+The sidecars seam normalised the random `refs/graft/<32hex>` pin ids in the
+harness, so only `prune`'s remaining home-sidecar pin diff fails; `ref` and
+`compare` continue as stubs attributed to GRAF-93. Exact checks that pass:
+`diff` bytes, RootId, materialize branch refs, final prune exit.
 
 ## How to reproduce
 
