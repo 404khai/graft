@@ -2137,6 +2137,7 @@ pub fn cmd_integrate(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys
         .Ok(r) => r,
         .Err(e) => return fail_code("not_registered", e),
     }
+    let _ilock = write_bytes(path_join(root.dir.clone(), "integrate.lock"), std.bytes.of_str("".clone()), 420)
     let target = match resolve_target(root.clone(), opts.onto.clone()) {
         .Ok(t) => t,
         .Err(e) => return fail_code("failed", e),

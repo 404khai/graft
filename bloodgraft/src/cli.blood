@@ -403,7 +403,20 @@ pub fn cmd_forget(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.St
         return fail_code("root_holds_grafts", "Root ${root.record.id} still holds $live graft(s); prune them first")
     }
     let rdir = root.dir.clone()
+    let path_text = path_bytes_to_str(root.record.path.clone())
+    let path_state = match discover(path_text.clone()) {
+        .Some(r) => match resolve_commit(r, root.record.first_commit.clone()) {
+            .Some(_) => "present".clone(),
+            .None => "replaced".clone(),
+        },
+        .None => "missing".clone(),
+    }
     std.sys.Fs.remove_tree(rdir.clone()) catch { _ => return fail_code("failed", "cannot remove $rdir") }
+    if flag_present(args.clone(), "--json") {
+        let json = "{\"root\":\"${root.record.id}\",\"path\":${json_quote(path_text.clone())},\"path_state\":\"$path_state\",\"forgotten\":true,\"freed_bytes\":0,\"left\":[${json_quote(path_text.clone())}]}\n"
+        std.sys.Stdio.write_out(json) catch { _ => return 1 }
+        return 0
+    }
     std.sys.Stdio.write_out("Forgot Root ${root.record.id}\n") catch { _ => return 1 }
     0
 }
@@ -590,8 +603,10 @@ pub fn cmd_new(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
     }
     std.sys.Stdio.write_out(out) catch { _ => return 1 }
     if stats.fallback is .Some(reason) {
-        if ctx.config.copy_warning != "never" {
-            let warn = "graft: warning: copying ${stats.copied} files (${size_human(stats.bytes)}) instead of reflinking them: $reason. This graft uses its full size on disk. Later grafts of this Root that copy for this reason say so only in their counts; set [fs] copy_warning in config.toml to change that.\n"
+        let mode = ctx.config.copy_warning.clone()
+        if copy_warning_fires(root.dir.clone(), mode.clone(), reason.clone()) {
+            let hint = if mode == "once" { " Later grafts of this Root that copy for this reason say so only in their counts; set [fs] copy_warning in config.toml to change that.".clone() } else { "".clone() }
+            let warn = "graft: warning: copying ${stats.copied} files (${size_human(stats.bytes)}) instead of reflinking them: $reason. This graft uses its full size on disk.$hint\n"
             std.sys.Stdio.eprintln(warn)
         }
     }
@@ -610,15 +625,43 @@ pub fn cmd_new(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
     0
 }
 
+fn copy_warning_fires(root_dir: str, mode: str, reason: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if mode == "never" { return false }
+    if mode == "always" { return true }
+    let f = path_join(root_dir, "copy-fallback")
+    match read_bytes_file(f.clone()) {
+        .Some(data) => {
+            match text_of(data.view_of()) {
+                .Some(existing) => { if existing == reason { return false } }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+    let _w = write_bytes(f, std.bytes.of_str(reason.clone()), 420)
+    true
+}
+
 fn write_graft_gitdir(gitdir: str, repo: Repo, name: str, base: str) needs { std.sys.Fs, std.os.Libc } {
     std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "refs/heads/graft")) catch { _ => () }
+    std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "refs/tags")) catch { _ => () }
     std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "objects/info")) catch { _ => () }
+    std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "objects/pack")) catch { _ => () }
     std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "info")) catch { _ => () }
     let head_text = "ref: refs/heads/graft/$name\n"
     let _h = write_bytes(path_join(gitdir.clone(), "HEAD"), std.bytes.of_str(head_text), 420)
     let _r = write_bytes(path_join(gitdir.clone(), "refs/heads/graft/$name"), std.bytes.of_str("$base\n"), 420)
     let objects = path_join(repo.commondir.clone(), "objects")
     let _a = write_bytes(path_join(gitdir.clone(), "objects/info/alternates"), std.bytes.of_str("$objects\n"), 420)
+    let _d = write_bytes(path_join(gitdir.clone(), "description"), std.bytes.of_str("A graft. See https://github.com/404khai/graft\n"), 420)
+    match read_bytes_file(path_join(repo.commondir.clone(), "info/exclude")) {
+        .Some(data) => { let _e = write_bytes(path_join(gitdir.clone(), "info/exclude"), data, 420) }
+        .None => ()
+    }
+    match read_bytes_file(path_join(repo.commondir.clone(), "shallow")) {
+        .Some(data) => { let _s = write_bytes(path_join(gitdir.clone(), "shallow"), data, 420) }
+        .None => ()
+    }
     let cfg = "[core]\n    bare = false\n    logallrefupdates = true\n[remote \"root\"]\n    url = ${repo.workdir}\n"
     let _c = write_bytes(path_join(gitdir.clone(), "config"), std.bytes.of_str(cfg), 420)
 }
@@ -852,6 +895,7 @@ pub fn cmd_prune(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
         std.sys.Stdio.write_out("would prune ${g.name} (${ch.len()} changed files)\n") catch { _ => return 1 }
         return 0
     }
+    let _tlock = write_bytes(path_join(root.dir.clone(), "trash.lock"), std.bytes.of_str("".clone()), 420)
     let wd = graft_dir_static(root.clone(), g.clone())
     if g.backend == "nfs" {
         nfs_unmount_quiet(root.clone(), g.clone())
