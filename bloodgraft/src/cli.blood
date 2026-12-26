@@ -408,7 +408,7 @@ pub fn cmd_forget(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.St
     0
 }
 
-pub fn cmd_new(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, RawFs, std.sys.Random, std.sys.Process } {
+pub fn cmd_new(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, RawFs, std.sys.Random, std.sys.Process, std.sys.Unix, std.sys.Net } {
     let pos = positionals(args.clone(), ["--root", "--from", "--backend", "--blueprint", "--clone-ignored"])
     if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft new <name>") }
     let name = pos[0].clone()
@@ -492,6 +492,59 @@ pub fn cmd_new(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
             std.sys.Stdio.write_out("$json\n") catch { _ => return 1 }
         }
         return 0
+    }
+    if backend == "fuse" {
+        let id_f = random_id() ?? {
+            db.close()
+            return fail_code("failed", "cannot read OS randomness")
+        }
+        let ts_f = now_ms()
+        if insert_graft(mut db, id_f.clone(), name.clone(), base_commit.clone(), base_ref.clone(), backend.clone(), ts_f, .None).is_err() {
+            db.close()
+            return fail_code("failed", "cannot record the graft")
+        }
+        let mounts_f = "${root.dir}/mounts"
+        if !ensure_dir(mounts_f.clone(), 448) {
+            keep_ok(delete_graft_row(mut db, id_f.clone()))
+            db.close()
+            return fail_code("failed", "cannot create $mounts_f")
+        }
+        let mount_f = path_join(mounts_f.clone(), name.clone())
+        write_pin_ref(root.repo.clone(), id_f.clone(), base_commit.clone())
+        keep_ok(set_graft_state(mut db, id_f.clone(), "live", now_ms()))
+        db.close()
+        let root_id = root.record.id.clone()
+        let client = match connect_or_start(ctx.home.clone()) {
+            .Some(c) => c,
+            .None => {
+                remove_pin_ref(root.repo.clone(), id_f.clone())
+                let db2 = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+                let _d = delete_graft_row(mut db2, id_f.clone())
+                let _c = db2.close()
+                return fail_code("failed", "cannot reach graftd to mount graft $name")
+            },
+        }
+        match Client.mount(mut client, root_id.clone(), name.clone()) {
+            .Ok(p) => {
+                Client.close(client)
+                if flag_present(args.clone(), "--json") {
+                    let json = "{\"backend\":\"$backend\",\"base\":\"$base_commit\",\"base_ref\":${json_quote(base_ref.clone() ?? "".clone())},\"layers\":[],\"name\":\"$name\",\"path\":\"$p\"}"
+                    std.sys.Stdio.write_out("$json\n") catch { _ => return 1 }
+                } else {
+                    std.sys.Stdio.write_out("Created graft $name at $p (base ${short_sha(base_commit.clone())}, virtual: served by graftd)\n") catch { _ => return 1 }
+                }
+                return 0u8
+            },
+            .Err(e) => {
+                Client.close(client)
+                let _ = try { std.sys.Fs.remove(mount_f.clone())?; () } catch { _ => () }
+                remove_pin_ref(root.repo.clone(), id_f.clone())
+                let db2 = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+                let _d = delete_graft_row(mut db2, id_f.clone())
+                let _c = db2.close()
+                return fail_code("failed", "cannot mount graft $name: $e")
+            },
+        }
     }
     if backend != "reflink" {
         db.close()
@@ -1062,6 +1115,7 @@ pub struct RadarPair {
 }
 
 pub fn cmd_radar(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if flag_present(args.clone(), "--watch") { return cmd_radar_watch(ctx, args) }
     let json = flag_present(args.clone(), "--json")
     let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
         .Ok(r) => r,

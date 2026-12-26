@@ -1,0 +1,41 @@
+namespace bloodgraft
+
+fn vstrips_line(exit_code: i32, output: str) -> SideOut {
+    let trees: Vec<str> = ["/home/u/.local/share/graft/roots/abc/mounts/auth".clone(), "/home/u/.local/share/graft/roots/abc/mounts/cmp-1a2b3c4d".clone()].clone()
+    let names: Vec<str> = ["cmp-1a2b3c4d".clone()].clone()
+    let raws = SideOut { path: "/t".clone(), exit_code: exit_code, signature: Vec.new(), normalised: Vec.new(), took_ms: 0, raw: output.clone() }
+    make_side("/t".clone(), raws, trees, names)
+}
+
+test "compare normalisation folds timings paths addresses and line numbers" {
+    let a = vstrips_line(1, "FAIL tests/login.spec.ts > signs in (1.24s)\n  at /home/u/.local/share/graft/roots/abc/mounts/auth/tests/login.spec.ts:12:5\n  pointer 0x7f3a2c\n  done 812ms\n")
+    let b = vstrips_line(1, "FAIL tests/login.spec.ts > signs in (3.71s)\n  at /home/u/.local/share/graft/roots/abc/mounts/cmp-1a2b3c4d/tests/login.spec.ts:31:9\n  pointer 0x00deadbeef\n  done 1.02s\n")
+    assert a.signature == b.signature
+    assert a.normalised == b.normalised
+    assert a.signature.len() == 1
+}
+
+test "compare a different failing test is a different signature" {
+    let a = vstrips_line(1, "test alpha ... FAILED\n")
+    let b = vstrips_line(1, "test beta ... FAILED\n")
+    assert a.signature != b.signature
+    assert a.signature[0] == "alpha"
+    assert b.signature[0] == "beta"
+}
+
+test "compare reads numbered playwright failures and durations" {
+    assert numbered_rest("1) [chromium] > fails") == .Some("[chromium] > fails")
+    assert numbered_rest("plain line") is .None
+    assert as_duration("(1.24s)") == .Some("(<time>)")
+    assert as_duration("time=0.42s") == .Some("time=<time>")
+    assert as_duration("hello") is .None
+    assert is_hex_address("0x7f3a2c")
+    assert !is_hex_address("12345")
+}
+
+test "compare strips ansi and normalises timestamps" {
+    let s = strip_ansi("\u{1b}[31mFAIL\u{1b}[0m 2026-12-26T17:00:00Z")
+    assert !s.contains("\u{1b}")
+    assert normalise_token("2026-12-26T17:00:00Z") == "<at>"
+    assert clean_id("foo::bar: ") == "foo::bar"
+}

@@ -40,25 +40,18 @@ test "mcp wires every tool whose command exists in the binary" {
     }
 }
 
-// The tools whose commands are still missing in the binary keep a refusal that
-// names what is not ported.
-test "mcp still refuses tools whose command the binary lacks" {
-    let refused = [
-        ("graft_ref", "{}"),
-        ("graft_compare", "{\"name\":\"a\",\"command\":[\"true\"]}"),
-    ]
-    for r in refused {
-        let tool = r.0
-        let args = r.1
-        let inv = mcp_tools_call(tool.clone(), args.clone())
-        match inv {
-            .Ok(_) => (),
-            .Err(_) => assert false,
-        }
-        match unavailable_reason(tool.clone()) {
-            .Some(reason) => assert reason.contains("not yet available in bloodgraft"),
-            .None => assert false,
-        }
+// ref and compare are wired to the daemon mount now: no refusal, and the
+// invocation names the CLI verbs.
+test "mcp ref and compare are wired to their commands" {
+    assert unavailable_reason("graft_ref") is .None
+    assert unavailable_reason("graft_compare") is .None
+    match mcp_tools_call("graft_ref", "{\"rev\":\"HEAD\"}") {
+        .Ok(inv) => assert inv == "ref --json HEAD",
+        .Err(_) => assert false,
+    }
+    match mcp_tools_call("graft_compare", "{\"name\":\"a\",\"command\":[\"true\"]}") {
+        .Ok(inv) => assert inv.starts_with("compare a") && inv.contains("-- true"),
+        .Err(_) => assert false,
     }
 }
 

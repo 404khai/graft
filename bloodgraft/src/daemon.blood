@@ -978,6 +978,23 @@ pub fn Client.mounts_text(mut c: Client) -> Result<Vec<str>, str> needs { std.sy
     .Ok(out)
 }
 
+pub fn Client.mount(mut c: Client, root: str, graft: str) -> Result<str, str> needs { std.sys.Net } {
+    let params = "{\"root\":\"${json_escape(root)}\",\"graft\":\"${json_escape(graft)}\"}"
+    let resp = client_call_raw(mut c, "mount", params) ?? return .Err("talking to graftd failed")
+    let rtext = result_text(resp)?
+    let bytes = std.bytes.of_str(rtext)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let path = match cur_opt_str(cur, "path") { .Some(v) => v, .None => return .Err("graftd sent an unexpected response") }
+    .Ok(path)
+}
+
+pub fn Client.unmount(mut c: Client, root: str, graft: str) -> Result<(), str> needs { std.sys.Net } {
+    let params = "{\"root\":\"${json_escape(root)}\",\"graft\":\"${json_escape(graft)}\"}"
+    let resp = client_call_raw(mut c, "unmount", params) ?? return .Err("talking to graftd failed")
+    let _r = result_text(resp)?
+    .Ok(())
+}
+
 pub fn Client.shutdown(mut c: Client) -> Result<(), str> needs { std.sys.Net } {
     let resp = client_call_raw(mut c, "shutdown", "{}") ?? return .Err("talking to graftd failed")
     if resp.contains("\"error\"") {

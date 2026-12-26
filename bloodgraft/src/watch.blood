@@ -1,0 +1,189 @@
+namespace bloodgraft
+
+// `graft radar --watch` and the MCP resource-update watcher.
+
+fn radar_pairs(root: RootInfo) -> Vec<RadarPair> needs { std.sys.Fs } {
+    let db = open_store(root.db_path.clone()) ?? return Vec.new()
+    let grafts = (list_grafts(mut db, false)).ok() ?? Vec.new()
+    db.close()
+    let names: Vec<str> = Vec.new()
+    let paths_per: Vec<Vec<str>> = Vec.new()
+    let syms_per: Vec<Map<str, str>> = Vec.new()
+    for g in grafts {
+        if g.state != "live" { continue }
+        names.push(g.name.clone())
+        let ch = changes_for(root.clone(), g.clone())
+        let wd = graft_dir_static(root.clone(), g.clone())
+        let dbj = open_object_db(root.repo.clone())
+        let base_tree = commit_tree_db(dbj, g.base_commit.clone()) ?? ""
+        let base_files = flatten_tree_db(dbj, base_tree)
+        let base_map: Map<str, str> = Map.new()
+        for f in base_files { base_map.insert(f.path.clone(), f.sha.clone()) }
+        let plist: Vec<str> = Vec.new()
+        let smap: Map<str, str> = Map.new()
+        for c in ch {
+            plist.push(c.path.clone())
+            let oldb: Option<Vec<u8>> = match base_map.lookup(c.path.clone()) {
+                .Some(sha) => Option.Some(file_bytes_of_blob_db(dbj, sha.clone())),
+                .None => Option.None,
+            }
+            let np = path_join(wd.clone(), c.path.clone())
+            let newb: Option<Vec<u8>> = read_bytes_file(np.clone())
+            let chs = changed_symbols(c.path.clone(), oldb, newb)
+            match chs {
+                .None => smap.insert(c.path.clone(), "NONE".clone()),
+                .Some(syms) => smap.insert(c.path.clone(), join_syms(syms)),
+            }
+        }
+        paths_per.push(plist)
+        syms_per.push(smap)
+    }
+    let pairs: Vec<RadarPair> = Vec.new()
+    let i: u64 = 0
+    while i < names.len() {
+        let j = i + 1
+        while j < names.len() {
+            let shared: Vec<str> = Vec.new()
+            for p in paths_per[i].clone() {
+                if paths_per[j].contains(p.clone()) { shared.push(p.clone()) }
+            }
+            shared.sort()
+            for p in shared {
+                let sa = syms_per[i].lookup(p.clone()) ?? "NONE".clone()
+                let sb = syms_per[j].lookup(p.clone()) ?? "NONE".clone()
+                let common: Vec<str> = Vec.new()
+                let level: u64 = 1
+                if sa != "NONE" && sb != "NONE" {
+                    let va = sa.split(",")
+                    let vb = sb.split(",")
+                    for x in va {
+                        if vb.contains(x.clone()) && !x.is_empty() { common.push(x.clone()) }
+                    }
+                    if common.len() > 0 { level = 2 }
+                }
+                pairs.push(RadarPair { level: level, a: names[i].clone(), b: names[j].clone(), path: p.clone(), symbols: common, detail: "overlaps: ${names[i]}; ${names[j]}".clone() })
+            }
+            j += 1
+        }
+        i += 1
+    }
+    pairs.sort_by { x, y => if x.level != y.level {
+        if x.level > y.level { .Less } else { .Greater }
+    } else if x.path < y.path { .Less } else if x.path > y.path { .Greater } else { .Equal } }
+    pairs
+}
+
+fn radar_pair_json(p: RadarPair) -> str {
+    let lev = if p.level == 2 { "symbol" } else { "path" }
+    "{\"level\":\"$lev\",\"grafts\":[\"${p.a}\",\"${p.b}\"],\"path\":\"${p.path}\",\"symbols\":[${join_syms(p.symbols.clone())}]}"
+}
+
+fn radar_pair_text(p: RadarPair) -> str {
+    let lev = if p.level == 2 { "symbol".clone() } else { "path".clone() }
+    let detail = if p.level == 2 { "same symbol: ${join_syms(p.symbols.clone())}" } else { p.detail.clone() }
+    let g = "${p.a} + ${p.b}"
+    let out = lev.clone()
+    while out.len() < 10 { out.push(" ") }
+    out.push(g.clone())
+    while out.len() < 41 { out.push(" ") }
+    out.push(p.path.clone())
+    out.push("  $detail")
+    out
+}
+
+pub fn cmd_radar_watch(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let json = flag_present(args.clone(), "--json")
+    let interval_s: f64 = match flag_value(args.clone(), "--interval") {
+        .Some(v) => std.num.parse_f64(v) ?? 1.0,
+        .None => 1.0,
+    }
+    let interval_ms: i64 = if interval_s < 0.1 { 100 } else { (interval_s * 1000.0).to_i64() }
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let shown: Map<str, str> = Map.new()
+    loop {
+        let pairs = radar_pairs(root.clone())
+        let now: Map<str, str> = Map.new()
+        for p in pairs {
+            now.insert(radar_pair_json(p.clone()), radar_pair_text(p.clone()))
+        }
+        let lines = ""
+        for k in now.keys() {
+            if !shown.contains(k.clone()) {
+                if json { lines.push("{\"event\":\"added\",\"overlap\":$k}\n") }
+                else { lines.push("+ ${(now.lookup(k.clone()) ?? "").clone()}\n") }
+            }
+        }
+        for k in shown.keys() {
+            if !now.contains(k.clone()) {
+                if json { lines.push("{\"event\":\"removed\",\"overlap\":$k}\n") }
+                else { lines.push("- ${(shown.lookup(k.clone()) ?? "").clone()}\n") }
+            }
+        }
+        if lines.len() > 0 { std.sys.Stdio.write_out(lines) catch { _ => return 1 } }
+        shown.clear()
+        for k in now.keys() { shown.insert(k.clone(), (now.lookup(k.clone()) ?? "").clone()) }
+        std.sys.Clock.sleep(std.time.millis(interval_ms))
+    }
+    0u8
+}
+
+fn radar_overlaps_json(root: RootInfo) -> str needs { std.sys.Fs } {
+    let out = "{\"overlaps\":["
+    let first = true
+    for p in radar_pairs(root) {
+        if !first { out.push(",") }
+        first = false
+        out.push(radar_pair_json(p))
+    }
+    out.push("]}")
+    out
+}
+
+// Hidden: the detached child of `graft mcp` that emits
+// notifications/resources/updated when the radar overlaps change.
+pub fn cmd_radar_notify(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let pos = positionals(args.clone(), [])
+    if pos.len() < 2 { return 1u8 }
+    let cwd = pos[0].clone()
+    let uri = pos[1].clone()
+    let root = match find_root_ctx(ctx.clone(), cwd) {
+        .Ok(r) => r,
+        .Err(_) => return 1u8,
+    }
+    let prev = "".clone()
+    loop {
+        let s = radar_overlaps_json(root.clone())
+        if s != prev {
+            prev = s
+            let note = "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/resources/updated\",\"params\":{\"uri\":\"$uri\"}}\n"
+            std.sys.Stdio.write_out(note) catch { _ => return 0u8 }
+        }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    0u8
+}
+
+pub fn start_radar_watch(cwd: str, uri: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let exe: str = try { std.sys.Process.self_path()? } catch { _ => return false }
+    let cmd = std.sys.command(exe.clone())
+    std.sys.arg(mut cmd, "__radar-notify".clone())
+    std.sys.arg(mut cmd, cwd.clone())
+    std.sys.arg(mut cmd, uri.clone())
+    let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Inherit, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: false, detached: true }
+    let child_opt: Option<std.sys.IoChild> = try { Option.Some(std.sys.spawn_io(cmd, opts)?) } catch { _ => Option.None }
+    match child_opt {
+        .Some(child) => {
+            match std.sys.IoChild.detach(move child) {
+                .Ok(_) => true,
+                std.Result.Err { error: std.sys.IoDetachError { child, error: _ } } => {
+                    std.sys.IoChild.abort(move child)
+                    false
+                },
+            }
+        },
+        .None => false,
+    }
+}

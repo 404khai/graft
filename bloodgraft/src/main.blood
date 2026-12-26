@@ -67,6 +67,7 @@ fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     if cmd == "nfs" { return cmd_nfs(ctx, rest) }
     if cmd == "nfs-unmount" { return cmd_nfs_unmount(ctx, rest) }
     if cmd == "radar" { return cmd_radar(ctx, rest) }
+    if cmd == "__radar-notify" { return cmd_radar_notify(ctx, rest) }
     if cmd == "claim" { return cmd_claim_v2(ctx, rest) }
     if cmd == "claims" { return cmd_claims_v2(ctx, rest) }
     if cmd == "queue" { return cmd_queue(ctx, rest) }
@@ -82,8 +83,8 @@ fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     if cmd == "integrate" { return cmd_integrate(ctx, rest) }
     if cmd == "land" { return cmd_land(ctx, rest) }
     if cmd == "rebase" { return cmd_rebase(ctx, rest) }
-    if cmd == "ref" { return cmd_ref(ctx, rest) }
-    if cmd == "compare" { return cmd_compare(ctx, rest) }
+    if cmd == "ref" { return cmd_ref_mount(ctx, rest) }
+    if cmd == "compare" { return cmd_compare_mount(ctx, rest) }
     if cmd == "ports" { return cmd_ports(ctx, rest) }
     if cmd == "reopen" { return cmd_reopen(ctx, rest) }
     if cmd == "plan" { return cmd_plan_v2(ctx, rest) }

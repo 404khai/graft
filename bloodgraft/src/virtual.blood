@@ -1,0 +1,728 @@
+namespace bloodgraft
+
+// Read-only ref grafts and `graft compare` over the daemon's virtual mount.
+// `graft ref` serves a committed revision read-only, keyed by its commit, so
+// a second call finds the same graft; `graft compare` runs one command in a
+// graft and in a disposable writable copy of a ref graft.
+
+struct RefFail {
+    code: str,
+    message: str,
+}
+
+struct RefInfo {
+    rev: str,
+    base: str,
+    name: str,
+    path: str,
+    record: GraftRecord,
+    created: bool,
+    applied: Vec<AppliedLayer>,
+}
+
+fn ref_name_of(base: str) -> str {
+    let short = if base.len() > 12 { base[0..12].clone() } else { base.clone() }
+    "ref-${short}".clone()
+}
+
+fn insert_ref_graft(mut db: bsqlite.Database, id: str, name: str, base: str, backend: str, reference: str, ts: i64) -> Result<(), str> needs { std.sys.Fs } {
+    exec_params(mut db, "INSERT INTO grafts (graft_id, name, base_commit, state, created_at, updated_at, backend, base_ref, kind, ref) VALUES (?1, ?2, ?3, 'live', ?4, ?4, ?5, ?6, 'ref', ?6)", [
+        bsqlite.OwnedVal.text(id),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text(base),
+        bsqlite.OwnedVal.Int(ts),
+        bsqlite.OwnedVal.text(backend),
+        bsqlite.OwnedVal.text(reference),
+    ])?
+    .Ok(())
+}
+
+fn ref_apply_layers(root: RootInfo, mut db: bsqlite.Database, id: str, name: str, base: str) -> Result<Vec<AppliedLayer>, LayerFail> needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, RawFs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let bp_res = load_blueprint_at(root.repo.clone(), base.clone())
+    if bp_res.is_err() {
+        return .Err(LayerFail { code: "failed".clone(), message: match bp_res { .Err(e) => e, .Ok(_) => "invalid graft.toml".clone() } })
+    }
+    let bp = match bp_res { .Ok(.Some(b)) => b, _ => return .Ok(Vec.new()) }
+    if bp.layers.len() == 0 { return .Ok(Vec.new()) }
+    let cache0 = layer_cache(root.dir.clone())
+    let planned = match plan_layers(root.repo.clone(), mut db, cache0, base.clone(), bp.clone(), Option.None, root.dir.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return .Err(e),
+    }
+    if planned.len() == 0 { return .Ok(Vec.new()) }
+    // Virtual grafts serve layers from the cache; a missing one is built in a
+    // throwaway directory, never in the read-only mount.
+    let scratch = path_join(path_join(root.dir.clone(), "mounts".clone()), ".ref-build-${id}")
+    let cache1 = layer_cache(root.dir.clone())
+    let res = apply_layers(mut db, mut cache1, planned, scratch.clone(), root.dir.clone(), name.clone(), id.clone(), false, bp.shell.clone())
+    if exists(scratch.clone()) { remove_tree_force(scratch.clone()) }
+    res
+}
+
+fn ref_mount(root: RootInfo, home: str, name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let client = match connect_or_start(home.clone()) { .Some(c) => c, .None => return .Err("cannot reach graftd".clone()) }
+    let res = Client.mount(mut client, root.record.id.clone(), name.clone())
+    Client.close(client)
+    res
+}
+
+fn ensure_ref(ctx: Ctx, root: RootInfo, rev: str) -> Result<RefInfo, RefFail> needs { std.sys.Fs, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random, RawFs, std.sys.Stdio } {
+    let base = match resolve_commit(root.repo.clone(), rev.clone()) {
+        .Some(c) => c,
+        .None => return .Err(RefFail { code: "bad_revision".clone(), message: "$rev does not resolve to a commit: cannot resolve \"$rev\" to a commit".clone() }),
+    }
+    let name = ref_name_of(base.clone())
+    let db = open_store(root.db_path.clone()) ?? return .Err(RefFail { code: "failed".clone(), message: "cannot open the store".clone() })
+    let exist = (find_graft(mut db, name.clone())).ok() ?? Option.None
+    match exist {
+        .Some(g) => {
+            if g.kind != "ref" {
+                db.close()
+                return .Err(RefFail { code: "failed".clone(), message: "a graft named $name already exists and is not a read-only ref graft; prune it (`graft prune $name`) to let `graft ref` use that name".clone() })
+            }
+            db.close()
+            let path = match ref_mount(root.clone(), ctx.home.clone(), name.clone()) {
+                .Ok(p) => p,
+                .Err(e) => return .Err(RefFail { code: "failed".clone(), message: "mounting graft $name: $e".clone() }),
+            }
+            return .Ok(RefInfo { rev: rev.clone(), base: base.clone(), name: name.clone(), path: path, record: g, created: false, applied: Vec.new() })
+        },
+        .None => (),
+    }
+    let backend = if std.os.macos() { "nfs".clone() } else { "fuse".clone() }
+    let id = random_id() ?? { db.close(); return .Err(RefFail { code: "failed".clone(), message: "cannot read OS randomness".clone() }) }
+    if insert_ref_graft(mut db, id.clone(), name.clone(), base.clone(), backend.clone(), rev.clone(), now_ms()).is_err() {
+        db.close()
+        return .Err(RefFail { code: "failed".clone(), message: "cannot record the graft".clone() })
+    }
+    let applied = match ref_apply_layers(root.clone(), mut db, id.clone(), name.clone(), base.clone()) {
+        .Ok(v) => v,
+        .Err(e) => {
+            let _d = delete_graft_row(mut db, id.clone())
+            db.close()
+            return .Err(RefFail { code: e.code.clone(), message: e.message.clone() })
+        },
+    }
+    write_pin_ref(root.repo.clone(), id.clone(), base.clone())
+    let found = (find_graft(mut db, name.clone())).ok() ?? Option.None
+    let rec = match found {
+        .Some(g) => g,
+        .None => {
+            db.close()
+            return .Err(RefFail { code: "failed".clone(), message: "cannot read the ref graft record".clone() })
+        },
+    }
+    db.close()
+    let path = match ref_mount(root.clone(), ctx.home.clone(), name.clone()) {
+        .Ok(p) => p,
+        .Err(e) => {
+            remove_pin_ref(root.repo.clone(), id.clone())
+            let db2 = open_store(root.db_path.clone()) ?? return .Err(RefFail { code: "failed".clone(), message: "cannot open the store".clone() })
+            let _d = delete_graft_row(mut db2, id.clone())
+            db2.close()
+            return .Err(RefFail { code: "failed".clone(), message: "graft $name is recorded but graftd could not mount it: $e".clone() })
+        },
+    }
+    .Ok(RefInfo { rev: rev.clone(), base: base.clone(), name: name.clone(), path: path, record: rec, created: true, applied: applied })
+}
+
+fn ref_json(info: RefInfo) -> str {
+    let out = "{\"ref\":${json_quote(info.rev)},\"base\":\"${info.base}\",\"name\":\"${info.name}\",\"path\":${json_quote(info.path)},\"created\":${info.created},\"backend\":\"${info.record.backend}\",\"read_only\":true,\"state\":\"${info.record.state}\",\"layers\":["
+    let first = true
+    for a in info.applied {
+        if !first { out.push(",") }
+        first = false
+        let key12 = if a.key.len() > 12 { a.key[0..12].clone() } else { a.key.clone() }
+        out.push("{\"path\":${json_quote(a.path)},\"status\":\"${if a.built { "built" } else { "reused" }}\",\"key\":\"$key12\"}")
+    }
+    out.push("],\"overlays\":[]}")
+    out
+}
+
+fn ref_print(info: RefInfo, as_json: bool) -> u8 needs { std.sys.Stdio } {
+    if as_json {
+        let j = ref_json(info.clone())
+        std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
+    } else {
+        std.sys.Stdio.write_out("${info.path}\n") catch { _ => return 1 }
+    }
+    let lead = if info.created { "created " } else { "" }
+    let b12 = if info.base.len() > 12 { info.base[0..12].clone() } else { info.base.clone() }
+    std.sys.Stdio.eprintln("graft: ${lead}read-only view of ${info.rev} at $b12 (${info.name})")
+    for a in info.applied {
+        let how = if a.built { "built" } else { "reused" }
+        let key12 = if a.key.len() > 12 { a.key[0..12].clone() } else { a.key.clone() }
+        std.sys.Stdio.eprintln("graft:   layer ${a.path}: $how ($key12)")
+    }
+    0u8
+}
+
+// `graft ref [REV]`: one line of stdout, the mount path, so
+// B="$(graft ref origin/main)" composes.
+pub fn cmd_ref_mount(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random, RawFs } {
+    let pos = positionals(args.clone(), cr_va1("--clone-ignored".clone()))
+    let rev = if pos.len() > 0 { pos[0].clone() } else { "origin/HEAD".clone() }
+    let as_json = flag_present(args.clone(), "--json")
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let info = match ensure_ref(ctx, root, rev) {
+        .Ok(i) => i,
+        .Err(f) => return fail_code(f.code, f.message),
+    }
+    ref_print(info, as_json)
+}
+
+// ---- compare: whose failure is it? ----
+
+struct SideOut {
+    path: str,
+    exit_code: i32,
+    signature: Vec<str>,
+    normalised: Vec<str>,
+    took_ms: i64,
+    raw: str,
+}
+
+fn blank_side(tree: str) -> SideOut {
+    SideOut { path: tree.clone(), exit_code: 1, signature: Vec.new(), normalised: Vec.new(), took_ms: 0, raw: "".clone() }
+}
+
+fn sfind(s: str, sub: str) -> Option<u64> {
+    let r: Option<u64> = try { .Some(s.find(sub)?) } catch { _ => .None }
+    r
+}
+
+fn is_digit_byte(c: u8) -> bool { c >= 48 && c <= 57 }
+
+fn is_alnum_byte(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)
+}
+
+fn is_hex_byte(c: u8) -> bool {
+    (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+fn strip_ansi(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c != 27 {
+            out.push(text[i..i + 1].clone())
+            i += 1
+            continue
+        }
+        if i + 1 < text.len() && text.byte(i + 1) == 91 {
+            let j = i + 2
+            while j < text.len() {
+                let cj = text.byte(j)
+                j += 1
+                if cj >= 64 && cj <= 126 { break }
+            }
+            i = j
+        } else {
+            i += 2
+        }
+    }
+    out
+}
+
+fn as_duration(token: str) -> Option<str> {
+    let lead: u64 = 0
+    while lead < token.len() {
+        let c = token.byte(lead)
+        if c == 40 || c == 91 || c == 123 { lead += 1 } else { break }
+    }
+    let rest = token[lead..].clone()
+    let end: u64 = rest.len()
+    while end > 0 {
+        let c = rest.byte(end - 1)
+        if c == 41 || c == 93 || c == 125 || c == 44 || c == 59 || c == 46 { end -= 1 } else { break }
+    }
+    let core = rest[0..end].clone()
+    let tail = rest[end..].clone()
+    let prefix = token[0..lead].clone()
+    let body = if core.starts_with("time=") {
+        prefix.push("time=")
+        core[5..].clone()
+    } else { core.clone() }
+    let units: Vec<str> = ["ms".clone(), "µs".clone(), "ns".clone(), "s".clone()]
+    for u in units {
+        if body.ends_with(u.clone()) && body.len() > u.len() {
+            let val = body[0..body.len() - u.len()].clone()
+            let ok = true
+            let k: u64 = 0
+            while k < val.len() {
+                let c = val.byte(k)
+                if c == 46 || (c >= 48 && c <= 57) { k += 1 } else { ok = false; break }
+            }
+            if ok { return .Some("$prefix<time>$tail") }
+        }
+    }
+    Option.None
+}
+
+fn trim_non_alnum(token: str) -> str {
+    let a: u64 = 0
+    let b: u64 = token.len()
+    while a < b && !is_alnum_byte(token.byte(a)) { a += 1 }
+    while b > a && !is_alnum_byte(token.byte(b - 1)) { b -= 1 }
+    token[a..b].clone()
+}
+
+fn is_hex_address(token: str) -> bool {
+    let bare = trim_non_alnum(token.clone())
+    if bare.len() < 6 { return false }
+    if !(bare.starts_with("0x") || bare.starts_with("0X")) { return false }
+    let k: u64 = 2
+    while k < bare.len() {
+        if !is_hex_byte(bare.byte(k)) { return false }
+        k += 1
+    }
+    true
+}
+
+fn trim_timestamp_ends(token: str) -> str {
+    let a: u64 = 0
+    let b: u64 = token.len()
+    while a < b {
+        let c = token.byte(a)
+        if c == 44 || c == 41 { a += 1 } else { break }
+    }
+    while b > a {
+        let c = token.byte(b - 1)
+        if c == 44 || c == 41 { b -= 1 } else { break }
+    }
+    token[a..b].clone()
+}
+
+fn as_timestamp(token: str) -> Option<str> {
+    let bare = trim_timestamp_ends(token.clone())
+    if bare.len() < 10 { return Option.None }
+    let k: u64 = 0
+    while k < 4 {
+        if !is_digit_byte(bare.byte(k)) { return Option.None }
+        k += 1
+    }
+    if bare.byte(4) != 45 { return Option.None }
+    let k2: u64 = 5
+    while k2 < 7 {
+        if !is_digit_byte(bare.byte(k2)) { return Option.None }
+        k2 += 1
+    }
+    if bare.byte(7) != 45 { return Option.None }
+    let k3: u64 = 8
+    while k3 < 10 {
+        if !is_digit_byte(bare.byte(k3)) { return Option.None }
+        k3 += 1
+    }
+    .Some("<at>".clone())
+}
+
+fn normalise_token(token: str) -> str {
+    let d = as_duration(token.clone())
+    match d { .Some(t) => return t, .None => () }
+    if is_hex_address(token.clone()) { return "<addr>".clone() }
+    let ts = as_timestamp(token.clone())
+    match ts { .Some(t) => return t, .None => () }
+    let out = ""
+    let rest = token.clone()
+    while true {
+        let at = match sfind(rest.clone(), ":".clone()) { .Some(v) => v, .None => break }
+        let head = rest[0..at].clone()
+        let body = rest[at + 1..].clone()
+        let digits: u64 = 0
+        while digits < body.len() && is_digit_byte(body.byte(digits)) { digits += 1 }
+        out.push(head)
+        if digits == 0 {
+            out.push(":")
+            rest = body
+            continue
+        }
+        out.push(":<n>")
+        rest = body[digits..].clone()
+    }
+    out.push(rest)
+    out
+}
+
+fn normalise_line(line: str) -> str {
+    let tokens: Vec<str> = Vec.new()
+    let cur = ""
+    let i: u64 = 0
+    while i <= line.len() {
+        if i == line.len() || line.byte(i) == 32 || line.byte(i) == 9 || line.byte(i) == 13 {
+            if cur.len() > 0 {
+                tokens.push(normalise_token(cur.clone()))
+                cur.clear()
+            }
+        } else {
+            cur.push(line[i..i + 1].clone())
+        }
+        i += 1
+    }
+    std.text.join(tokens, " ")
+}
+
+fn split_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        if text.byte(i) == 10 {
+            out.push(text[start..i].clone())
+            start = i + 1
+        }
+        i += 1
+    }
+    if start < text.len() { out.push(text[start..text.len()].clone()) }
+    out
+}
+
+fn normalise(output: str, trees_in: Vec<str>, names_in: Vec<str>) -> Vec<str> {
+    let plain = strip_ansi(output)
+    let trees: Vec<str> = Vec.new()
+    for t in trees_in.clone() { if t.len() > 0 { trees.push(t.clone()) } }
+    trees.sort_by { a, b => if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal } }
+    let names: Vec<str> = Vec.new()
+    for n in names_in.clone() { if n.len() > 3 { names.push(n.clone()) } }
+    names.sort_by { a, b => if a.len() < b.len() { .Less } else if a.len() > b.len() { .Greater } else { .Equal } }
+    let out: Vec<str> = Vec.new()
+    for line in split_lines(plain) {
+        let s = line.clone()
+        for t in trees.clone() { s = s.replace(t.clone(), "<tree>".clone()) }
+        for n in names.clone() { s = s.replace(n.clone(), "<copy>".clone()) }
+        out.push(normalise_line(s))
+    }
+    out
+}
+
+fn numbered_rest(line: str) -> Option<str> {
+    let at = match sfind(line.trim().clone(), ") ".clone()) { .Some(v) => v, .None => return Option.None }
+    let trimmed = line.trim().clone()
+    let n = trimmed[0..at].clone()
+    if n.len() == 0 || n.len() > 3 { return Option.None }
+    let k: u64 = 0
+    while k < n.len() {
+        if !is_digit_byte(n.byte(k)) { return Option.None }
+        k += 1
+    }
+    .Some(trimmed[at + 2..].clone())
+}
+
+fn take_before(text: str, needle: str) -> str {
+    match sfind(text.clone(), needle.clone()) {
+        .Some(at) => text[0..at].clone(),
+        .None => text.clone(),
+    }
+}
+
+fn marker_rest(line: str, marker: str) -> Option<str> {
+    if marker == "... FAILED" {
+        let at = match sfind(line.clone(), marker.clone()) { .Some(v) => v, .None => return Option.None }
+        let head = line[0..at].clone()
+        let h = head.trim().clone()
+        if h.starts_with("test ") { return .Some(h[5..].clone()) }
+        return .Some(h)
+    }
+    if marker == "---- " {
+        let t = line.trim().clone()
+        if !t.starts_with(marker.clone()) { return Option.None }
+        let rest = t[marker.len()..].clone()
+        return .Some(take_before(rest, " stdout".clone()))
+    }
+    if marker == "FAILED " || marker == "FAIL " {
+        let t = line.trim().clone()
+        if !t.starts_with(marker.clone()) { return Option.None }
+        let rest = t[marker.len()..].clone()
+        return .Some(take_before(rest, " - ".clone()))
+    }
+    if marker == "panicked at " {
+        let t = line.trim().clone()
+        if !t.starts_with(marker.clone()) { return Option.None }
+        return .Some(t[marker.len()..].clone())
+    }
+    match sfind(line.clone(), marker.clone()) {
+        .Some(at) => .Some(line[at + marker.len()..].clone()),
+        .None => Option.None,
+    }
+}
+
+fn clean_id(text: str) -> str {
+    let id = text.trim().clone()
+    match sfind(id.clone(), ") ".clone()) {
+        .Some(at) => {
+            let n = id[0..at].clone()
+            let ok = n.len() > 0
+            let k: u64 = 0
+            let alldig = true
+            while k < n.len() {
+                if !is_digit_byte(n.byte(k)) { alldig = false; break }
+                k += 1
+            }
+            if ok && alldig { id = id[at + 2..].clone().trim().clone() }
+        },
+        .None => (),
+    }
+    while id.ends_with(":") { id = id[0..id.len() - 1].clone() }
+    id = id.trim().clone()
+    match sfind(id.clone(), " (<time>".clone()) {
+        .Some(at) => { id = id[0..at].clone().trim_end().clone() },
+        .None => (),
+    }
+    let id2 = take_before(id.clone(), " stdout".clone())
+    id2.trim().clone()
+}
+
+fn failures(normalised: Vec<str>) -> Vec<str> {
+    let markers: Vec<str> = ["... FAILED".clone(), "--- FAIL: ".clone(), "---- ".clone(), "FAILED ".clone(), "FAIL ".clone(), "✕ ".clone(), "× ".clone(), "✖ ".clone(), "● ".clone(), "panicked at ".clone()]
+    let found: Vec<str> = Vec.new()
+    for line in normalised {
+        let nr = numbered_rest(line.clone())
+        match nr {
+            .Some(rest) => {
+                let id = clean_id(rest)
+                if id.len() > 0 && !found.contains(id.clone()) { found.push(id) }
+            },
+            .None => (),
+        }
+        for m in markers.clone() {
+            let mr = marker_rest(line.clone(), m.clone())
+            match mr {
+                .Some(rest) => {
+                    let id = clean_id(rest)
+                    if id.len() > 0 && !found.contains(id.clone()) { found.push(id) }
+                },
+                .None => (),
+            }
+        }
+    }
+    found.sort()
+    found
+}
+
+fn run_in_tree(tree: str, tmp: str, command: Vec<str>) -> SideOut needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let (mechanism, usable) = sandbox_mechanism()
+    match usable {
+        .Ok(_) => (),
+        .Err(_) => {
+            return blank_side(tree.clone())
+        },
+    }
+    let exe: str = try { std.sys.Process.self_path()? } catch { _ => "".clone() }
+    let cmd = std.sys.command("/usr/bin/env".clone())
+    std.sys.arg(mut cmd, "TMPDIR=$tmp".clone())
+    std.sys.arg(mut cmd, "TMP=$tmp".clone())
+    std.sys.arg(mut cmd, "TEMP=$tmp".clone())
+    if std.os.linux() {
+        std.sys.arg(mut cmd, exe.clone())
+        std.sys.arg(mut cmd, "__confine".clone())
+        std.sys.arg(mut cmd, "--write".clone())
+        std.sys.arg(mut cmd, tree.clone())
+        std.sys.arg(mut cmd, "--write".clone())
+        std.sys.arg(mut cmd, tmp.clone())
+        std.sys.arg(mut cmd, "--".clone())
+        for a in command.clone() { std.sys.arg(mut cmd, a.clone()) }
+    } else if std.os.macos() {
+        let writable: Vec<str> = Vec.new()
+        writable.push(tree.clone())
+        writable.push(tmp.clone())
+        let pol = match policy_new(writable) { .Ok(p) => p, .Err(_) => return blank_side(tree.clone()) }
+        let profile = seatbelt_profile(pol)
+        std.sys.arg(mut cmd, SANDBOX_EXEC.clone())
+        std.sys.arg(mut cmd, "-p".clone())
+        std.sys.arg(mut cmd, profile)
+        for a in command.clone() { std.sys.arg(mut cmd, a.clone()) }
+    } else {
+        return blank_side(tree.clone())
+    }
+    std.sys.in_dir(mut cmd, tree.clone())
+    let started = now_ms()
+    let out = std.sys.Process.run_status(cmd) catch { _ => return blank_side(tree.clone()) }
+    let took = now_ms() - started
+    let code_u8: u8 = match out.status {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1u8,
+    }
+    let code: i32 = code_u8.to_i32()
+    let text = out.stdout.clone()
+    text.push(out.stderr.clone())
+    SideOut { path: tree.clone(), exit_code: code, signature: Vec.new(), normalised: Vec.new(), took_ms: took, raw: text }
+}
+
+fn signature_of(norm: Vec<str>) -> Vec<str> {
+    failures(norm)
+}
+
+fn make_side(tree: str, raws: SideOut, trees: Vec<str>, names: Vec<str>) -> SideOut {
+    let norm = normalise(raws.raw.clone(), trees, names)
+    SideOut { path: tree.clone(), exit_code: raws.exit_code, signature: signature_of(norm.clone()), normalised: norm, took_ms: raws.took_ms, raw: "".clone() }
+}
+
+fn vpad_right(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+fn vpad_left(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out = " $out" }
+    out
+}
+
+fn vpad_i32_right(n: i32, width: u64) -> str {
+    vpad_left("$n", width)
+}
+
+fn cleanup_copy(root: RootInfo, home: str, name: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    match connect_or_start(home.clone()) {
+        .Some(client) => {
+            let _u = Client.unmount(mut client, root.record.id.clone(), name.clone())
+            Client.close(client)
+        },
+        .None => (),
+    }
+    let p = path_join(path_join(root.dir.clone(), "mounts".clone()), name.clone())
+    if exists(p.clone()) { remove_tree_force(p.clone()) }
+    let db = match open_store(root.db_path.clone()) { .Some(d) => d, .None => return }
+    let found = (find_graft(mut db, name.clone())).ok() ?? Option.None
+    match found {
+        .Some(g) => { let _d = delete_graft_row(mut db, g.id.clone()) },
+        .None => (),
+    }
+    db.close()
+}
+
+fn json_str_array(items: Vec<str>) -> str {
+    let out = "["
+    let first = true
+    for it in items {
+        if !first { out.push(",") }
+        first = false
+        out.push(json_quote(it))
+    }
+    out.push("]")
+    out
+}
+
+// `graft compare <name> [--against REF] -- <command>`.
+pub fn cmd_compare_mount(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process, std.sys.Random, RawFs } {
+    let pos = positionals(args.clone(), va3("--root".clone(), "--against".clone(), "--".clone()))
+    let as_json = flag_present(args.clone(), "--json")
+    if pos.len() < 2 { return fail_code("invalid_arguments", "usage: graft compare <name> -- <command>") }
+    let name = pos[0].clone()
+    let command: Vec<str> = Vec.new()
+    let i: u64 = 1
+    while i < pos.len() {
+        command.push(pos[i].clone())
+        i += 1
+    }
+    let rev = flag_value(args.clone(), "--against") ?? "origin/HEAD".clone()
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let g = match find_graft_in_root(ctx.clone(), root.clone(), name.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return fail_code("not_found", e),
+    }
+    if g.kind == "ref" {
+        return fail_code("graft_read_only", "graft $name is a read-only ref graft; `graft compare` compares a workspace against a ref graft, so name the graft whose failure you are asking about")
+    }
+    if g.state != "live" {
+        return fail_code("graft_not_live", "graft $name is ${g.state}; only live grafts can compare a command")
+    }
+    let rinfo = match ensure_ref(ctx.clone(), root.clone(), rev.clone()) {
+        .Ok(r) => r,
+        .Err(f) => return fail_code(f.code, f.message),
+    }
+    if rinfo.base == g.base_commit {
+        std.sys.Stdio.eprintln("graft: warning: graft $name is at the same commit as $rev (${short_sha(g.base_commit.clone()).clone()}), so only $name's own changes can make a difference")
+    }
+    // A disposable writable copy of the ref graft's tree.
+    let cid = random_id() ?? return fail_code("failed", "cannot read OS randomness")
+    let cname = "cmp-${cid[0..8]}".clone()
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    if insert_graft(mut db, cid.clone(), cname.clone(), rinfo.base.clone(), Option.None, rinfo.record.backend.clone(), now_ms(), Option.None).is_err() {
+        db.close()
+        return fail_code("failed", "cannot record the disposable copy")
+    }
+    keep_ok(set_graft_state(mut db, cid.clone(), "live", now_ms()))
+    db.close()
+    let copy_path = match ref_mount(root.clone(), ctx.home.clone(), cname.clone()) {
+        .Ok(p) => p,
+        .Err(e) => {
+            cleanup_copy(root.clone(), ctx.home.clone(), cname.clone())
+            return fail_code("failed", "making a disposable copy of $cname: $e")
+        },
+    }
+    std.sys.Stdio.eprintln("the pristine side ran in a disposable writable copy of ${rinfo.name}, at the same commit, layers and overlays; it is removed when the comparison ends")
+    let graft_path = graft_dir_static(root.clone(), g.clone())
+    let tmp_g = path_join(path_join(path_join(root.dir.clone(), "tmp".clone()), g.id.clone()), "tmp".clone())
+    let _mk = std.sys.Fs.make_dir_all(tmp_g.clone()) catch { _ => () }
+    let tmp_c = path_join(path_join(path_join(root.dir.clone(), "tmp".clone()), cid.clone()), "tmp".clone())
+    let _mk2 = std.sys.Fs.make_dir_all(tmp_c.clone()) catch { _ => () }
+    let raw_g = run_in_tree(graft_path.clone(), tmp_g.clone(), command.clone())
+    let raw_c = run_in_tree(copy_path.clone(), tmp_c.clone(), command.clone())
+    let trees: Vec<str> = [graft_path.clone(), copy_path.clone()].clone()
+    let names: Vec<str> = [cname.clone(), cid.clone()].clone()
+    let side_g = make_side(graft_path.clone(), raw_g, trees.clone(), names.clone())
+    let side_c = make_side(copy_path.clone(), raw_c, trees.clone(), names.clone())
+    cleanup_copy(root.clone(), ctx.home.clone(), cname.clone())
+    let verdict = if side_g.exit_code == 0 && side_c.exit_code == 0 { "both_pass".clone() }
+        else if side_g.exit_code != 0 && side_c.exit_code == 0 { "yours".clone() }
+        else if side_g.exit_code == 0 && side_c.exit_code != 0 { "fixed".clone() }
+        else {
+            let same = if side_g.signature.len() == 0 && side_c.signature.len() == 0 {
+                side_g.normalised == side_c.normalised
+            } else {
+                side_g.signature == side_c.signature
+            }
+            if same { "pre_existing".clone() } else { "different".clone() }
+        }
+    let only_g: Vec<str> = Vec.new()
+    for f in side_g.signature.clone() {
+        if !side_c.signature.contains(f.clone()) { only_g.push(f.clone()) }
+    }
+    let only_c: Vec<str> = Vec.new()
+    for f in side_c.signature.clone() {
+        if !side_g.signature.contains(f.clone()) { only_c.push(f.clone()) }
+    }
+    let norm_what = "compared after normalising: timing figures, absolute paths (both trees, homes and temp directories), hex addresses, dates and test line numbers. Everything else the command printed is compared as it is"
+    if verdict == "different" {
+        std.sys.Stdio.eprintln("both sides failed, on different failures: ${only_g.len()} only in $name, ${only_c.len()} only in ${rinfo.name}")
+    }
+    std.sys.Stdio.eprintln(norm_what)
+    let fail_word = { let n = only_g.len(); if n == 1 { "failure".clone() } else { "failures".clone() } }
+    let verdict_line = if verdict == "both_pass" {
+        "verdict: both pass — $name adds no failure".clone()
+    } else if verdict == "pre_existing" {
+        if side_g.signature.len() == 0 {
+            "verdict: pre-existing — both fail identically, and neither named a failure, so this is not $name's".clone()
+        } else {
+            "verdict: pre-existing — both fail identically (${side_g.signature.len()} failures), so this is not $name's".clone()
+        }
+    } else if verdict == "yours" {
+        "verdict: yours — $name fails and ${rinfo.name} passes (${only_g.len()} $fail_word only here)".clone()
+    } else if verdict == "fixed" {
+        "verdict: fixed — $name passes and ${rinfo.name} fails".clone()
+    } else {
+        "verdict: different — both fail, on different failures (${only_g.len()} only in $name, ${only_c.len()} only in ${rinfo.name})".clone()
+    }
+    if as_json {
+        let j = "{\"verdict\":\"$verdict\",\"graft\":{\"path\":${json_quote(graft_path.clone())},\"exit_code\":${side_g.exit_code},\"signature\":${json_str_array(side_g.signature.clone())},\"duration_ms\":${side_g.took_ms}},\"ref\":{\"ref\":${json_quote(rev.clone())},\"base\":\"${rinfo.base}\",\"name\":\"${rinfo.name}\",\"read_only\":true,\"disposable\":true,\"path\":${json_quote(rinfo.path.clone())},\"exit_code\":${side_c.exit_code},\"signature\":${json_str_array(side_c.signature.clone())},\"duration_ms\":${side_c.took_ms}},\"only_graft\":${json_str_array(only_g.clone())},\"only_ref\":${json_str_array(only_c.clone())},\"normalised\":${json_quote(norm_what.clone())}}"
+        std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
+    } else {
+        let out = "graft $name exit ${vpad_i32_right(side_g.exit_code, 3)}  ${graft_path}\n"
+        out.push("ref   $rev at ${short_sha(rinfo.base.clone()).clone()}  exit ${vpad_i32_right(side_c.exit_code, 3)}  ${rinfo.path}\n\n")
+        out.push("$verdict_line\n")
+        for f in only_g.clone() { out.push("  only $name: $f\n") }
+        for f in only_c.clone() { out.push("  only ${rinfo.name}: $f\n") }
+        std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    }
+    if verdict == "both_pass" || verdict == "pre_existing" || verdict == "fixed" { 0u8 } else { 1u8 }
+}
