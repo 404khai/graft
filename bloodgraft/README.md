@@ -39,7 +39,7 @@ Blood as it stands (no such item yet).
 | 13 | graft-daemon: graftd IPC, stats, mount lifecycle, `graft doctor` real probes | partial — graftd (`build/graftd`), JSON-RPC socket, `graft daemon status/stop`, `graft stats`, version ping, log path (`run/graftd.log`), real doctor probes (fs type, reflink, FUSE/NFS, sandbox, schema, space, deps); virtual mount (`mount_virtual`) still refuses both backends — the FUSE and NFS views exist as CLI commands (`graft fuse`, `graft nfs`) but the daemon is not wired to them yet | daemon/doctor parity vs Rust 0.5.0 on the `rust` fixture (see below) | `results/daemon.csv` |
 | 14 | graft-integrate: queue, rebase, merge, test gate, land, landing bay | partial — `integrate`, `queue`, `rebase`, `land`, landing bay at `integrate/landing-bay`, Mergiraf/resolver/conflict verdicts, delete/modify, push rejection; gate from graft.toml runs (trust from the layers seam exists); gaps: `gh pr create` not invoked, radar overlap warnings missing, staging without the ctime sweep, `reopen` not ported | Rust-vs-Blood runs: different files land, same hunk conflicts, failing gate keeps graft live, dry-run, delete/modify, history+gate-edit landing match | integrate 4 grafts: tree-10k Rust 2.86 s / Blood 5.12 s; tree-100k Rust 11.04 s / Blood 29.51 s (`results/integrate.csv`) |
 | 15 | telemetry (opt-in), crash reports, doctor `--report` | partial — telemetry consent/queue/show/send (HTTP loopback + HTTPS via curl), event recording after public commands, config endpoint, env overrides; `doctor --report`/`--report-to` redacted JSON bundle (ADR 0030); crash files are listed when present but no panic hook writes them | `parity_sandbox.sh`: telemetry text/JSON byte-identical, event payload match, bundle key set identical | — |
-| 16 | Property tests (op-log replay) + backend conformance suite | todo | — | — |
+| 16 | Property tests (op-log replay) + backend conformance suite | done for the harness — `props_tests.blood` ports overlay-vs-filesystem and op-log replay (300 cases each, `blood test` 42/42); `conformance.sh` runs the 11 backend checks against reflink/fuse/nfs servers (reflink: 9/11 today, chmod mode not in delta and prune leaves read-only subtree); `crash.sh` SIGKILLs graftd mid-write and reopens the store; `parity.sh` now runs every 0.5.0 CLI verb and compares exit/JSON shape/files | `./bloodgraft/parity.sh` (47 steps: 29 pass, 3 gap, 15 fail — JSON shapes and unported verbs listed), `./bloodgraft/conformance.sh`, `./bloodgraft/crash.sh` | — |
 
 Not in this table yet but required for 1:1: `graft env`, `graft shell`,
 `graft help` text, `--version` parity (done), JSON shapes for every verb,
@@ -273,6 +273,25 @@ this box and is recorded there as a non-result.
   dir is written by `init`; `copy-fallback` is not maintained.
 - **Paths**: non-UTF-8 paths are not supported in the Blood path helpers
   (stored as UTF-8 text); Rust stores raw bytes.
+
+## Parity harness (all 39 CLI verbs)
+
+`./bloodgraft/parity.sh` runs every 0.5.0 verb on an identical fixture at the
+same path against both binaries and compares exit codes, JSON key sets and
+leftover files. Latest run: **47 steps, 29 pass, 3 gap, 15 fail**.
+
+| result | verbs |
+| --- | --- |
+| clean pass (25) | bud, claim, claims, compare, daemon, diff, doctor, env, exec, init, land, log, materialize, mcp, path, plan, queue, rebase, ref, reopen, rewind, root, run, stats, telemetry |
+| gap — unported verb (3) | import, ports, ring |
+| fail (11) | adopt, forget, fsck, gc, integrate, ls, new, prune, radar, status, trust |
+
+The failures are mostly JSON shape subsets (`ls --json` lacks `refs`,
+`second_roots`; `status`/`radar`/`stats`/`telemetry`/`doctor`/`trust`/`gc`/`fsck`
+are missing fields) and `$GRAFT_HOME` sidecar differences (refs, `copy-fallback`,
+`written-by`). `new`/`prune`/`integrate` fail only on the home diff, not on exit
+code. Exact checks that pass: `diff` bytes, RootId, materialize branch refs,
+final prune exit.
 
 ## How to reproduce
 
