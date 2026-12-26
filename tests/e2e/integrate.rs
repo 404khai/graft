@@ -1763,6 +1763,42 @@ fn integrate_conflicts_do_not_blame_a_missing_tool() {
     assert!(!stderr.contains("Mergiraf is not installed"), "{stderr}");
 }
 
+/// A path whose `.gitattributes` sets `merge=union` resolves conflicting
+/// lines by keeping both sides, as a plain `git merge` would (Andre's
+/// field report: a lockfile configured for union landed in a plain merge
+/// but integrate called it a conflict).
+#[test]
+fn integrate_honours_merge_union_attributes() {
+    let f = Fixture::new(
+        "",
+        &[
+            (".gitattributes", "f.txt merge=union\n"),
+            ("f.txt", "A\nB\nC\n"),
+        ],
+    );
+    let a = f.new_graft("a");
+    let b = f.new_graft("b");
+    std::fs::write(a.join("f.txt"), "A1\nB\nC\n").unwrap();
+    f.ok(&["integrate", "a", "--onto", "land"]);
+    std::fs::write(b.join("f.txt"), "A2\nB\nC\n").unwrap();
+    let o = f
+        .cmd()
+        .args(["integrate", "b", "--onto", "land"])
+        .output()
+        .unwrap();
+    assert!(
+        o.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert_eq!(
+        out(f.repo.path(), &["show", "land:f.txt"]),
+        "A1\nA2\nB\nC\n"
+    );
+    f.assert_root_clean();
+}
+
 /// A resolver that keeps the graft's side drops changes the target made
 /// since the graft's base: integrate says so, naming the files, and lands
 /// what the merge produced.
