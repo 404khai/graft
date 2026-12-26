@@ -4,7 +4,8 @@
 //! `graft rebase` use: for each file a graft changed, combine Root's
 //! current version ("ours") with the graft's ("theirs") against the
 //! graft's base. The cheapest method that works wins: take the side that
-//! changed, then `git merge-file`, then Mergiraf's structural merge.
+//! changed, then `git merge-file` (with `--union` for a path whose
+//! `merge` attribute is `union`), then Mergiraf's structural merge.
 //! Anything left is a conflict, with git's conflict markers when both
 //! sides still have the file. A file one side deleted and the other
 //! changed keeps the change ([`Merged::Kept`], ADR 0054).
@@ -167,6 +168,30 @@ fn find_on_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// Whether `path` is configured `merge=union` in the worktree at `dir`, as
+/// git's own merge would read it. Without a worktree, or when git cannot
+/// say, the answer is no.
+fn union_attribute(dir: &Path, path: &Path) -> bool {
+    if !dir.join(".git").exists() {
+        return false;
+    }
+    let Ok(out) = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["check-attr", "merge", "--"])
+        .arg(path)
+        .output()
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.rsplit_once(':')
+        .is_some_and(|(_, value)| value.trim() == "union")
+}
+
 impl Merger {
     /// A merger using Mergiraf from `$GRAFT_MERGIRAF` or `PATH`, if any.
     #[must_use]
@@ -258,7 +283,8 @@ impl Merger {
             .iter()
             .map(|n| dir.join(format!("{n}{ext}")))
             .collect();
-        let result = self.run_tools(&dir, &ext, &files, [ours, base, theirs]);
+        let union = union_attribute(scratch, path);
+        let result = self.run_tools(&dir, &ext, &files, [ours, base, theirs], union);
         let _ = std::fs::remove_dir_all(&dir);
         result
     }
@@ -271,6 +297,7 @@ impl Merger {
         ext: &str,
         files: &[PathBuf],
         contents: [&[u8]; 3],
+        union: bool,
     ) -> Result<Merged, MergeError> {
         let io = |action, path: &Path| {
             let path = path.to_owned();
@@ -294,6 +321,7 @@ impl Merger {
                 "-L",
                 "graft",
             ])
+            .args(if union { Some("--union") } else { None })
             .args(files)
             .output()
             .map_err(|e| MergeError::Tool {
@@ -411,6 +439,52 @@ mod tests {
         );
         // The reason says what happened, not which tool was missing.
         assert_eq!(reason, "conflicts a line merge could not resolve");
+    }
+
+    #[test]
+    fn a_union_attribute_merges_conflicting_lines_like_git_would() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join(".gitattributes"), "f.txt merge=union\n").unwrap();
+        let init = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(init.success(), "git init");
+        let merged = Merger::line_only()
+            .merge(
+                Path::new("f.txt"),
+                Some(b"A\nB\nC\n"),
+                Some(b"A1\nB\nC\n"),
+                Some(b"A2\nB\nC\n"),
+                &repo,
+            )
+            .unwrap();
+        assert_eq!(
+            merged,
+            Merged::Clean {
+                contents: Some(b"A1\nA2\nB\nC\n".to_vec()),
+                method: Method::Line
+            }
+        );
+        // Without the attribute the same change still conflicts.
+        let other = dir.path().join("plain");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(matches!(
+            Merger::line_only()
+                .merge(
+                    Path::new("f.txt"),
+                    Some(b"A\nB\nC\n"),
+                    Some(b"A1\nB\nC\n"),
+                    Some(b"A2\nB\nC\n"),
+                    &other,
+                )
+                .unwrap(),
+            Merged::Conflict { .. }
+        ));
     }
 
     #[test]
