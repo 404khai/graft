@@ -1,0 +1,706 @@
+namespace bloodgraft
+
+// Ports of crates/graft-store/tests/delta_props.rs: the overlay/delta model
+// matches a plain filesystem after every random operation, and replaying the
+// stored op log from empty reproduces the stored delta exactly. 300 cases each.
+
+struct PEntry {
+    pub kind: u8, // 0 file, 1 dir, 2 symlink, 3 tombstone
+    pub content: str,
+    pub mode: u32,
+}
+
+struct PDelta {
+    pub entries: Map<str, PEntry>,
+}
+
+struct POp {
+    pub kind: u8, // 0 write, 1 mkdir, 2 symlink, 3 unlink, 4 rmdir, 5 rename, 6 chmod, 7 touch
+    pub a: str,
+    pub b: str,
+    pub blob: str,
+    pub mode: u32,
+    pub mtime: i64,
+}
+
+struct PRng {
+    pub state: u64,
+}
+
+fn prng_new(seed: u64) -> PRng {
+    PRng { state: seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407) }
+}
+
+fn prng_u8(mut r: PRng) -> u8 {
+    r.state = r.state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+    let x = (r.state >> 33) ^ r.state
+    (x & 0xff).to_u8()
+}
+
+fn p_parent(p: str) -> str {
+    if p.is_empty() { return "".clone() }
+    let i = p.len()
+    while i > 0 {
+        if p.byte(i - 1) == 47 { return p[0..i - 1].clone() }
+        i -= 1
+    }
+    "".clone()
+}
+
+fn p_name(p: str) -> str {
+    let par = p_parent(p)
+    if par.is_empty() { return p.clone() }
+    p[par.len() + 1..].clone()
+}
+
+fn p_join(dir: str, name: str) -> str {
+    if dir.is_empty() { name.clone() } else { "$dir/$name" }
+}
+
+fn p_is_within(p: str, prefix: str) -> bool {
+    if prefix.is_empty() { return true }
+    if p == prefix { return true }
+    if p.len() <= prefix.len() { return false }
+    if !p.starts_with(prefix) { return false }
+    p.byte(prefix.len()) == 47
+}
+
+fn p_lower() -> Map<str, PEntry> {
+    let m: Map<str, PEntry> = Map.new()
+    m.insert("".clone(), PEntry { kind: 1, content: "".clone(), mode: 493 })
+    for d in ["a", "a/b", "c"] {
+        m.insert(d.clone(), PEntry { kind: 1, content: "".clone(), mode: 493 })
+    }
+    for f in ["a/x", "a/b/y", "c/z", "top"] {
+        m.insert(f.clone(), PEntry { kind: 0, content: "L:$f", mode: 420 })
+    }
+    m.insert("a/link".clone(), PEntry { kind: 2, content: "x".clone(), mode: 511 })
+    m
+}
+
+fn p_model_of(lower: Map<str, PEntry>) -> Map<str, PEntry> {
+    let out: Map<str, PEntry> = Map.new()
+    for k in lower.keys_view() {
+        match lower.lookup(k.clone()) {
+            .Some(e) => out.insert(k.clone(), e),
+            .None => (),
+        }
+    }
+    out
+}
+
+fn p_is_dir(model: Map<str, PEntry>, p: str) -> bool {
+    match model.lookup(p) {
+        .Some(e) => e.kind == 1,
+        .None => false,
+    }
+}
+
+fn p_kids(model: Map<str, PEntry>, dir: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for k in model.keys_view() {
+        if !k.is_empty() && p_parent(k.clone()) == dir {
+            out.push(p_name(k.clone()))
+        }
+    }
+    out.sort()
+    out
+}
+
+fn p_dkeys(d: PDelta) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for k in d.entries.keys_view() { out.push(k.clone()) }
+    out
+}
+
+fn p_keys(m: Map<str, PEntry>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for k in m.keys_view() { out.push(k.clone()) }
+    out
+}
+
+fn p_model_rename(mut model: Map<str, PEntry>, from: str, to: str) -> bool {
+    if p_is_within(to.clone(), from.clone()) || to == from { return false }
+    let src = match model.lookup(from.clone()) { .Some(e) => e, .None => return false }
+    let dst = model.lookup(to.clone())
+    match dst {
+        .Some(d) => {
+            let sd = src.kind == 1
+            let dd = d.kind == 1
+            if sd && dd && p_kids(model.clone(), to.clone()).len() > 0 { return false }
+            if sd != dd { return false }
+        },
+        .None => (),
+    }
+    // Remove everything at or under `to`.
+    let keys = p_keys(model.clone())
+    for k in keys {
+        if p_is_within(k.clone(), to.clone()) {
+            model.remove(k.clone())
+            ()
+        }
+    }
+    let moved: Vec<(str, PEntry)> = Vec.new()
+    let srcs = p_keys(model.clone())
+    for k in srcs {
+        if p_is_within(k.clone(), from.clone()) {
+            match model.lookup(k.clone()) {
+                .Some(e) => moved.push((k.clone(), e)),
+                .None => (),
+            }
+        }
+    }
+    for k in moved.clone() {
+        model.remove(k.0.clone())
+        ()
+    }
+    for i in 0..moved.len() {
+        let k = moved[i].0
+        let v = moved[i].1.clone()
+        let rest = k[from.len()..].clone()
+        let dest = "$to$rest"
+        model.insert(dest, v)
+    }
+    true
+}
+
+fn p_interpret(mut model: Map<str, PEntry>, c0: u8, c1: u8, c2: u8, c3: u8) -> Option<POp> {
+    let paths: Vec<str> = Vec.new()
+    let dirs: Vec<str> = Vec.new()
+    let nonroot: Vec<str> = Vec.new()
+    for k in model.keys_view() {
+        paths.push(k.clone())
+        if p_is_dir(model.clone(), k.clone()) { dirs.push(k.clone()) }
+        if !k.is_empty() { nonroot.push(k.clone()) }
+    }
+    let names = ["n1", "n2", "x", "b", "z"]
+    let blob = p_blob_hex(c3)
+    let kind = c0 % 8
+    if kind == 0 {
+        let p = p_join(dirs[c1.to_u64() % dirs.len()].clone(), names[c2.to_u64() % 5].clone())
+        if p_is_dir(model.clone(), p.clone()) { return .None }
+        match model.lookup(p.clone()) {
+            .Some(e) => if e.kind == 2 { return .None },
+            .None => (),
+        }
+        let mode: u32 = if c3 % 2 == 0 { 420 } else { 493 }
+        model.insert(p.clone(), PEntry { kind: 0, content: blob.clone(), mode: mode })
+        return .Some(POp { kind: 0, a: p, b: "".clone(), blob: blob, mode: mode, mtime: 0 })
+    }
+    if kind == 1 {
+        let p = p_join(dirs[c1.to_u64() % dirs.len()].clone(), names[c2.to_u64() % 5].clone())
+        if model.lookup(p.clone()).is_some() { return .None }
+        model.insert(p.clone(), PEntry { kind: 1, content: "".clone(), mode: 493 })
+        return .Some(POp { kind: 1, a: p, b: "".clone(), blob: "".clone(), mode: 493, mtime: 0 })
+    }
+    if kind == 2 {
+        let p = p_join(dirs[c1.to_u64() % dirs.len()].clone(), names[c2.to_u64() % 5].clone())
+        if model.lookup(p.clone()).is_some() { return .None }
+        let target = "${names[c3.to_u64() % 5]}"
+        model.insert(p.clone(), PEntry { kind: 2, content: target.clone(), mode: 511 })
+        return .Some(POp { kind: 2, a: p, b: target, blob: "".clone(), mode: 511, mtime: 0 })
+    }
+    if kind == 3 {
+        if nonroot.len() == 0 { return .None }
+        let p = nonroot[c1.to_u64() % nonroot.len()].clone()
+        if p_is_dir(model.clone(), p.clone()) { return .None }
+        model.remove(p.clone())
+        ()
+        return .Some(POp { kind: 3, a: p, b: "".clone(), blob: "".clone(), mode: 0, mtime: 0 })
+    }
+    if kind == 4 {
+        if nonroot.len() == 0 { return .None }
+        let p = nonroot[c1.to_u64() % nonroot.len()].clone()
+        if !p_is_dir(model.clone(), p.clone()) { return .None }
+        if p_kids(model.clone(), p.clone()).len() > 0 { return .None }
+        model.remove(p.clone())
+        ()
+        return .Some(POp { kind: 4, a: p, b: "".clone(), blob: "".clone(), mode: 0, mtime: 0 })
+    }
+    if kind == 5 {
+        if nonroot.len() == 0 { return .None }
+        let from = nonroot[c1.to_u64() % nonroot.len()].clone()
+        let to = p_join(dirs[c2.to_u64() % dirs.len()].clone(), names[c3.to_u64() % 5].clone())
+        if !p_model_rename(mut model, from.clone(), to.clone()) { return .None }
+        return .Some(POp { kind: 5, a: from, b: to, blob: "".clone(), mode: 0, mtime: 0 })
+    }
+    if kind == 6 {
+        let p = paths[c1.to_u64() % paths.len()].clone()
+        let mode: u32 = if c2 % 2 == 0 { 448 } else { 420 }
+        match model.lookup(p.clone()) {
+            .Some(e) => {
+                if e.kind != 2 {
+                    let e2 = PEntry { kind: e.kind, content: e.content.clone(), mode: mode }
+                    model.insert(p.clone(), e2)
+                }
+            },
+            .None => (),
+        }
+        return .Some(POp { kind: 6, a: p, b: "".clone(), blob: "".clone(), mode: mode, mtime: 0 })
+    }
+    let p = paths[c1.to_u64() % paths.len()].clone()
+    .Some(POp { kind: 7, a: p, b: "".clone(), blob: "".clone(), mode: 0, mtime: c2.to_i64() })
+}
+
+fn p_blob_hex(n: u8) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < 64 {
+        let v = ((n.to_u64() + i * 37 + 11) % 16).to_u8()
+        if v < 10 { s.push("${v}") } else { s.push("abcdef"[v - 10..v - 9].clone()) }
+        i += 1
+    }
+    s
+}
+
+fn p_delta_put(mut d: PDelta, p: str, e: PEntry) {
+    if e.kind == 3 {
+        d.entries.remove(p.clone())
+        ()
+    } else {
+        d.entries.insert(p.clone(), e.clone())
+    }
+}
+
+fn p_delta_tombstone(mut d: PDelta, lower: Map<str, PEntry>, p: str) {
+    if lower.lookup(p.clone()).is_some() {
+        d.entries.insert(p.clone(), PEntry { kind: 3, content: "".clone(), mode: 0 })
+    } else {
+        d.entries.remove(p.clone())
+        ()
+    }
+}
+
+fn p_delta_apply(mut d: PDelta, lower: Map<str, PEntry>, op: POp) {
+    if op.kind == 0 {
+        p_delta_put(mut d, op.a.clone(), PEntry { kind: 0, content: op.blob.clone(), mode: op.mode })
+        return
+    }
+    if op.kind == 1 {
+        p_delta_put(mut d, op.a.clone(), PEntry { kind: 1, content: "".clone(), mode: op.mode })
+        return
+    }
+    if op.kind == 2 {
+        p_delta_put(mut d, op.a.clone(), PEntry { kind: 2, content: op.b.clone(), mode: op.mode })
+        return
+    }
+    if op.kind == 3 || op.kind == 4 {
+        // Remove anything the delta holds at or below this path.
+        let keys = p_dkeys(d.clone())
+        for k in keys {
+            if p_is_within(k.clone(), op.a.clone()) {
+                d.entries.remove(k.clone())
+                ()
+            }
+        }
+        let lowers = lower.keys_view()
+        for k in lowers {
+            if p_is_within(k.clone(), op.a.clone()) {
+                if !k.is_empty() {
+                    d.entries.insert(k.clone(), PEntry { kind: 3, content: "".clone(), mode: 0 })
+                }
+            }
+        }
+        if op.kind == 3 && lower.lookup(op.a.clone()).is_some() {
+            d.entries.insert(op.a.clone(), PEntry { kind: 3, content: "".clone(), mode: 0 })
+        }
+        return
+    }
+    if op.kind == 5 {
+        // Materialise every resolved path under `from` so the delta holds the
+        // move, not just a tombstone over the lower tree.
+        let moved: Vec<(str, PEntry)> = Vec.new()
+        let cand_d = p_dkeys(d.clone())
+        for k in cand_d {
+            if p_is_within(k.clone(), op.a.clone()) {
+                match p_delta_resolve(d.clone(), lower.clone(), k.clone()) {
+                    .Some(e) => moved.push((k[op.a.len()..].clone(), e)),
+                    .None => (),
+                }
+            }
+        }
+        let cand_l = p_keys(lower.clone())
+        for k in cand_l {
+            if p_is_within(k.clone(), op.a.clone()) {
+                if !p_is_within(k.clone(), op.a.clone()) { continue }
+                let already: bool = {
+                    let rel = k[op.a.len()..].clone()
+                    let hit = false
+                    for j in 0..moved.len() {
+                        if moved[j].0 == rel { hit = true }
+                    }
+                    hit
+                }
+                if !already {
+                    let from_delta = d.entries.lookup(k.clone())
+                    let resolved: Option<PEntry> = match from_delta {
+                        .Some(e) => if e.kind == 3 { Option.None } else { Option.Some(e) },
+                        .None => lower.lookup(k.clone()),
+                    }
+                    match resolved {
+                        .Some(e) => moved.push((k[op.a.len()..].clone(), e)),
+                        .None => (),
+                    }
+                }
+            }
+        }
+        // Source subtree: remove delta entries and tombstone lower paths.
+        let keys = p_dkeys(d.clone())
+        for k in keys {
+            if p_is_within(k.clone(), op.a.clone()) {
+                d.entries.remove(k.clone())
+                ()
+            }
+        }
+        let lowers = p_keys(lower.clone())
+        for k in lowers {
+            if p_is_within(k.clone(), op.a.clone()) && !k.is_empty() {
+                d.entries.insert(k.clone(), PEntry { kind: 3, content: "".clone(), mode: 0 })
+            }
+        }
+        // Destination subtree: clear old delta entries and tombstone lower
+        // paths that the moved entries do not replace.
+        let dkeys = p_dkeys(d.clone())
+        for k in dkeys {
+            if p_is_within(k.clone(), op.b.clone()) {
+                d.entries.remove(k.clone())
+                ()
+            }
+        }
+        let lkeys = p_keys(lower.clone())
+        for k in lkeys {
+            if p_is_within(k.clone(), op.b.clone()) && !k.is_empty() {
+                let rel = k[op.b.len()..].clone()
+                let replaced: bool = {
+                    let hit = false
+                    for j in 0..moved.len() {
+                        if moved[j].0 == rel { hit = true }
+                    }
+                    hit
+                }
+                if !replaced {
+                    d.entries.insert(k.clone(), PEntry { kind: 3, content: "".clone(), mode: 0 })
+                }
+            }
+        }
+        for i in 0..moved.len() {
+            let rel = moved[i].0.clone()
+            let e = moved[i].1.clone()
+            d.entries.insert("${op.b.clone()}$rel", e)
+        }
+        return
+    }
+    if op.kind == 6 {
+        let cur = match p_delta_resolve(d.clone(), lower.clone(), op.a.clone()) {
+            .Some(e) => e,
+            .None => return,
+        }
+        if cur.kind == 2 { return }
+        // A chmod on a pure lower path copies it into the delta.
+        let base = match d.entries.lookup(op.a.clone()) {
+            .Some(e) => {
+                if e.kind == 3 { cur } else { e }
+            },
+            .None => cur,
+        }
+        d.entries.insert(op.a.clone(), PEntry { kind: base.kind, content: base.content.clone(), mode: op.mode })
+        return
+    }
+    // touch changes no content or mode in the delta model
+}
+
+fn p_delta_resolve(d: PDelta, lower: Map<str, PEntry>, p: str) -> Option<PEntry> {
+    match d.entries.lookup(p.clone()) {
+        .Some(e) => {
+            if e.kind == 3 { .None } else { .Some(e) }
+        },
+        .None => lower.lookup(p),
+    }
+}
+
+fn p_delta_children(d: PDelta, lower: Map<str, PEntry>, dir: str) -> Vec<str> {
+    let seen: Set<str> = Set.new()
+    for k in d.entries.keys_view() {
+        if !k.is_empty() && p_parent(k.clone()) == dir {
+            match d.entries.lookup(k.clone()) {
+                .Some(e) => if e.kind != 3 { seen.insert(p_name(k.clone())) },
+                .None => (),
+            }
+        }
+    }
+    for k in lower.keys_view() {
+        if !k.is_empty() && p_parent(k.clone()) == dir {
+            let name = p_name(k.clone())
+            if !seen.contains(name.clone()) {
+                match d.entries.lookup(k.clone()) {
+                    .Some(e) => if e.kind != 3 { seen.insert(name) },
+                    .None => { seen.insert(name) },
+                }
+            }
+        }
+    }
+    let out: Vec<str> = Vec.new()
+    for n in seen.items_view() { out.push(n.clone()) }
+    out.sort()
+    out
+}
+
+fn p_check(d: PDelta, lower: Map<str, PEntry>, model: Map<str, PEntry>) {
+    for p in model.keys_view() {
+        let want = model.lookup(p.clone()) ?? { assert false; return }
+        let got = match p_delta_resolve(d.clone(), lower.clone(), p.clone()) {
+            .Some(e) => e,
+            .None => {
+                dbg("missing path $p")
+                assert false
+                return
+            },
+        }
+        if !(got.kind == want.kind && got.content == want.content && got.mode == want.mode) {
+            dbg("overlay mismatch $p got kind=${got.kind} content=${got.content} mode=${got.mode} want kind=${want.kind} content=${want.content} mode=${want.mode}")
+        }
+        assert got.kind == want.kind
+        assert got.content == want.content
+        assert got.mode == want.mode
+        if want.kind == 1 {
+            let a = p_delta_children(d.clone(), lower.clone(), p.clone())
+            let b = p_kids(model.clone(), p.clone())
+            assert a.len() == b.len()
+            for i in 0..b.len() { assert a[i] == b[i] }
+        }
+    }
+}
+
+fn p_same_delta(a: PDelta, b: PDelta) {
+    if a.entries.len() != b.entries.len() {
+        dbg("delta length live=${a.entries.len()} replay=${b.entries.len()}")
+        for k in a.entries.keys_view() {
+            if b.entries.lookup(k.clone()) is .None { dbg("only live: $k") }
+        }
+        for k in b.entries.keys_view() {
+            if a.entries.lookup(k.clone()) is .None { dbg("only replay: $k") }
+        }
+    }
+    assert a.entries.len() == b.entries.len()
+    for k in a.entries.keys_view() {
+        let e = a.entries.lookup(k.clone()) ?? { assert false; return }
+        match b.entries.lookup(k.clone()) {
+            .Some(f) => {
+                if !(e.kind == f.kind && e.content == f.content && e.mode == f.mode) {
+                    dbg("replay mismatch $k live kind=${e.kind} content=${e.content} mode=${e.mode} replay kind=${f.kind} content=${f.content} mode=${f.mode}")
+                }
+                assert e.kind == f.kind
+                assert e.content == f.content
+                assert e.mode == f.mode
+            },
+            .None => {
+                dbg("delta path missing on replay: $k")
+                assert false
+            },
+        }
+    }
+}
+
+test "overlay matches a plain filesystem (300 cases)" {
+    provide { std.sys.Host } {
+        let seed: u64 = 1
+        while seed <= 300 {
+            let lower = p_lower()
+            let model = p_model_of(lower.clone())
+            let d = PDelta { entries: Map.new() }
+            let r = prng_new(seed * 7919)
+            let n: u64 = (prng_u8(mut r).to_u64() % 60) + 1
+            let step: u64 = 0
+            while step < n {
+                let c0 = prng_u8(mut r)
+                let c1 = prng_u8(mut r)
+                let c2 = prng_u8(mut r)
+                let c3 = prng_u8(mut r)
+                match p_interpret(mut model, c0, c1, c2, c3) {
+                    .Some(op) => {
+                        p_delta_apply(mut d, lower.clone(), op)
+                        p_check(d.clone(), lower.clone(), model)
+                    },
+                    .None => (),
+                }
+                step += 1
+            }
+            seed += 1
+        }
+    }
+}
+
+fn p_kind_str(k: u8) -> str {
+    if k == 0 { "write".clone() }
+    else if k == 1 { "mkdir".clone() }
+    else if k == 2 { "symlink".clone() }
+    else if k == 3 { "unlink".clone() }
+    else if k == 4 { "rmdir".clone() }
+    else if k == 5 { "rename".clone() }
+    else if k == 6 { "chmod".clone() }
+    else { "touch".clone() }
+}
+
+fn p_kind_of(s: str) -> u8 {
+    if s == "write" { 0 }
+    else if s == "mkdir" { 1 }
+    else if s == "symlink" { 2 }
+    else if s == "unlink" { 3 }
+    else if s == "rmdir" { 4 }
+    else if s == "rename" { 5 }
+    else if s == "chmod" { 6 }
+    else { 7 }
+}
+
+fn p_record_op(mut db: bsqlite.Database, gid: str, seq: u64, op: POp) -> () needs { std.sys.Fs } {
+    let kind = p_kind_str(op.kind)
+    let pa = std.bytes.of_str(op.a.clone())
+    let pb = std.bytes.of_str(op.b.clone())
+    let pb_val = if op.b.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.blob(pb.view_of()) }
+    let blob_val = if op.blob.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(op.blob.clone()) }
+    let tbytes = std.bytes.of_str(op.b.clone())
+    let target_val = if op.kind == 2 { bsqlite.OwnedVal.blob(tbytes.view_of()) } else { bsqlite.OwnedVal.Null }
+    let sql = "INSERT INTO op_log (graft_id, seq, at, kind, path, path_to, blob, actor, mode, mtime, target, to_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, NULL)"
+    let _ = exec_params(mut db, sql, [
+        bsqlite.OwnedVal.text(gid.clone()),
+        bsqlite.OwnedVal.Int(seq.to_i64()),
+        bsqlite.OwnedVal.Int(0),
+        bsqlite.OwnedVal.text(kind),
+        bsqlite.OwnedVal.blob(pa.view_of()),
+        pb_val,
+        blob_val,
+        bsqlite.OwnedVal.Int(op.mode.to_i64()),
+        bsqlite.OwnedVal.Int(op.mtime),
+        target_val,
+    ])
+}
+
+fn p_store_full_delta(mut db: bsqlite.Database, gid: str, d: PDelta) -> () needs { std.sys.Fs } {
+    let _ = exec_params(mut db, "DELETE FROM delta WHERE graft_id = ?1", [bsqlite.OwnedVal.text(gid.clone())])
+    for k in d.entries.keys_view() {
+        let e = d.entries.lookup(k.clone()) ?? { assert false; return }
+        let kind = if e.kind == 1 { "dir".clone() } else if e.kind == 2 { "symlink".clone() } else if e.kind == 3 { "tombstone".clone() } else { "file".clone() }
+        let p = std.bytes.of_str(k.clone())
+        let blob_val = bsqlite.OwnedVal.Null
+        let lower_val = bsqlite.OwnedVal.Null
+        let target_val = bsqlite.OwnedVal.Null
+        if e.kind == 0 {
+            if e.content.starts_with("L:") {
+                let lb = std.bytes.of_str(e.content[2..].clone())
+                lower_val = bsqlite.OwnedVal.blob(lb.view_of())
+            } else {
+                blob_val = bsqlite.OwnedVal.text(e.content.clone())
+            }
+        } else if e.kind == 2 {
+            let tb = std.bytes.of_str(e.content.clone())
+            target_val = bsqlite.OwnedVal.blob(tb.view_of())
+        }
+        let _ = exec_params(mut db, "INSERT INTO delta (graft_id, path, kind, blob, lower, target, mode, mtime, opaque) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, 0)", [
+            bsqlite.OwnedVal.text(gid.clone()),
+            bsqlite.OwnedVal.blob(p.view_of()),
+            bsqlite.OwnedVal.text(kind),
+            blob_val,
+            lower_val,
+            target_val,
+            bsqlite.OwnedVal.Int(e.mode.to_i64()),
+        ])
+    }
+}
+
+fn p_read_db_delta(mut db: bsqlite.Database, gid: str) -> PDelta needs { std.sys.Fs } {
+    let d = PDelta { entries: Map.new() }
+    let rs = try { db.query("SELECT path, kind, blob, lower, target, mode FROM delta WHERE graft_id = '$gid'")? } catch { _ => return d }
+    let n = rs.len()
+    let i: u64 = 0
+    while i < n {
+        let pc = rs.cell(i, 0) ?? break
+        let p = (std.text.from_utf8_slice((pc.as_blob() ?? [])) ?? "").clone()
+        let ks = (rs.cell(i, 1) ?? break).as_str() ?? ""
+        let kind: u8 = if ks == "dir" { 1 } else if ks == "symlink" { 2 } else if ks == "tombstone" { 3 } else { 0 }
+        let bc = rs.cell(i, 2) ?? break
+        let blob = if bc.is_null() { "".clone() } else { (bc.as_str() ?? "").clone() }
+        let lc = rs.cell(i, 3) ?? break
+        let lower_s = if lc.is_null() { "".clone() } else { (std.text.from_utf8_slice((lc.as_blob() ?? [])) ?? "").clone() }
+        let tc = rs.cell(i, 4) ?? break
+        let target = if tc.is_null() { "".clone() } else { (std.text.from_utf8_slice((tc.as_blob() ?? [])) ?? "").clone() }
+        let mode = (rs.cell(i, 5) ?? break).as_i64() ?? 0
+        let content = if kind == 2 { target } else if !lower_s.is_empty() { "L:$lower_s" } else { blob }
+        d.entries.insert(p, PEntry { kind: kind, content: content, mode: mode.to_u32() })
+        i += 1
+    }
+    d
+}
+
+fn p_read_op_log(mut db: bsqlite.Database, gid: str) -> Vec<POp> needs { std.sys.Fs } {
+    let out: Vec<POp> = Vec.new()
+    let rs = try { db.query("SELECT seq, kind, path, path_to, blob, mode, mtime, target FROM op_log WHERE graft_id = '$gid' ORDER BY seq")? } catch { _ => return out }
+    let n = rs.len()
+    let i: u64 = 0
+    while i < n {
+        let ks = (rs.cell(i, 1) ?? break).as_str() ?? ""
+        let pc = rs.cell(i, 2) ?? break
+        let p = (std.text.from_utf8_slice((pc.as_blob() ?? [])) ?? "").clone()
+        let ptc = rs.cell(i, 3) ?? break
+        let pto_raw = if ptc.is_null() { "".clone() } else { (std.text.from_utf8_slice((ptc.as_blob() ?? [])) ?? "").clone() }
+        let tgc = rs.cell(i, 7) ?? break
+        let tgt = if tgc.is_null() { "".clone() } else { (std.text.from_utf8_slice((tgc.as_blob() ?? [])) ?? "").clone() }
+        let pto = if ks == "symlink" { tgt } else { pto_raw }
+        let bc = rs.cell(i, 4) ?? break
+        let blob = if bc.is_null() { "".clone() } else { (bc.as_str() ?? "").clone() }
+        let mode = (rs.cell(i, 5) ?? break).as_i64() ?? 0
+        let mtime = (rs.cell(i, 6) ?? break).as_i64() ?? 0
+        out.push(POp { kind: p_kind_of(ks.clone()), a: p, b: pto, blob: blob, mode: mode.to_u32(), mtime: mtime })
+        i += 1
+    }
+    out
+}
+
+test "replaying the op log reproduces the delta (300 cases)" {
+    provide { std.sys.Host } {
+        let path = "/tmp/bg-props-${std.os.current_pid()}.db"
+        if exists(path.clone()) { std.sys.Fs.remove(path.clone()) catch { _ => () } }
+        let db = match open_db(path.clone()) { .Ok(d) => d, .Err(_) => { dbg("cannot open db"); assert false; return } }
+        let _ = migrate(mut db)
+        let gid = "00000000000000000000000000000001".clone()
+        let _ = init_root(mut db, "0123456789abcdef0123456789abcdef".clone(), bytes_to_vec(std.bytes.of_str("/tmp/bg-props").view_of()), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(), 0)
+        let _ = insert_graft(mut db, gid.clone(), "prop".clone(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(), .None, "fuse".clone(), 0, .None)
+        let seed: u64 = 1
+        while seed <= 300 {
+            let _ = exec_db(mut db, "DELETE FROM delta")
+            let _ = exec_db(mut db, "DELETE FROM op_log")
+            let lower = p_lower()
+            let model = p_model_of(lower.clone())
+            let live = PDelta { entries: Map.new() }
+            let r = prng_new(seed * 104729)
+            let n: u64 = (prng_u8(mut r).to_u64() % 60) + 1
+            let step: u64 = 0
+            while step < n {
+                let c0 = prng_u8(mut r)
+                let c1 = prng_u8(mut r)
+                let c2 = prng_u8(mut r)
+                let c3 = prng_u8(mut r)
+                match p_interpret(mut model, c0, c1, c2, c3) {
+                    .Some(op) => {
+                        p_delta_apply(mut live, lower.clone(), op.clone())
+                        p_record_op(mut db, gid.clone(), step + 1, op)
+                        p_store_full_delta(mut db, gid.clone(), live.clone())
+                    },
+                    .None => (),
+                }
+                step += 1
+            }
+            let stored = p_read_db_delta(mut db, gid.clone())
+            p_same_delta(live.clone(), stored.clone())
+            let log = p_read_op_log(mut db, gid.clone())
+            let replayed = PDelta { entries: Map.new() }
+            for i in 0..log.len() {
+                p_delta_apply(mut replayed, lower.clone(), log[i].clone())
+            }
+            p_same_delta(replayed, stored)
+            seed += 1
+        }
+        db.close()
+        if exists(path.clone()) { std.sys.Fs.remove(path.clone()) catch { _ => () } }
+        let _ = exists(path.clone())
+    }
+}
