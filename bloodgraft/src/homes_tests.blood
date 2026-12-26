@@ -1,0 +1,28 @@
+namespace bloodgraft
+
+test "prune retires the tree to mounts/.trash-<id> and empty-trash removes it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let root = "/tmp/bg-homes-test-${std.os.current_pid()}"
+        let mounts = path_join(root.clone(), "mounts".clone())
+        remove_tree_force(mounts.clone())
+        std.sys.Fs.make_dir_all(path_join(mounts.clone(), "auth".clone())) catch { _ => { assert false; return } }
+        std.sys.Fs.write(path_join(mounts.clone(), "auth/README.md".clone()), std.bytes.of_str("hello\n".clone())) catch { _ => () }
+        assert retire_at(mounts.clone(), path_join(mounts.clone(), "auth".clone()), "rest01".clone())
+        assert !path_present(path_join(mounts.clone(), "auth".clone()))
+        let trashed = path_join(mounts.clone(), ".trash-rest01".clone())
+        assert path_present(trashed.clone())
+        assert sweep_trash(root.clone(), true) == 1
+        assert !path_present(trashed.clone())
+        remove_tree_force(root)
+    }
+}
+
+test "retire leaves an adopted tree alone" {
+    provide { std.sys.Host, std.os.Libc } {
+        let mounts = "/tmp/bg-homes-adopt-${std.os.current_pid()}"
+        remove_tree_force(mounts.clone())
+        std.sys.Fs.make_dir_all(mounts.clone()) catch { _ => { assert false; return } }
+        assert !retire_at(mounts.clone(), path_join(mounts.clone(), "missing".clone()), "rest02".clone())
+        remove_tree_force(mounts)
+    }
+}

@@ -1,0 +1,105 @@
+namespace bloodgraft
+
+// Background prune trash (ADR 0028, on-disk format v14): a pruned reflink
+// graft's working tree is renamed aside to mounts/.trash-<id> and deleted by
+// a detached `__empty-trash` under trash.lock.
+
+const TRASH_PREFIX: str = ".trash-"
+
+fn path_present(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path.clone())? } catch { _ => return false }
+    let _ = st
+    true
+}
+
+fn trash_entries(root_dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let mounts = path_join(root_dir.clone(), "mounts".clone())
+    let entries = std.sys.Fs.list(mounts.clone()) catch { _ => return out }
+    for e in entries {
+        if e.name.starts_with(TRASH_PREFIX) {
+            out.push(path_join(mounts.clone(), e.name.clone()))
+        }
+    }
+    out
+}
+
+// Renames a working tree to mounts/.trash-<graft-id> so its name is free at
+// once. False when there was no tree to retire.
+pub fn retire_at(mounts: str, from: str, id: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    if !path_present(from.clone()) { return false }
+    let to = path_join(mounts.clone(), "${TRASH_PREFIX}$id")
+    if path_present(to.clone()) { remove_tree_force(to.clone()) }
+    std.sys.Fs.rename(from.clone(), to.clone()) catch { _ => return false }
+    let tmp = path_join(mounts.clone(), ".tmp-$id")
+    if path_present(tmp.clone()) { remove_tree_force(tmp.clone()) }
+    true
+}
+
+pub fn retire_workdir(root: RootInfo, g: GraftRecord) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let mounts = path_join(root.dir.clone(), "mounts".clone())
+    let from = graft_dir_static(root.clone(), g.clone())
+    retire_at(mounts, from, g.id.clone())
+}
+
+// Empties the trash under trash.lock, waiting for it if `wait`, else leaving
+// it to the sweeper that holds it. How many trees went.
+pub fn sweep_trash(root_dir: str, wait: bool) -> u64 needs { std.sys.Fs, std.os.Libc } {
+    let lock_path = path_join(root_dir.clone(), "trash.lock".clone())
+    let fd = std.sys.Fs.open(lock_path.clone(), .ReadWriteCreate) catch { _ => return 0 }
+    let lfd = std.os.from_raw(std.os.into_raw(fd))
+    let got = if wait {
+        try { std.sys.Fs.lock(lfd, .Exclusive)?; true } catch { _ => false }
+    } else {
+        try { std.sys.Fs.lock(lfd, .ExclusiveNonBlocking)?; true } catch { _ => false }
+    }
+    let count: u64 = 0
+    if got {
+        for p in trash_entries(root_dir.clone()) {
+            remove_tree_force(p)
+            count += 1
+        }
+    }
+    std.sys.Fs.close_quiet(lfd)
+    count
+}
+
+pub fn spawn_trash_sweeper(root: RootInfo, home: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let exe: str = try { std.sys.Process.self_path()? } catch { _ => return false }
+    let cmd = std.sys.command("/usr/bin/env".clone())
+    std.sys.arg(mut cmd, "GRAFT_HOME=$home".clone())
+    std.sys.arg(mut cmd, exe.clone())
+    std.sys.arg(mut cmd, "__empty-trash".clone())
+    let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Null, stdout: std.sys.Stream.Null, stderr: std.sys.Stream.Null, own_group: true, reset_sigpipe: false, detached: true }
+    let child_opt: Option<std.sys.IoChild> = try { Option.Some(std.sys.spawn_io(cmd, opts)?) } catch { _ => Option.None }
+    match child_opt {
+        .Some(child) => {
+            match std.sys.IoChild.detach(move child) {
+                .Ok(_) => true,
+                std.Result.Err { error: std.sys.IoDetachError { child, error: _ } } => {
+                    std.sys.IoChild.abort(move child)
+                    false
+                },
+            }
+        },
+        .None => false,
+    }
+}
+
+pub fn retire_for_prune(root: RootInfo, g: GraftRecord, home: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.os.Libc } {
+    if retire_workdir(root.clone(), g.clone()) {
+        if !spawn_trash_sweeper(root.clone(), home.clone()) {
+            let _ = sweep_trash(root.dir.clone(), true)
+        }
+    }
+}
+
+pub fn cmd_empty_trash(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.os.Libc } {
+    let _ = args
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(_) => return 0,
+    }
+    let _ = sweep_trash(root.dir, false)
+    0
+}

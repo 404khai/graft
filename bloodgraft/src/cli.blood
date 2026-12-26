@@ -959,9 +959,7 @@ pub fn cmd_prune(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
         let _ = fuse_unmount_for_prune(root.clone(), g.clone())
     }
     if g.workdir is .None {
-        if exists(wd.clone()) {
-            remove_tree_force(wd.clone())
-        }
+        retire_for_prune(root.clone(), g.clone(), ctx.home.clone())
     }
     remove_pin_ref(root.repo.clone(), g.id.clone())
     let db = open_store_retry(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")

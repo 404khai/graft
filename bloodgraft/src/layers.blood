@@ -1051,13 +1051,14 @@ pub fn cmd_gc(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio,
         }
     }
     db.close()
+    let trash_removed = if dry { 0u64 } else { sweep_trash(root.dir.clone(), true) }
     let verb = if dry { "Would remove" } else { "Removed" }
     let out = "$verb $removed layer(s), freeing ${size_human(freed)}. Kept $kept in use"
     if busy > 0 { out.push("; skipped $busy being built") }
     out.push(".\n")
     if json {
         let dn = if dry { "true" } else { "false" }
-        let j = "{\"dry_run\":$dn,\"removed_layers\":$removed,\"freed_bytes\":$freed,\"kept\":$kept,\"busy\":$busy,\"blobs_removed\":null,\"blobs_freed_bytes\":null,\"trash_removed\":0}"
+        let j = "{\"dry_run\":$dn,\"removed_layers\":$removed,\"freed_bytes\":$freed,\"kept\":$kept,\"busy\":$busy,\"blobs_removed\":null,\"blobs_freed_bytes\":null,\"trash_removed\":$trash_removed}"
         std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
     } else {
         std.sys.Stdio.write_out(out) catch { _ => return 1 }
