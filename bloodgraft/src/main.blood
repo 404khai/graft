@@ -7,9 +7,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
     if cmd == "dump" || cmd == "scan" || cmd == "defslist" || cmd == "overlaps" {
         return run_spike(all)
     }
-    provide { RawFs } {
-        run_graft(cmd, all)
+    let started = now_ms()
+    let rc = provide { RawFs, LlSys } {
+        run_graft(cmd.clone(), all.clone())
     }
+    telemetry_after_main(cmd.clone(), rc, now_ms() - started)
+    rc
 }
 
 fn usage() -> u8 needs { std.sys.Stdio } {
@@ -18,7 +21,7 @@ fn usage() -> u8 needs { std.sys.Stdio } {
     0
 }
 
-fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Threads, std.os.Libc, RawFs, std.sys.FsSys } {
+fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Threads, std.os.Libc, RawFs, std.sys.FsSys, LlSys } {
     let rest: Vec<str> = Vec.new()
     let i: u64 = 1
     while i < all.len() {
@@ -52,6 +55,8 @@ fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     if cmd == "log" { return cmd_log(ctx, rest) }
     if cmd == "prune" { return cmd_prune(ctx, rest) }
     if cmd == "exec" { return cmd_exec(ctx, rest) }
+    if cmd == "run" { return cmd_run(ctx, rest) }
+    if cmd == "__confine" { return cmd_confine(ctx, rest) }
     if cmd == "reflink-rings" { return fail_code("backend_unsupported", "bud, ring and rewind need a virtual graft (reflink grafts hold no delta); the fuse/nfs backends are not ported yet") }
     if cmd == "bud" || cmd == "ring" || cmd == "rewind" {
         return fail_code("backend_unsupported", "bud, ring and rewind need a virtual graft (reflink grafts hold no delta); the fuse/nfs backends are not ported yet")
@@ -63,6 +68,7 @@ fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     if cmd == "claims" { return cmd_claims(ctx, rest) }
     if cmd == "queue" { return cmd_queue(ctx, rest) }
     if cmd == "telemetry" { return cmd_telemetry(ctx, rest) }
+    if cmd == "__telemetry-send" { return telemetry_background_send(ctx) }
     if cmd == "fsck" { return cmd_fsck(ctx, rest) }
     if cmd == "gc" { return cmd_gc(ctx, rest) }
     if cmd == "env" { return cmd_env(ctx, rest) }

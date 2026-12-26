@@ -1,0 +1,322 @@
+namespace bloodgraft
+
+// `graft run`: a command confined to its graft (ADR 0014) and the hidden
+// `graft __confine` helper it starts on Linux.
+
+fn run_start_path(ctx: Ctx) -> str needs { std.sys.Env, std.sys.FsSys } {
+    match ctx.root_arg {
+        .Some(p) => p.clone(),
+        .None => std.sys.cwd() catch { _ => ".".clone() },
+    }
+}
+
+fn raw_is_flag(a: str) -> bool {
+    a.len() > 1 && a.byte(0) == 45
+}
+
+pub struct RunArgs {
+    pub name: str,
+    pub cwd: Option<str>,
+    pub write: Vec<str>,
+    pub dev_caches: bool,
+    pub command: Vec<str>,
+}
+
+fn parse_run_args(args: Vec<str>) -> Result<RunArgs, str> {
+    let pos: Vec<str> = Vec.new()
+    let write: Vec<str> = Vec.new()
+    let command: Vec<str> = Vec.new()
+    let cwd: Option<str> = .None
+    let dev_caches = false
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            let j = i + 1
+            while j < args.len() {
+                command.push(args[j].clone())
+                j += 1
+            }
+            break
+        }
+        if a == "--write" {
+            if i + 1 >= args.len() { return .Err("--write needs a path") }
+            write.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a.starts_with("--write=") {
+            write.push(a[8..].clone())
+            i += 1
+            continue
+        }
+        if a == "--cwd" {
+            if i + 1 >= args.len() { return .Err("--cwd needs a directory") }
+            cwd = .Some(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a.starts_with("--cwd=") {
+            cwd = .Some(a[6..].clone())
+            i += 1
+            continue
+        }
+        if a == "--dev-caches" {
+            dev_caches = true
+            i += 1
+            continue
+        }
+        if a == "--root" && i + 1 < args.len() {
+            i += 2
+            continue
+        }
+        if a.starts_with("--root=") {
+            i += 1
+            continue
+        }
+        if raw_is_flag(a) {
+            i += 1
+            continue
+        }
+        pos.push(a.clone())
+        i += 1
+    }
+    if pos.len() == 0 { return .Err("usage: graft run <name> [--cwd DIR] [--write PATH]... [--dev-caches] [-- <command> ...]") }
+    .Ok(RunArgs { name: pos[0].clone(), cwd: cwd, write: write, dev_caches: dev_caches, command: command })
+}
+
+fn shell_command(move command: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    if command.len() > 0 { return command }
+    let out: Vec<str> = Vec.new()
+    match std.sys.Env.var("SHELL") {
+        .Some(s) => if !s.is_empty() { out.push(s.clone()) } else { out.push("/bin/sh".clone()) },
+        .None => out.push("/bin/sh".clone()),
+    }
+    out
+}
+
+fn dev_cache_paths() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<str> = Vec.new()
+    let xdg = std.sys.Env.var("XDG_CACHE_HOME")
+    match xdg {
+        .Some(p) => if p.len() > 0 && p.byte(0) == 47 {
+            if path_is_dir(p.clone()) { out.push(p.clone()) }
+        } else {
+            if std.sys.Env.var("HOME") is .Some(h) {
+                let c = path_join(h.clone(), ".cache".clone())
+                if path_is_dir(c.clone()) { out.push(c) }
+            }
+        },
+        .None => {
+            if std.sys.Env.var("HOME") is .Some(h) {
+                let c = path_join(h.clone(), ".cache".clone())
+                if path_is_dir(c.clone()) { out.push(c) }
+            }
+        },
+    }
+    out
+}
+
+fn resolve_run_cwd(graft_dir: str, name: str, given: Option<str>) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.FsSys } {
+    let root = match canonicalize(graft_dir.clone()) {
+        .Some(r) => r,
+        .None => return .Err("resolving graft ${name}'s working tree"),
+    }
+    let g = match given {
+        .Some(d) => d.clone(),
+        .None => {
+            let here = std.sys.cwd() catch { _ => "".clone() }
+            if here.len() > 0 {
+                match canonicalize(here.clone()) {
+                    .Some(c) => if c.starts_with("${root}/") || c == root { return .Ok(c) },
+                    .None => (),
+                }
+            }
+            return .Ok(root)
+        },
+    }
+    let wanted = if is_absolute(g.clone()) { g.clone() } else { path_join(root.clone(), g.clone()) }
+    let resolved = match canonicalize(wanted.clone()) {
+        .Some(r) => r,
+        .None => {
+            let why = if exists(wanted.clone()) { "cannot be resolved" } else { "no such directory in the graft" }
+            return .Err("graft run --cwd ${g}: ${why}; paths are relative to graft ${name} at ${root}")
+        },
+    }
+    if !(resolved == root || resolved.starts_with("${root}/")) {
+        return .Err("graft run --cwd ${g}: outside graft ${name} (${root}); a run only sees the graft")
+    }
+    if !path_is_dir(resolved.clone()) {
+        return .Err("graft run --cwd ${g}: not a directory")
+    }
+    .Ok(resolved)
+}
+
+fn private_dir(path: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    ensure_dir(path.clone(), 448)
+}
+
+pub fn cmd_run(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.FsSys, std.sys.Random, std.os.Libc, RawFs } {
+    let parsed = match parse_run_args(args) {
+        .Ok(p) => p,
+        .Err(e) => return fail_code("invalid_arguments", e),
+    }
+    let name = parsed.name.clone()
+    match validate_name(name.clone()) {
+        .Err(e) => return fail_code("invalid_name", "graft name \"${name}\": ${e}"),
+        .Ok(_) => (),
+    }
+    let root = match find_root_ctx(ctx.clone(), run_start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let g = match find_graft_in_root(ctx.clone(), root.clone(), name.clone()) {
+        .Ok(v) => v,
+        .Err(e) => return fail_code("not_found", "${e}; see `graft ls`"),
+    }
+    if g.state != "live" {
+        return fail_code("graft_not_live", "graft ${name} is ${g.state}; only live grafts can run commands")
+    }
+    let graft_dir = graft_dir_static(root.clone(), g.clone())
+    let tmp = path_join(path_join(path_join(root.dir.clone(), "tmp".clone()), g.id.clone()), "tmp".clone())
+    if !private_dir(tmp.clone()) { return fail_code("failed", "cannot create the run's temp directory") }
+    let writable: Vec<str> = Vec.new()
+    writable.push(graft_dir.clone())
+    writable.push(tmp.clone())
+    for p in parsed.write.clone() { writable.push(p.clone()) }
+    if parsed.dev_caches {
+        for p in dev_cache_paths() { writable.push(p.clone()) }
+    }
+    let policy_res = policy_new(writable.clone())
+    let policy = match policy_res {
+        .Ok(p) => p,
+        .Err(e) => return fail_code("failed", e),
+    }
+    let session = random_id() ?? "session".clone()
+    let policy = policy_tagged(move policy, "graft-run-${session}")
+    let cwd = match resolve_run_cwd(graft_dir.clone(), name.clone(), parsed.cwd.clone()) {
+        .Ok(c) => c,
+        .Err(e) => return fail_code("invalid_arguments", e),
+    }
+    let command = shell_command(move parsed.command.clone())
+    let rest: Vec<str> = Vec.new()
+    if command.len() > 1 {
+        let ri: u64 = 1
+        while ri < command.len() {
+            rest.push(command[ri].clone())
+            ri += 1
+        }
+    }
+    let program = command[0].clone()
+    // The mechanism must be usable before spawning anything.
+    let (mechanism, usable) = sandbox_mechanism()
+    match usable {
+        .Ok(_) => (),
+        .Err(why) => {
+            if std.os.linux() {
+                return fail_code("failed", "${LANDLOCK_UNSUPPORTED}\n(${mechanism}: ${why})")
+            }
+            return fail_code("failed", "graft run cannot confine the command (${mechanism}: ${why})")
+        },
+    }
+    let exe: str = try { std.sys.Process.self_path()? } catch { _ => return fail_code("failed", "finding the graft binary") }
+    let cmd = std.sys.command("/usr/bin/env".clone())
+    std.sys.arg(mut cmd, "TMPDIR=$tmp".clone())
+    std.sys.arg(mut cmd, "TMP=$tmp".clone())
+    std.sys.arg(mut cmd, "TEMP=$tmp".clone())
+    std.sys.arg(mut cmd, "GRAFT_NAME=$name".clone())
+    std.sys.arg(mut cmd, "GRAFT_ID=${g.id}".clone())
+    std.sys.arg(mut cmd, "GRAFT_RUN=$session".clone())
+    if std.os.linux() {
+        std.sys.arg(mut cmd, exe.clone())
+        std.sys.arg(mut cmd, "__confine".clone())
+        for w in policy.writable.clone() {
+            std.sys.arg(mut cmd, "--write".clone())
+            std.sys.arg(mut cmd, w.clone())
+        }
+        for c in policy.create_only.clone() {
+            std.sys.arg(mut cmd, "--create-only".clone())
+            std.sys.arg(mut cmd, c.clone())
+        }
+        std.sys.arg(mut cmd, "--".clone())
+        std.sys.arg(mut cmd, program.clone())
+        for a in rest.clone() { std.sys.arg(mut cmd, a.clone()) }
+    } else if std.os.macos() {
+        let profile = seatbelt_profile(policy.clone())
+        std.sys.arg(mut cmd, SANDBOX_EXEC.clone())
+        std.sys.arg(mut cmd, "-p".clone())
+        std.sys.arg(mut cmd, profile)
+        std.sys.arg(mut cmd, program.clone())
+        for a in rest.clone() { std.sys.arg(mut cmd, a.clone()) }
+    } else {
+        return fail_code("failed", "graft run cannot confine commands on this platform")
+    }
+    std.sys.in_dir(mut cmd, cwd.clone())
+    let out = std.sys.Process.run_status(cmd) catch { _ => return fail_code("failed", "starting ${program}") }
+    if out.stdout.len() > 0 { std.sys.Stdio.write_out(out.stdout.clone()) catch { _ => () } }
+    if out.stderr.len() > 0 { std.sys.Stdio.eprintln(out.stderr.clone()) }
+    match out.status {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1,
+    }
+}
+
+pub fn cmd_confine(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.os.Libc, std.sys.FsSys, RawFs, LlSys } {
+    let _keep = ctx
+    let writes: Vec<str> = Vec.new()
+    let creates: Vec<str> = Vec.new()
+    let command: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "--" {
+            let j = i + 1
+            while j < args.len() {
+                command.push(args[j].clone())
+                j += 1
+            }
+            break
+        }
+        if a == "--write" && i + 1 < args.len() {
+            writes.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        if a == "--create-only" && i + 1 < args.len() {
+            creates.push(args[i + 1].clone())
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if command.len() == 0 { return fail_code("invalid_arguments", "no command") }
+    let pol = match policy_new(writes) {
+        .Ok(p) => p,
+        .Err(e) => return fail_code("failed", e),
+    }
+    let pol = match policy_with_create_only(move pol, creates) {
+        .Ok(p) => p,
+        .Err(e) => return fail_code("failed", e),
+    }
+    let outcome = match confine_self(pol) {
+        .Ok(o) => o,
+        .Err(e) => return fail_code("failed", e),
+    }
+    let warn = partial_warning(outcome.abi)
+    if warn.len() > 0 { std.sys.Stdio.eprintln(warn) }
+    let cmd = std.sys.command(command[0].clone())
+    let k: u64 = 1
+    while k < command.len() {
+        std.sys.arg(mut cmd, command[k].clone())
+        k += 1
+    }
+    let out = std.sys.Process.run_status(cmd) catch { _ => return fail_code("failed", "running ${command[0]}") }
+    if out.stdout.len() > 0 { std.sys.Stdio.write_out(out.stdout.clone()) catch { _ => () } }
+    if out.stderr.len() > 0 { std.sys.Stdio.eprintln(out.stderr.clone()) }
+    match out.status {
+        .Code { code } => code,
+        .Signal { number } => 128u8 + number,
+        .Unknown => 1,
+    }
+}
