@@ -1,0 +1,62 @@
+namespace bloodgraft
+
+test "json escaping and rendering quote strings safely" {
+    assert cr_json_escape("a\"b\\c\nd".clone()) == "a\\\"b\\\\c\\nd".clone()
+    assert cr_jstr("x".clone()) == "\"x\"".clone()
+    assert cr_short("abcdefgh".clone(), 4) == "abcd".clone()
+    assert cr_short("ab".clone(), 4) == "ab".clone()
+}
+
+test "ports proc table parser keeps only listening sockets" {
+    let sockets: Map<str, u64> = Map.new()
+    let text = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n   0: 0100007F:1425 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1\n   1: 0100007F:1426 00000000:0000 01 00000000:00000000 00:00000000 00000000  1000        0 12346 1\n"
+    cr_parse_proc_net(text.clone(), mut sockets)
+    assert sockets.len() == 1
+    assert sockets.contains("12345".clone())
+    assert (sockets.get("12345".clone()) ?? 0) == 0x1425
+    assert cr_hex_u64("0A".clone()) == Option.Some(10)
+    assert cr_hex_u64("zz".clone()) == Option.None
+}
+
+test "blueprint env templates render and secrets are detected" {
+    let vars: Vec<(str, str)> = Vec.new()
+    vars.push(("port.web".clone(), "5173".clone()))
+    vars.push(("graft.name".clone(), "auth".clone()))
+    assert cr_render_template("http://localhost:{{ port.web }}/{{graft.name}}".clone(), vars.clone()) == "http://localhost:5173/auth".clone()
+    assert cr_is_secret("API_KEY".clone())
+    assert cr_is_secret("db_password".clone())
+    assert !cr_is_secret("PORT".clone())
+    let toml = "[blueprint.web]\nsetup = []\n[blueprint.web.env]\nPORT = \"{{ port.web }}\"\nAPI_KEY = \"s\"\n[blueprint.other.env]\nX = \"1\"\n"
+    let vars2 = cr_section_env(toml.clone(), "web".clone())
+    assert vars2.len() == 2
+    assert vars2[0].0 == "PORT".clone()
+    assert vars2[0].1 == "{{ port.web }}".clone()
+    assert cr_section_env(toml.clone(), "none".clone()).len() == 0
+}
+
+test "flag helpers parse repeated and optional values" {
+    let args = va4("-m".clone(), "one".clone(), "--trailer".clone(), "T: v".clone())
+    let ms = cr_flag_values(args.clone(), va2("-m".clone(), "--message".clone()))
+    assert ms.len() == 1
+    assert ms[0] == "one".clone()
+    let tr = cr_flag_values(args.clone(), cr_va1("--trailer".clone()))
+    assert tr.len() == 1
+    assert tr[0] == "T: v".clone()
+    assert cr_opt_value(va2("--push".clone(), "upstream".clone()), "--push".clone(), "origin".clone()) == Option.Some("upstream".clone())
+    assert cr_opt_value(cr_va1("--push".clone()), "--push".clone(), "origin".clone()) == Option.Some("origin".clone())
+    assert cr_opt_value(va2("--push".clone(), "--json".clone()), "--push".clone(), "origin".clone()) == Option.Some("origin".clone())
+    assert cr_opt_value(va2("--push".clone(), "upstream".clone()), "--push".clone(), "origin".clone()) == Option.Some("upstream".clone())
+    assert cr_opt_value(Vec.new(), "--push".clone(), "origin".clone()) == Option.None
+    let _ = args
+}
+
+test "ring json carries every field Rust emits" {
+    let r = CrRing { label: "ring-1".clone(), commit: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".clone(), head: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".clone(), entries: 3, at: "2026-01-01T00:00:00Z".clone() }
+    let j = cr_ring_json("w".clone(), r)
+    assert j.contains("\"graft\":\"w\"".clone())
+    assert j.contains("\"label\":\"ring-1\"".clone())
+    assert j.contains("\"seq\":null".clone())
+    assert j.contains("\"entries\":3".clone())
+    assert j.contains("\"uncommitted_paths\":3".clone())
+    assert j.contains("\"head\":\"bbbb".clone())
+}

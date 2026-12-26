@@ -897,8 +897,9 @@ pub fn cmd_trust(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
     if bp_opt is .None {
         db.close()
         let note = "No $BLUEPRINT_FILE at $rev (${short_sha(base.clone())}); nothing to approve."
-        std.sys.Stdio.write_out("$note\n") catch { _ => return 1 }
-        if flag_present(args.clone(), "--json") {
+        if !flag_present(args.clone(), "--json") {
+            std.sys.Stdio.write_out("$note\n") catch { _ => return 1 }
+        } else {
             let j = "{\"ref\":\"$rev\",\"base\":\"$base\",\"approved\":[],\"already_approved\":[],\"note\":\"$note\"}"
             std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
         }
@@ -908,8 +909,9 @@ pub fn cmd_trust(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
     if bp.layers.len() == 0 {
         db.close()
         let note = "$BLUEPRINT_FILE at $rev declares nothing to approve."
-        std.sys.Stdio.write_out("$note\n") catch { _ => return 1 }
-        if flag_present(args.clone(), "--json") {
+        if !flag_present(args.clone(), "--json") {
+            std.sys.Stdio.write_out("$note\n") catch { _ => return 1 }
+        } else {
             let j = "{\"ref\":\"$rev\",\"base\":\"$base\",\"approved\":[],\"already_approved\":[],\"note\":\"$note\"}"
             std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
         }
@@ -935,8 +937,9 @@ pub fn cmd_trust(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
         }
     }
     db.close()
-    std.sys.Stdio.write_out(out) catch { _ => return 1 }
-    if flag_present(args.clone(), "--json") {
+    if !flag_present(args.clone(), "--json") {
+        std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    } else {
         let j = "{\"ref\":\"$rev\",\"base\":\"$base\",\"approved\":["
         let first = true
         for a in approved {
@@ -1052,7 +1055,7 @@ pub fn cmd_gc(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio,
     let out = "$verb $removed layer(s), freeing ${size_human(freed)}. Kept $kept in use"
     if busy > 0 { out.push("; skipped $busy being built") }
     out.push(".\n")
-    std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    if !json { std.sys.Stdio.write_out(out) catch { _ => return 1 } }
     if json {
         let dn = if dry { "true" } else { "false" }
         let j = "{\"dry_run\":$dn,\"removed_layers\":$removed,\"freed_bytes\":$freed,\"kept\":$kept,\"busy\":$busy,\"blobs_removed\":null,\"blobs_freed_bytes\":null,\"trash_removed\":0}"

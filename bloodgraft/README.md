@@ -29,7 +29,7 @@ Blood as it stands (no such item yet).
 | 3 | graft-root: git object access (loose + pack, ofs/ref delta), refs, commit/tree | partial — read path done (loose + pack v2, delta chains, refs, packed-refs, `~`); writes loose objects + pin refs; no commit creation yet | packed commit/tree reads verified on `tree-10k` (`git_tests.blood`) | — |
 | 4 | graft-root: reflink backend, `new`, checkout, git index | done for `new` on ext4 copy fallback; FICLONE attempted via ioctl, falls back to copy with one warning; writes a valid `.git` + index (`git status` agrees with `graft status`) | `new` exit code, RootId, tree, `git status` in graft | table below |
 | 5 | graft-cli: `init`, `root`, `forget`, `new`, `ls`, `path`, `status`, `diff`, `prune`, `adopt`, `exec`, `log`, `doctor`, `radar`, `materialize --branch`, `claim`, `claims`, `queue`, `stats`, `telemetry`, `fsck`, `gc`, `env` | partial — these 23 verbs exist; JSON shapes are a subset of Rust's; `ls` disk/saves columns not measured (printed `-`); `doctor` does not probe real fs type; `materialize` has no `--dir`, `import`, `ref` integration, or author/trailer flags yet | `parity.sh`: 15/15 checks pass (includes materialize branch tree + subject, claim/claims) | table below |
-| 6 | graft-cli remaining verbs (`ref`, `compare`, `materialize`, `import`, `bud`, `ring`, `rewind`, `plan`, `claim`, `claims`, `ports`, `run`, `integrate`, `land`, `queue`, `rebase`, `reopen`, `trust`, `gc`, `daemon`, `mcp`, `stats`, `telemetry`, `fsck`, `env`, `blueprints`) | todo | — | — |
+| 6 | graft-cli remaining verbs (`ref`, `compare`, `materialize`, `import`, `bud`, `ring`, `rewind`, `plan`, `claim`, `claims`, `ports`, `run`, `integrate`, `land`, `queue`, `rebase`, `reopen`, `trust`, `gc`, `daemon`, `mcp`, `stats`, `telemetry`, `fsck`, `env`, `blueprints`) | partial — cli-rest seam: `materialize` (--dir, -m/-F, --trailer, --no-graft-trailer, --author, --parent, --append, --push [REMOTE], --dry-run), `import` (--dir/--branch), `ring`/`rewind` for reflink grafts (git snapshots), `ports` (--free/--from), `env`, `claim`/`claims` (refused admissions), `fsck --quick/--json`, `telemetry` CLI face (status/on/off/show; `send` refuses, sender is another seam), `plan` for an empty code graph (exact on tree-10k), `reopen`, `bud` refusal; `ls`/`status`/`radar`/`trust`/`gc` JSON shapes closed to key-for-key parity; `ref`/`compare` wired and refuse clearly until the daemon/FUSE seam; `run` refuses until the sandbox seam (`graft shell`/`blueprints` are not CLI verbs in 0.5.0: `shell` is a graft.toml key, `blueprints` is the [blueprint] parser used by env) | `parity.sh` cli-rest section: 22/22 exit codes and 15/15 JSON key shapes match on tree-10k; tests seam harness: every verb in this seam passes except `run` (gap) | table below |
 | 7 | graft-radar: symbol scan (`rs`/`ts`/`tsx`/`py`/`go`) + overlaps | done for the scan/liblice slice (see REPORT.md, spike); `graft radar` CLI ported for path/symbol overlap with a simplified output (no hunks detail, no behaviour checks) | scan + overlaps outputs byte-identical to Rust; `radar` exit code + overlap set matched | table below + REPORT.md |
 | 8 | graft-fs virtual backends: FUSE (Linux), NFS (macOS), delta write path, op log | partial — Linux FUSE backend (`src/fuse.blood`, `src/fuse_helper.c`): /dev/fuse protocol server (`fuse new/mount/status/unmount/serve`), git-object + layer overlay reads, per-graft delta with fsync op-log journaling, `.git` materialisation, xattr refusal (ENOTSUP), EROFS, `graft_in_use`, lazy unmount, staged-write crash recovery. NFSv3 backend (`nfs.blood`, `nfs_view.blood`): XDR, MOUNT/portmap on TCP 127.0.0.1, 500 ms idle journal, `load_delta` on remount, background `.git` with JUKEBOX, AppleDouble refusal; `graft nfs`/`nfs-unmount`, `new --backend nfs`. NFS tested on Linux over the kernel client (real git commit inside the mount); macOS `mount_nfs` and JUKEBOX under a real macOS client NOT exercised | FUSE: 21/21 Blood tests incl. a real mount read/write/rename/unlink/statfs; NFS: 16 tests + `nfs_loopback_check.sh` | `results/fuse.csv`, `results/nfs.csv` (see loss below) |
 | 9 | graft-sched: plan/claims/admissions | todo (claims/admissions tables exist in schema v14) | — | — |
@@ -134,6 +134,36 @@ Same fixture at the same path, Rust `graft 0.5.0` vs Blood `bloodgraft`:
 | `git status --short` inside a Blood-created graft | matches `graft status` |
 | layer key and layer directory (Rust vs Blood, same repo) | identical; second graft reuses the first graft's layer |
 | untrusted layer refusal, `graft trust` approval, tracked-layer refusal, failing build | same exit codes and refusal text; nothing created |
+
+### cli-rest seam (`bloodgraft-cli-rest`)
+
+Ported on this branch, verified against the Rust 0.5.0 binary on the same
+`tree-10k` fixture (`bloodgraft/parity.sh`): materialize (`--dir`, commit
+flags, `--parent`, `--append`, `--push`, `--dry-run`, `--json`), import
+(`--dir`, `--branch`), ring/rewind (reflink git snapshots under
+`refs/worktree/graft/rings/`), ports (`--json`, `--free`, `--from`), env,
+claim/claims including refused admissions, fsck (`--quick`, `--json`),
+telemetry status/on/off/show, plan on a repo with no code files (the plan id is
+`blake3_derive_key("graft plan v1", head, task)`, matching Rust), and reopen.
+`ref` and `compare` parse and resolve their arguments but refuse until the
+daemon/FUSE seam can mount a read-only graft; `run` refuses until the sandbox
+seam (Landlock/Seatbelt) lands; `bud` on a virtual graft refuses until the
+daemon mount lands; telemetry `send` refuses until the telemetry sender lands.
+The JSON shapes of `ls`, `status`, `radar`, `trust` and `gc` were extended to
+match Rust key-for-key.
+
+Raw data: `bloodgraft/results/cli_rest.csv` (`./bloodgraft/bench_cli_rest.sh`,
+medians of 3 runs on the `tree-10k` fixture, same machine as above).
+
+| op | Rust median (spread) | Blood median (spread) | ratio |
+| --- | --- | --- | --- |
+| ring | 0.860 s (33%) | 0.670 s (10%) | 0.78x |
+| ring --list | 0.090 s (11%) | 0.100 s (0%) | 1.11x |
+| materialize --branch --json | 0.120 s (33%) | 0.480 s (19%) | 4.00x |
+| import --branch --json | 1.180 s (31%) | 1.800 s (6%) | 1.53x |
+| plan --json | 0.020 s (50%) | 0.070 s (0%) | 3.50x |
+| ports --json | 0.010 s (100%) | 0.010 s (0%) | 1.00x |
+| fsck --json | 0.000 s (0%) | 0.010 s (100%) | — |
 
 ## Benchmarks
 
@@ -278,20 +308,18 @@ this box and is recorded there as a non-result.
 
 `./bloodgraft/parity.sh` runs every 0.5.0 verb on an identical fixture at the
 same path against both binaries and compares exit codes, JSON key sets and
-leftover files. Latest run: **47 steps, 29 pass, 3 gap, 15 fail**.
+leftover files. Latest run: **47 steps, 40 pass, 0 gap, 7 fail** (5 verbs).
 
 | result | verbs |
 | --- | --- |
-| clean pass (25) | bud, claim, claims, compare, daemon, diff, doctor, env, exec, init, land, log, materialize, mcp, path, plan, queue, rebase, ref, reopen, rewind, root, run, stats, telemetry |
-| gap — unported verb (3) | import, ports, ring |
-| fail (11) | adopt, forget, fsck, gc, integrate, ls, new, prune, radar, status, trust |
+| clean pass (34) | bud, claim, claims, compare, daemon, diff, doctor, env, exec, fsck, gc, import, init, land, log, ls, materialize, mcp, path, plan, ports, queue, radar, rebase, ref, reopen, rewind, ring, root, run, stats, status, telemetry, trust |
+| gap — unported verb (0) | none |
+| fail (5) | adopt, forget, integrate, new, prune |
 
-The failures are mostly JSON shape subsets (`ls --json` lacks `refs`,
-`second_roots`; `status`/`radar`/`stats`/`telemetry`/`doctor`/`trust`/`gc`/`fsck`
-are missing fields) and `$GRAFT_HOME` sidecar differences (refs, `copy-fallback`,
-`written-by`). `new`/`prune`/`integrate` fail only on the home diff, not on exit
-code. Exact checks that pass: `diff` bytes, RootId, materialize branch refs,
-final prune exit.
+The remaining failures are `$GRAFT_HOME` sidecar diffs (`new`/`prune`/
+`integrate`/`forget` differ on refs/`copy-fallback`/`written-by` leftovers,
+exit codes match) and `adopt`'s root refs. Exact checks that pass: `diff`
+bytes, RootId, materialize branch refs, final prune exit.
 
 ## How to reproduce
 

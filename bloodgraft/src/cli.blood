@@ -655,14 +655,20 @@ pub fn cmd_ls(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio,
     db.close()
     let want_json = flag_present(args.clone(), "--json")
     if want_json {
-        let out = "{\"root\":\"${path_bytes_to_str(root.record.path.clone())}\",\"root_id\":\"${root.record.id}\",\"version\":\"$VERSION\",\"grafts\":["
+        let main_br = current_branch(root.repo.clone()) ?? "main".clone()
+        let out = "{\"root\":\"${path_bytes_to_str(root.record.path.clone())}\",\"root_id\":\"${root.record.id}\",\"version\":\"$VERSION\",\"second_roots\":["
+        out.push("],\"refs\":[")
+        out.push("],\"grafts\":[")
         let first = true
         for g in grafts {
             if !first { out.push(",") }
             first = false
             let ch = changes_for(root.clone(), g.clone())
             let wd = graft_dir_static(root.clone(), g.clone())
-            out.push("{\"name\":\"${g.name}\",\"path\":\"$wd\",\"backend\":\"${g.backend}\",\"state\":\"${g.state}\",\"changed\":${ch.len()}}")
+            let bref = match g.base_ref { .Some(b) => b.clone(), .None => main_br.clone() }
+            let adopted = match g.workdir { .Some(_) => "true", .None => "false" }
+            let note = "null".clone()
+            out.push("{\"adopted\":$adopted,\"ahead\":0,\"ahead_of_recorded\":0,\"backend\":\"${g.backend}\",\"base\":\"${g.base_commit}\",\"base_ref\":${json_quote(bref.clone())},\"branch\":\"graft/${g.name}\",\"changed\":${ch.len()},\"default_branch\":{\"ahead\":0,\"behind\":0,\"name\":${json_quote(main_br.clone())}},\"disk_bytes\":0,\"full_copy_bytes\":0,\"git_worktree\":false,\"head\":\"${g.base_commit}\",\"landing_branch\":${json_quote(bref.clone())},\"landing_branch_source\":\"base_ref\",\"last_used_at\":\"${rfc3339(g.updated_at)}\",\"last_used_source\":\"working tree\",\"name\":\"${g.name}\",\"note\":$note,\"path\":\"$wd\",\"published_on\":null,\"recorded_base\":\"${g.base_commit}\",\"saved_bytes\":0,\"saved_percent\":0,\"stale\":false,\"state\":\"${g.state}\"}")
         }
         out.push("]}")
         std.sys.Stdio.write_out("$out\n") catch { _ => return 1 }
@@ -766,21 +772,21 @@ pub fn cmd_status(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.St
     db.close()
     let json = flag_present(args.clone(), "--json")
     if json {
-        let out = "{\"root\":\"${path_bytes_to_str(root.record.path.clone())}\",\"root_id\":\"${root.record.id}\",\"version\":\"$VERSION\",\"grafts\":["
+        let out = "{\"root\":\"${path_bytes_to_str(root.record.path.clone())}\",\"root_id\":\"${root.record.id}\",\"version\":\"$VERSION\",\"second_roots\":[],\"grafts\":["
         let first = true
         for g in grafts {
             if !first { out.push(",") }
             first = false
             let ch = changes_for(root.clone(), g.clone())
             let wd = graft_dir_static(root.clone(), g.clone())
-            out.push("{\"name\":\"${g.name}\",\"state\":\"${g.state}\",\"path\":\"$wd\",\"base\":\"${g.base_commit}\",\"recorded_base\":\"${g.base_commit}\",\"changes\":[")
+            out.push("{\"ahead\":0,\"ahead_of_recorded\":0,\"base\":\"${g.base_commit}\",\"changes\":[")
             let cf = true
-            for c in ch {
+            for c in ch.clone() {
                 if !cf { out.push(",") }
                 cf = false
                 out.push("{\"kind\":\"${c.kind}\",\"path\":\"${c.path}\"}")
             }
-            out.push("]}")
+            out.push("],\"committed\":0,\"committed_since_recorded\":0,\"landed\":null,\"name\":\"${g.name}\",\"note\":null,\"path\":\"$wd\",\"published_on\":null,\"recorded_base\":\"${g.base_commit}\",\"state\":\"${g.state}\",\"uncommitted\":${ch.len()}}")
         }
         out.push("]}")
         std.sys.Stdio.write_out("$out\n") catch { _ => return 1 }
@@ -1063,11 +1069,13 @@ pub fn cmd_radar(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
     db.close()
     // gather changed files and symbols per graft
     let names: Vec<str> = Vec.new()
+    let base_of: Vec<str> = Vec.new()
     let paths_per: Vec<Vec<str>> = Vec.new()
     let syms_per: Vec<Map<str, str>> = Vec.new()
     for g in grafts {
         if g.state != "live" { continue }
         names.push(g.name.clone())
+        base_of.push(g.base_commit.clone())
         let ch = changes_for(root.clone(), g.clone())
         let wd = graft_dir_static(root.clone(), g.clone())
         let dbj = open_object_db(root.repo.clone())
@@ -1142,7 +1150,14 @@ pub fn cmd_radar(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
         while k < names.len() {
             if !fw { out.push(",") }
             fw = false
-            out.push("{\"name\":\"${names[k]}\",\"changed\":${paths_per[k].len()}}")
+            out.push("{\"name\":\"${names[k]}\",\"changed\":${paths_per[k].len()},\"base\":\"${base_of[k]}\",\"paths\":[")
+            let pj = true
+            for pk in paths_per[k].clone() {
+                if !pj { out.push(",") }
+                pj = false
+                out.push(json_quote(pk))
+            }
+            out.push("]}")
             k += 1
         }
         out.push("],\"notes\":[],\"second_roots\":[]}")

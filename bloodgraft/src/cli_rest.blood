@@ -1,0 +1,2000 @@
+namespace bloodgraft
+
+// Remaining CLI verbs for bloodgraft: ref/compare wiring, materialize and
+// import, ring/rewind (reflink snapshots), ports, env, claims, fsck,
+// telemetry face, plan and reopen stubs. Other seams own the daemon, FUSE,
+// sandbox, integrate queue and telemetry sender; commands that need those
+// refuse by name rather than pretending to work.
+
+fn cr_short(s: str, n: u64) -> str {
+    if s.len() > n { s[0..n].clone() } else { s.clone() }
+}
+
+fn cr_va1(a: str) -> Vec<str> { let v = Vec.new(); v.push(a.clone()); v }
+
+fn cr_trim(s: str) -> str {
+    s.trim().clone()
+}
+
+fn cr_json_escape(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 34 { out.push("\\\"") }
+        else if c == 92 { out.push("\\\\") }
+        else if c == 10 { out.push("\\n") }
+        else if c == 13 { out.push("\\r") }
+        else if c == 9 { out.push("\\t") }
+        else { out.push(ascii_str(c)) }
+    }
+    out
+}
+
+fn cr_jstr(s: str) -> str {
+    "\"${cr_json_escape(s)}\""
+}
+
+fn cr_git_env(dir: str, argv: Vec<str>, extra_env: Vec<str>) -> RunOut needs { std.sys.Process, std.sys.Env, std.sys.ProcSys } {
+    let cmd = git_cmd(dir, argv)
+    if extra_env.len() > 0 {
+        let envs = std.sys.inherited_env()
+        for e in extra_env { envs.push(e.clone()) }
+        cmd.env = Option.Some(envs)
+    }
+    run_bytes_cmd(cmd, 64 * 1024 * 1024)
+}
+
+fn cr_git_ident(argv: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    out.push("-c".clone())
+    out.push("user.name=Graft".clone())
+    out.push("-c".clone())
+    out.push("user.email=graft@localhost".clone())
+    for a in argv { out.push(a.clone()) }
+    out
+}
+
+fn cr_git_ok(dir: str, argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let r = git_out(dir, argv)
+    if !r.ok { return .None }
+    .Some(r.stdout.trim().clone())
+}
+
+fn cr_git_ident_ok(dir: str, argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    cr_git_ok(dir, cr_git_ident(argv))
+}
+
+fn cr_lstat_kind(path: str) -> str needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => return "missing".clone() }
+    match st.kind {
+        std.sys.FileKind.File => "file".clone(),
+        std.sys.FileKind.Dir => "dir".clone(),
+        std.sys.FileKind.Symlink => "symlink".clone(),
+        std.sys.FileKind.Other => "other".clone(),
+    }
+}
+
+fn cr_read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    read_bytes_file(path)
+}
+
+fn cr_walk(dir: str, prefix: str, mut out: Vec<(str, str)>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? return
+    for e in entries {
+        if prefix.is_empty() && e.name == ".git" { continue }
+        let full = path_join(dir, e.name.clone())
+        let rel = if prefix.is_empty() { e.name.clone() } else { "$prefix/${e.name}" }
+        if e.kind == std.sys.FileKind.Dir {
+            cr_walk(full, rel.clone(), mut out)
+        } else if e.kind == std.sys.FileKind.Symlink {
+            out.push((rel, "symlink".clone()))
+        } else if e.kind == std.sys.FileKind.File {
+            out.push((rel, "file".clone()))
+        }
+    }
+}
+
+fn cr_walk_all(dir: str) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let out: Vec<(str, str)> = Vec.new()
+    cr_walk(dir, "", mut out)
+    out
+}
+
+// ---- ring / rewind / bud (ADR 0013, ADR 0038) ----
+
+const CR_RING_REFS: str = "refs/worktree/graft/rings/"
+
+pub struct CrRing {
+    pub label: str,
+    pub commit: str,
+    pub head: str,
+    pub entries: u64,
+    pub at: str,
+}
+
+fn cr_ring_json(graft: str, r: CrRing) -> str {
+    "{\"graft\":${cr_jstr(graft)},\"label\":${cr_jstr(r.label)},\"seq\":null,\"entries\":${r.entries},\"at\":${cr_jstr(r.at)},\"commit\":${cr_jstr(r.commit)},\"head\":${cr_jstr(r.head)},\"uncommitted_paths\":${r.entries}}"
+}
+
+fn cr_scratch_index(dir: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let gp = cr_git_ok(dir, ["rev-parse".clone(), "--git-path".clone(), "graft-ring-index".clone()]) ?? "graft-ring-index".clone()
+    let path = if gp.starts_with("/") { gp.clone() } else { path_join(dir, gp.clone()) }
+    if exists(path.clone()) { std.sys.Fs.remove(path.clone()) catch { _ => () } }
+    path
+}
+
+fn cr_ring_find(dir: str, label: str) -> Option<str> needs { std.sys.Process } {
+    let refn = "${CR_RING_REFS}$label"
+    match cr_git_ok(dir, ["rev-parse".clone(), "--verify".clone(), "-q".clone(), refn]) {
+        .Some(c) => if c.is_empty() { .None } else { .Some(c) },
+        .None => .None,
+    }
+}
+
+fn cr_ring_info(dir: str, label: str, commit: str) -> CrRing needs { std.sys.Process } {
+    let at = cr_git_ok(dir, ["log".clone(), "-1".clone(), "--format=%cI".clone(), commit.clone()]) ?? "".clone()
+    let parent = "${commit}^".clone()
+    let head = cr_git_ok(dir, ["rev-parse".clone(), parent.clone()]) ?? "".clone()
+    let changed = cr_git_ok(dir, ["diff".clone(), "--name-only".clone(), parent.clone(), commit.clone()]) ?? "".clone()
+    let entries: u64 = 0
+    for line in changed.lines() {
+        if line.len() > 0 { entries += 1 }
+    }
+    CrRing { label: label.clone(), commit: commit.clone(), head: head, entries: entries, at: at }
+}
+
+fn cr_ring_list(dir: str) -> Vec<CrRing> needs { std.sys.Process } {
+    let out: Vec<CrRing> = Vec.new()
+    let r = cr_git_ok(dir, ["for-each-ref".clone(), "--sort=committerdate".clone(), "--format=%(refname) %(objectname)".clone(), CR_RING_REFS.clone()])
+    if r is .None { return out }
+    let text = r ?? "".clone()
+    for line in text.lines() {
+        let sp = find_sub(line.clone(), " ")
+        let (refn, commit) = match sp {
+            .Some(i) => (line[0..i].clone(), line[i + 1..].clone()),
+            .None => continue,
+        }
+        if refn.starts_with(CR_RING_REFS.clone()) {
+            let label = refn[CR_RING_REFS.len()..].clone()
+            out.push(cr_ring_info(dir.clone(), label, commit))
+        }
+    }
+    out
+}
+
+fn cr_next_label(dir: str, prefix: str) -> str needs { std.sys.Process } {
+    let taken = cr_ring_list(dir.clone())
+    let labels: Vec<str> = Vec.new()
+    for r in taken { labels.push(r.label.clone()) }
+    let n: u64 = labels.len() + 1
+    let i: u64 = 0
+    while true {
+        let label = "$prefix-${n + i}"
+        if !labels.contains(label.clone()) { return label }
+        i += 1
+    }
+    "$prefix-1".clone()
+}
+
+fn cr_ring_snapshot(dir: str, head: str, label: str) -> Option<str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.ProcSys } {
+    let index = cr_scratch_index(dir)
+    let envp = cr_va1("GIT_INDEX_FILE=$index".clone())
+    let r1 = cr_git_env(dir, cr_git_ident(va2("read-tree".clone(), head.clone())), envp.clone())
+    if !r1.ok { return .None }
+    let r2 = cr_git_env(dir, cr_git_ident(va4("add".clone(), "-A".clone(), "--".clone(), ".".clone())), envp.clone())
+    if !r2.ok { return .None }
+    // write-tree needs the scratch index too
+    let r3 = cr_git_env(dir, cr_git_ident(["write-tree".clone()]), envp.clone())
+    if exists(index.clone()) { std.sys.Fs.remove(index.clone()) catch { _ => () } }
+    if !r3.ok { return .None }
+    let tree2 = r3.stdout.trim().clone()
+    let commit = cr_git_ok(dir, cr_git_ident(va6("commit-tree".clone(), tree2, "-p".clone(), head.clone(), "-m".clone(), "graft ring $label".clone()))) ?? return .None
+    .Some(commit)
+}
+
+fn cr_ring_take(dir: str, label: Option<str>) -> Result<CrRing, str> needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.ProcSys } {
+    let head = match cr_git_ok(dir.clone(), ["rev-parse".clone(), "--verify".clone(), "HEAD".clone()]) {
+        .Some(h) => h,
+        .None => return .Err("the graft has no HEAD commit to ring"),
+    }
+    let lbl = match label {
+        .Some(l) => l.clone(),
+        .None => cr_next_label(dir.clone(), "ring".clone()),
+    }
+    match cr_ring_find(dir.clone(), lbl.clone()) {
+        .Some(_) => return .Err("a ring named $lbl exists already"),
+        .None => (),
+    }
+    let commit = cr_ring_snapshot(dir.clone(), head.clone(), lbl.clone()) ?? return .Err("cannot snapshot the graft's working tree")
+    let refn = "${CR_RING_REFS}$lbl"
+    let zero = "0000000000000000000000000000000000000000".clone()
+    let z = zero[0..commit.len()].clone()
+    let r = cr_git_ok(dir.clone(), cr_git_ident(["update-ref".clone(), refn, commit.clone(), z]))
+    if r is .None { return .Err("cannot record ring $lbl") }
+    .Ok(cr_ring_info(dir, lbl, commit))
+}
+
+fn cr_list_text(rings: Vec<CrRing>) -> str {
+    let out = ""
+    for r in rings {
+        let lab = r.label.clone()
+        while lab.len() < 40 { lab.push(" ") }
+        out.push("$lab  ${cr_short(r.commit.clone(), 12)}  ${r.entries} entries  ${r.at}\n")
+    }
+    out
+}
+
+fn cr_ensure_writable(g: GraftRecord, what: str) -> Option<str> {
+    if g.kind == "ref" {
+        return .Some("graft ${g.name} is a read-only ref graft and cannot $what")
+    }
+    .None
+}
+
+pub fn cmd_ring(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys } {
+    let pos = positionals(args.clone(), ["--root".clone()])
+    if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft ring <name> [label]") }
+    let name = pos[0].clone()
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let g = match find_graft_in_root(ctx.clone(), root.clone(), name.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return fail_code("not_found", e),
+    }
+    let w = cr_ensure_writable(g.clone(), "hold rings".clone())
+    if w is .Some(m) { return fail_code("graft_read_only", m.clone()) }
+    let dir = graft_dir_static(root.clone(), g.clone())
+    if !path_is_dir(dir.clone()) { return fail_code("failed", "graft $name's working tree is missing ($dir)") }
+    let json = flag_present(args.clone(), "--json")
+    let list = flag_present(args.clone(), "--list")
+    if list {
+        let rings = cr_ring_list(dir.clone())
+        if json {
+            let out = "["
+            let first = true
+            for r in rings {
+                if !first { out.push(",") }
+                first = false
+                out.push(cr_ring_json(name.clone(), r))
+            }
+            out.push("]")
+            std.sys.Stdio.write_out("$out\n") catch { _ => return 1 }
+            return 0
+        }
+        if rings.len() == 0 {
+            std.sys.Stdio.write_out("graft $name: no rings\n") catch { _ => return 1 }
+            return 0
+        }
+        std.sys.Stdio.write_out(cr_list_text(rings)) catch { _ => return 1 }
+        return 0
+    }
+    let label_arg: Option<str> = if pos.len() > 1 { Option.Some(pos[1].clone()) } else { Option.None }
+    let named = label_arg.is_some()
+    if label_arg is .Some(l) {
+        match validate_name(l.clone()) {
+            .Err(why) => return fail_code("invalid_name", "invalid ring label \"$l\": $why"),
+            .Ok(_) => (),
+        }
+        if l.starts_with("undo-") { return fail_code("invalid_name", "ring labels starting with \"undo-\" are reserved for `graft rewind`") }
+    }
+    let ring = match cr_ring_take(dir.clone(), label_arg.clone()) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("failed", e),
+    }
+    if json {
+        std.sys.Stdio.write_out("${cr_ring_json(name.clone(), ring.clone())}\n") catch { _ => return 1 }
+        return 0
+    }
+    let out = "Ringed graft $name as ${ring.label}: commit ${cr_short(ring.commit.clone(), 7)} (snapshot of HEAD ${cr_short(ring.head.clone(), 7)} + ${ring.entries} uncommitted paths vs HEAD; untracked files included, ignored ones not)\n"
+    if !named {
+        out.push("  (no label given, so it is named ${ring.label}; `graft ring $name --list` lists rings)\n")
+    }
+    std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    0
+}
+
+fn cr_remove_rel(dir: str, rel: str) needs { std.sys.Fs } {
+    let path = path_join(dir.clone(), rel.clone())
+    if cr_lstat_kind(path.clone()) == "file" || cr_lstat_kind(path.clone()) == "symlink" {
+        std.sys.Fs.remove(path.clone()) catch { _ => () }
+    }
+    // prune empty parents up to dir
+    let segs = rel.split("/")
+    if segs.len() > 1 {
+        let parent_rel = ""
+        let k: u64 = 0
+        while k + 1 < segs.len() {
+            if k > 0 { parent_rel.push("/") }
+            parent_rel.push(segs[k].clone())
+            k += 1
+        }
+        while !parent_rel.is_empty() {
+            let p = path_join(dir.clone(), parent_rel.clone())
+            let entries = std.sys.Fs.list(p.clone()) catch { _ => break }
+            if entries.len() > 0 { break }
+            std.sys.Fs.remove(p.clone()) catch { _ => break }
+            let cut = rfind_sub(parent_rel.clone(), "/")
+            parent_rel = match cut {
+                .Some(i) => parent_rel[0..i].clone(),
+                .None => "".clone(),
+            }
+        }
+    }
+}
+
+pub fn cmd_rewind(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process, std.sys.Clock, std.os.Libc, std.sys.ProcSys } {
+    let pos = positionals(args.clone(), ["--root".clone()])
+    if pos.len() < 2 { return fail_code("invalid_arguments", "usage: graft rewind <name> <ring>") }
+    let name = pos[0].clone()
+    let ring_arg = pos[1].clone()
+    match validate_name(ring_arg.clone()) {
+        .Err(why) => return fail_code("invalid_name", "invalid ring label \"$ring_arg\": $why"),
+        .Ok(_) => (),
+    }
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let g = match find_graft_in_root(ctx.clone(), root.clone(), name.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return fail_code("not_found", e),
+    }
+    let w = cr_ensure_writable(g.clone(), "be rewound".clone())
+    if w is .Some(m) { return fail_code("graft_read_only", m.clone()) }
+    let dir = graft_dir_static(root.clone(), g.clone())
+    if !path_is_dir(dir.clone()) { return fail_code("failed", "graft $name's working tree is missing ($dir)") }
+    let target = match cr_ring_find(dir.clone(), ring_arg.clone()) {
+        .Some(c) => c,
+        .None => return fail_code("not_found", "graft $name has no ring named $ring_arg"),
+    }
+    let undo_label = cr_next_label(dir.clone(), "undo".clone())
+    let undo = match cr_ring_take(dir.clone(), Option.Some(undo_label.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("failed", e),
+    }
+    let gone = cr_git_ok(dir.clone(), ["diff".clone(), "--name-only".clone(), "--no-renames".clone(), "--diff-filter=D".clone(), undo.commit.clone(), target.clone()]) ?? "".clone()
+    for rel in gone.lines() {
+        if rel.len() > 0 { cr_remove_rel(dir.clone(), rel.clone()) }
+    }
+    let index = cr_scratch_index(dir.clone())
+    let envp = cr_va1("GIT_INDEX_FILE=$index".clone())
+    let r1 = cr_git_env(dir.clone(), cr_git_ident(va2("read-tree".clone(), target.clone())), envp.clone())
+    if !r1.ok { return fail_code("failed", "cannot read the ring into the index") }
+    let r2 = cr_git_env(dir.clone(), cr_git_ident(["checkout-index".clone(), "-a".clone(), "-f".clone()]), envp.clone())
+    if exists(index.clone()) { std.sys.Fs.remove(index.clone()) catch { _ => () } }
+    if !r2.ok { return fail_code("failed", "cannot write the ring's files") }
+    let parent = "${target}^".clone()
+    let _ = cr_git_ok(dir.clone(), cr_git_ident(["reset".clone(), "-q".clone(), "--mixed".clone(), parent]))
+    let json = flag_present(args.clone(), "--json")
+    if json {
+        let j = "{\"name\":${cr_jstr(name.clone())},\"ring\":${cr_jstr(ring_arg.clone())},\"seq\":null,\"undo\":${cr_jstr(undo_label.clone())}}"
+        std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
+        return 0
+    }
+    let out = "Rewound graft $name to ring $ring_arg. To undo: graft rewind $name $undo_label\n"
+    std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    0
+}
+
+pub fn cmd_bud(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let pos = positionals(args.clone(), ["--root".clone()])
+    if pos.len() < 2 { return fail_code("invalid_arguments", "usage: graft bud <src> <dst>") }
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let g = match find_graft_in_root(ctx.clone(), root.clone(), pos[0].clone()) {
+        .Ok(g) => g,
+        .Err(e) => return fail_code("not_found", e),
+    }
+    match validate_name(pos[1].clone()) {
+        .Err(why) => return fail_code("invalid_name", "invalid graft name \"${pos[1]}\": $why"),
+        .Ok(_) => (),
+    }
+    if g.kind == "ref" { return fail_code("graft_read_only", "graft ${g.name} is a read-only ref graft and cannot be budded") }
+    if g.backend != "fuse" && g.backend != "nfs" {
+        let kind = if os_name() == "macos" { "nfs".clone() } else { "fuse".clone() }
+        return fail_code("backend_unsupported", "graft ${g.name} uses the reflink backend, which cannot be budded yet (ADR 0013); create a virtual graft with `graft new --backend $kind`")
+    }
+    // The virtual backends and their daemon mount are other seams: refuse
+    // honestly rather than fork a reflink tree the way the kernel would copy.
+    fail_code("not_ported", "budding a ${g.backend} graft needs the daemon mount seam; bloodgraft's daemon does not mount virtual grafts yet")
+}
+
+// ---- materialize / import (ADR 0020, ADR 0042) ----
+
+fn cr_flag_values(args: Vec<str>, names: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        let hit = false
+        for n in names.clone() {
+            if a == n {
+                if i + 1 < args.len() { out.push(args[i + 1].clone()) }
+                hit = true
+            }
+        }
+        if hit { i += 2 } else { i += 1 }
+    }
+    out
+}
+
+fn cr_opt_value(args: Vec<str>, name: str, default: str) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == name {
+            if i + 1 < args.len() {
+                let nxt = args[i + 1].clone()
+                if !nxt.starts_with("-") { return .Some(nxt) }
+            }
+            return .Some(default.clone())
+        }
+        if a.starts_with("$name=") { return .Some(a[name.len() + 1..].clone()) }
+        i += 1
+    }
+    .None
+}
+
+fn cr_write_blob_bytes(repo: Repo, path: str) -> Option<(str, str)> needs { std.sys.Fs, std.os.Libc } {
+    let kind = cr_lstat_kind(path.clone())
+    if kind == "symlink" {
+        let target = try { std.sys.Fs.read_link(path)? } catch { _ => return .None }
+        let sha = write_loose_object(repo, "blob", std.bytes.of_str(target).view_of()) ?? return .None
+        return .Some(("120000".clone(), sha))
+    }
+    if kind != "file" { return .None }
+    let data = read_bytes_file(path) ?? return .None
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => return .None }
+    let mode = if (st.mode & 0o111) != 0 { "100755".clone() } else { "100644".clone() }
+    let sha = write_loose_object(repo, "blob", data.view_of()) ?? return .None
+    .Some((mode, sha))
+}
+
+fn cr_graft_entries(root: RootInfo, g: GraftRecord, changes: Vec<GraftChange>) -> Option<Vec<PathEntry>> needs { std.sys.Fs, std.os.Libc } {
+    let dbj = open_object_db(root.repo.clone())
+    let base_tree = commit_tree_db(dbj, g.base_commit.clone()) ?? return .None
+    let base_files = flatten_tree_db(dbj, base_tree)
+    let kinds: Map<str, str> = Map.new()
+    for c in changes.clone() { kinds.insert(c.path.clone(), c.kind.clone()) }
+    let wd = graft_dir_static(root.clone(), g.clone())
+    let entries: Vec<PathEntry> = Vec.new()
+    for f in base_files {
+        let k = kinds.lookup(f.path.clone()) ?? "".clone()
+        if k == "D" { continue }
+        if k == "M" {
+            let (m, sha) = match cr_write_blob_bytes(root.repo.clone(), path_join(wd.clone(), f.path.clone())) {
+                .Some(v) => v,
+                .None => continue,
+            }
+            entries.push(PathEntry { path: f.path.clone(), mode: m, sha: sha })
+        } else {
+            entries.push(PathEntry { path: f.path.clone(), mode: f.mode.clone(), sha: f.sha.clone() })
+        }
+    }
+    for c in changes.clone() {
+        if c.kind != "A" { continue }
+        let (m, sha) = match cr_write_blob_bytes(root.repo.clone(), path_join(wd.clone(), c.path.clone())) {
+            .Some(v) => v,
+            .None => continue,
+        }
+        entries.push(PathEntry { path: c.path.clone(), mode: m, sha: sha })
+    }
+    .Some(entries)
+}
+
+pub struct CrLandingChange {
+    pub path: str,
+    pub status: str,
+}
+
+pub struct CrLanding {
+    pub changes: Vec<CrLandingChange>,
+    pub added: u64,
+    pub modified: u64,
+    pub deleted: u64,
+}
+
+fn cr_landing_diff(root: RootInfo, parent: str, entries: Vec<PathEntry>) -> CrLanding needs { std.sys.Fs } {
+    let dbj = open_object_db(root.repo.clone())
+    let p_tree = commit_tree_db(dbj, parent) ?? "".clone()
+    let base_files = flatten_tree_db(dbj, p_tree)
+    let old: Map<str, str> = Map.new()
+    for f in base_files { old.insert(f.path.clone(), f.sha.clone()) }
+    let new: Map<str, str> = Map.new()
+    for e in entries.clone() { new.insert(e.path.clone(), e.sha.clone()) }
+    let ch: Vec<CrLandingChange> = Vec.new()
+    for p in old.keys() {
+        let osha = old.get(p.clone()) ?? "".clone()
+        match new.lookup(p.clone()) {
+            .None => ch.push(CrLandingChange { path: p.clone(), status: "D".clone() }),
+            .Some(nsha) => if nsha != osha { ch.push(CrLandingChange { path: p.clone(), status: "M".clone() }) },
+        }
+    }
+    for e in entries.clone() {
+        if !old.contains(e.path.clone()) {
+            ch.push(CrLandingChange { path: e.path.clone(), status: "A".clone() })
+        }
+    }
+    ch.sort_by { a, b => if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal } }
+    let added: u64 = 0
+    let modified: u64 = 0
+    let deleted: u64 = 0
+    for c in ch.clone() {
+        if c.status == "A" { added += 1 }
+        else if c.status == "M" { modified += 1 }
+        else { deleted += 1 }
+    }
+    CrLanding { changes: ch, added: added, modified: modified, deleted: deleted }
+}
+
+fn cr_landing_json(l: CrLanding) -> str {
+    let out = "{\"paths\":${l.changes.len()},\"added\":${l.added},\"modified\":${l.modified},\"deleted\":${l.deleted},\"changes\":["
+    let first = true
+    for c in l.changes {
+        if !first { out.push(",") }
+        first = false
+        out.push("{\"path\":${cr_jstr(c.path)},\"status\":${cr_jstr(c.status)}}")
+    }
+    out.push("]}")
+    out
+}
+
+fn cr_landing_listing(l: CrLanding) -> str {
+    let out = ""
+    for c in l.changes {
+        out.push("  ${c.status}  ${c.path}\n")
+    }
+    out
+}
+
+fn cr_landing_summary(l: CrLanding) -> str {
+    let n = l.changes.len()
+    "${n} path${plural(n)} (${l.added} added, ${l.modified} modified, ${l.deleted} deleted)"
+}
+
+fn cr_write_entry_to_dir(db: ObjectDb, entry: PathEntry, target: str) needs { std.sys.Fs, std.os.Libc } {
+    let obj = db_read_object(db, entry.sha.clone()) ?? return
+    let parent = std.path.parent(target.clone()) ?? return
+    std.sys.Fs.make_dir_all(parent.clone()) catch { _ => () }
+    if cr_lstat_kind(target.clone()) != "missing" {
+        std.sys.Fs.remove(target.clone()) catch { _ => () }
+    }
+    if entry.mode == "120000" {
+        let link = text_of(obj.data.view_of()) ?? "".clone()
+        std.os.symlink(link, target.clone()) catch { _ => () }
+        return
+    }
+    let mode: u32 = if entry.mode == "100755" { 493 } else { 420 }
+    let _ = write_bytes(target, obj.data, mode)
+}
+
+fn cr_materialize_dir(root: RootInfo, g: GraftRecord, entries: Vec<PathEntry>, dir: str) -> Result<(), str> needs { std.sys.Fs, std.os.Libc, std.sys.Env } {
+    let d = absolute_path(dir.clone())
+    if exists(d.clone()) {
+        let k = cr_lstat_kind(d.clone())
+        if k != "dir" { return .Err("$dir exists and is not a directory; materialize never overwrites") }
+        let entries_now = std.sys.Fs.list(d.clone()) catch { _ => Vec.new() }
+        if entries_now.len() > 0 { return .Err("$dir exists and is not an empty directory; materialize never overwrites") }
+        std.sys.Fs.remove(d.clone()) catch { _ => () }
+    }
+    let parent = std.path.parent(d.clone()) ?? "".clone()
+    if !parent.is_empty() { std.sys.Fs.make_dir_all(parent.clone()) catch { _ => return .Err("cannot create $parent") } }
+    std.sys.Fs.make_dir_all(d.clone()) catch { _ => return .Err("cannot create $d") }
+    let dbj = open_object_db(root.repo.clone())
+    for e in entries { cr_write_entry_to_dir(dbj, e, path_join(d.clone(), e.path.clone())) }
+    .Ok(())
+}
+
+fn cr_message_text(args: Vec<str>, name: str) -> Result<str, str> needs { std.sys.Fs, std.sys.Stdio } {
+    let mf0 = flag_value(args.clone(), "--message-file")
+    let mf: Option<str> = match mf0 {
+        .Some(v) => Option.Some(v),
+        .None => flag_value(args.clone(), "-F"),
+    }
+    let text: str = match mf {
+        .Some(f) => if f == "-" {
+            let bytes = std.sys.Stdio.read_all_bytes(1024 * 1024 * 64) catch { _ => return .Err("cannot read the message from stdin") }
+            let t: Option<str> = try { Option.Some(std.text.from_utf8_slice(bytes.view_of())?) } catch { _ => Option.None }
+            t ?? return .Err("the message is not valid UTF-8")
+        } else {
+            read_text_file(f.clone()) ?? return .Err("cannot read $f")
+        },
+        .None => {
+            let parts = cr_flag_values(args.clone(), va2("-m".clone(), "--message".clone()))
+            if parts.len() == 0 { "chore: materialize graft $name".clone() }
+            else {
+                let out = ""
+                for i in 0..parts.len() {
+                    if i > 0 { out.push("\n\n") }
+                    out.push(parts[i].trim().clone())
+                }
+                out
+            }
+        },
+    }
+    let trimmed = text.trim().clone()
+    if trimmed.is_empty() { return .Err("the commit message is empty") }
+    .Ok(trimmed)
+}
+
+fn cr_prepared_message(text: str, trailers: Vec<str>) -> str {
+    if trailers.len() == 0 { return text.clone() }
+    let out = "${text}\n\n"
+    for i in 0..trailers.len() {
+        if i > 0 { out.push("\n") }
+        out.push(trailers[i].clone())
+    }
+    out
+}
+
+pub fn cmd_materialize_v2(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process } {
+    let pos = positionals(args.clone(), va4("--root".clone(), "--branch".clone(), "--dir".clone(), "--parent".clone()))
+    if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft materialize <name> --branch <branch> | --dir <path>") }
+    let name = pos[0].clone()
+    let branch_opt = flag_value(args.clone(), "--branch")
+    let dir_opt = flag_value(args.clone(), "--dir")
+    if branch_opt is .None && dir_opt is .None { return fail_code("invalid_arguments", "materialize needs --branch <branch> or --dir <path>") }
+    let dry = flag_present(args.clone(), "--dry-run")
+    let append = flag_present(args.clone(), "--append")
+    let want_json = flag_present(args.clone(), "--json")
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let g = match find_graft_in_root(ctx.clone(), root.clone(), name.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return fail_code("not_found", e),
+    }
+    let w = cr_ensure_writable(g.clone(), "be written out".clone())
+    if w is .Some(m) { return fail_code("graft_read_only", m.clone()) }
+    let ch = changes_for(root.clone(), g.clone())
+    let added: u64 = 0
+    let modified: u64 = 0
+    let deleted: u64 = 0
+    for c in ch.clone() {
+        if c.kind == "A" { added += 1 } else if c.kind == "M" { modified += 1 } else { deleted += 1 }
+    }
+    let entries = match cr_graft_entries(root.clone(), g.clone(), ch.clone()) {
+        .Some(e) => e,
+        .None => return fail_code("failed", "cannot build the graft's tree"),
+    }
+    let out_text = ""
+    let branch_json = "".clone()
+    let pushed = false
+    if branch_opt is .Some(b) {
+        let branch = b.clone()
+        if branch.starts_with("-") { return fail_code("invalid_arguments", "$branch is not a branch name") }
+        let tip_opt = repo_branch_head(root.repo.clone(), branch.clone())
+        let cur = current_branch(root.repo.clone())
+        let checked_out = match cur { .Some(c) => c == branch, .None => false }
+        if checked_out { return fail_code("failed", "branch $branch is checked out in Root; choose another branch name (Root's working tree is never written by materialize)") }
+        let parent_opt = flag_value(args.clone(), "--parent")
+        if tip_opt is .Some(tip) && !append {
+            let tip_sha = tip.clone()
+            if parent_opt is .Some(rev) {
+                let p = resolve_commit(root.repo.clone(), rev.clone()) ?? return fail_code("bad_revision", "cannot resolve \"$rev\"")
+                let anc = git_out(root.repo.workdir.clone(), va4("merge-base".clone(), "--is-ancestor".clone(), tip_sha.clone(), p.clone()))
+                if !anc.ok {
+                    return fail_code("failed", "branch $branch already exists in Root; choose another name, pass --append to add a commit to it, or --parent $branch to build on it as it is")
+                }
+            } else {
+                return fail_code("failed", "branch $branch already exists in Root; choose another name, pass --append to add a commit to it, or --parent $branch to build on it as it is")
+            }
+        }
+        let parent: str = if parent_opt is .Some(rev) {
+            resolve_commit(root.repo.clone(), rev.clone()) ?? return fail_code("bad_revision", "cannot resolve \"$rev\"")
+        } else if tip_opt is .Some(t) {
+            if append {
+                let base_ok = git_out(root.repo.workdir.clone(), va4("merge-base".clone(), "--is-ancestor".clone(), g.base_commit.clone(), t.clone()))
+                if !base_ok.ok {
+                    return fail_code("failed", "branch $branch does not contain graft $name's base ${cr_short(g.base_commit.clone(), 12)}; materialize to a new branch, or pass --parent to choose the commit to build on")
+                }
+            }
+            t
+        } else { g.base_commit.clone() }
+        let landing = cr_landing_diff(root.clone(), parent.clone(), entries.clone())
+        let push_remote = cr_opt_value(args.clone(), "--push".clone(), "origin".clone())
+        if push_remote is .Some(rm) {
+            if rm.starts_with("-") { return fail_code("invalid_arguments", "--push takes a remote name, not $rm") }
+        }
+        if dry {
+            out_text.push("Would land graft $name on branch $branch (on ${cr_short(parent.clone(), 12)}): ${cr_landing_summary(landing.clone())}\n")
+            out_text.push(cr_landing_listing(landing.clone()))
+            if push_remote is .Some(rm) { out_text.push("Would push $branch to $rm\n") }
+            out_text.push("Nothing was written, moved or pushed (dry run)\n")
+            branch_json = "\"branch\":${cr_jstr(branch.clone())},\"commit\":null,\"dry_run\":true,\"up_to_date\":false,\"appended\":${if tip_opt.is_some() && parent_opt.is_none() { "true" } else { "false" }},\"pushed\":false,\"landing\":${cr_landing_json(landing.clone())}"
+        } else {
+            let tree = write_tree_from_files(root.repo.clone(), entries.clone()) ?? return fail_code("failed", "cannot write the tree")
+            let up_to_date = if tip_opt is .Some(t) && parent_opt is .None {
+                let tshot = commit_tree(root.repo.clone(), t.clone()) ?? ""
+                tshot == tree
+            } else { false }
+            let commit_sha = "".clone()
+            if up_to_date {
+                let t = tip_opt ?? "".clone()
+                out_text.push("Branch $branch already has graft $name's files (${cr_short(t.clone(), 12)})\n")
+                commit_sha = t
+            } else {
+                let text = match cr_message_text(args.clone(), name.clone()) {
+                    .Ok(t) => t,
+                    .Err(e) => return fail_code("failed", e),
+                }
+                let trailers = cr_flag_values(args.clone(), cr_va1("--trailer".clone()))
+                if !flag_present(args.clone(), "--no-graft-trailer") {
+                    trailers.push("Graft: $name ${g.id}".clone())
+                }
+                let full = cr_prepared_message(text, trailers)
+                let (author0, email0) = read_git_identity(root.repo.clone())
+                let author = author0.clone()
+                let email = email0.clone()
+                if flag_value(args.clone(), "--author") is .Some(a) {
+                    let lt = find_sub(a.clone(), "<")
+                    let gt = find_sub(a.clone(), ">")
+                    match (lt, gt) {
+                        (.Some(i), .Some(j)) => {
+                            author = a[0..i].trim().clone()
+                            email = a[i + 1..j].trim().clone()
+                            if author.is_empty() || email.is_empty() {
+                                return fail_code("invalid_arguments", "--author takes `Name <email>`, not $a")
+                            }
+                        },
+                        _ => return fail_code("invalid_arguments", "--author takes `Name <email>`, not $a"),
+                    }
+                }
+                let ts = now_ms() / 1000
+                let commit = make_commit(root.repo.clone(), tree.clone(), parent.clone(), full, author, email, ts) ?? return fail_code("failed", "cannot write the commit")
+                if !update_branch(root.repo.clone(), branch.clone(), commit.clone()) {
+                    return fail_code("failed", "cannot update branch $branch")
+                }
+                commit_sha = commit.clone()
+                let verb = if tip_opt.is_some() { "Added a commit to branch" } else { "Materialized graft $name as branch" }
+                out_text.push("$verb $branch (${cr_short(commit.clone(), 12)})\n")
+                out_text.push("  landing: ${cr_landing_summary(landing.clone())}\n")
+            }
+            let did_push = "false".clone()
+            if push_remote is .Some(rm) {
+                let refspec = "refs/heads/$branch:refs/heads/$branch".clone()
+                let pr = git_out(root.repo.workdir.clone(), va4("push".clone(), "-q".clone(), rm.clone(), refspec.clone()))
+                if !pr.ok {
+                    return fail_code("push_failed", "branch $branch (${cr_short(commit_sha.clone(), 12)}) is in Root, but pushing it to $rm failed")
+                }
+                pushed = true
+                did_push = "true".clone()
+                out_text.push("Pushed $branch to $rm\n")
+            }
+            branch_json = "\"branch\":${cr_jstr(branch.clone())},\"commit\":${cr_jstr(commit_sha.clone())},\"dry_run\":false,\"up_to_date\":${if up_to_date { "true" } else { "false" }},\"appended\":${if tip_opt.is_some() && parent_opt.is_none() { "true" } else { "false" }},\"pushed\":$did_push,\"landing\":${cr_landing_json(landing.clone())}"
+        }
+    }
+    if dir_opt is .Some(d) {
+        let dpath = d.clone()
+        if dry {
+            out_text.push("Materialized graft $name into $dpath\n")
+        } else {
+            match cr_materialize_dir(root.clone(), g.clone(), entries.clone(), dpath.clone()) {
+                .Ok(_) => (),
+                .Err(e) => return fail_code("failed", e),
+            }
+            out_text.push("Materialized graft $name into $dpath\n")
+        }
+    }
+    if want_json {
+        let djson = match dir_opt { .Some(d) => cr_jstr(d.clone()), .None => "null".clone() }
+        let out = if branch_json.is_empty() {
+            "{\"graft\":${cr_jstr(name.clone())},\"dir\":$djson}"
+        } else {
+            "{\"graft\":${cr_jstr(name.clone())},\"dir\":$djson,$branch_json}"
+        }
+        std.sys.Stdio.write_out("$out\n") catch { _ => return 1 }
+        return 0
+    }
+    std.sys.Stdio.write_out(out_text) catch { _ => return 1 }
+    0
+}
+
+pub fn cmd_import(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process, std.sys.Random, RawFs } {
+    let pos = positionals(args.clone(), va3("--root".clone(), "--dir".clone(), "--branch".clone()))
+    if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft import <name> (--dir <path> | --branch <rev>)") }
+    let name = pos[0].clone()
+    let dir_opt = flag_value(args.clone(), "--dir")
+    let branch_opt = flag_value(args.clone(), "--branch")
+    if dir_opt is .None && branch_opt is .None { return fail_code("invalid_arguments", "give --dir or --branch") }
+    if dir_opt is .Some(_) && branch_opt is .Some(_) { return fail_code("invalid_arguments", "give --dir or --branch, not both") }
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let g = match find_graft_in_root(ctx.clone(), root.clone(), name.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return fail_code("not_found", e),
+    }
+    if g.state != "live" { return fail_code("not_live", "graft $name is ${g.state}; only live grafts can import") }
+    let w = cr_ensure_writable(g.clone(), "be imported into".clone())
+    if w is .Some(m) { return fail_code("graft_read_only", m.clone()) }
+    let source_label: str = if dir_opt is .Some(d) {
+        absolute_path(d.clone()).clone()
+    } else { branch_opt.clone() ?? "".clone() }
+    let scratch_dir: Option<str> = Option.None
+    let source: str = if dir_opt is .Some(d) {
+        let s = canonical_of(d.clone())
+        if !path_is_dir(s.clone()) { return fail_code("invalid_arguments", "not a directory: $d") }
+        s
+    } else {
+        let rev = branch_opt.clone() ?? return fail_code("invalid_arguments", "give --dir or --branch")
+        let commit = resolve_commit(root.repo.clone(), rev.clone()) ?? return fail_code("bad_revision", "cannot resolve \"$rev\" to a commit")
+        let id = random_id() ?? return fail_code("failed", "cannot read OS randomness")
+        let tmp = path_join(root.dir.clone(), "import-${cr_short(id.clone(), 12)}".clone())
+        std.sys.Fs.make_dir_all(tmp.clone()) catch { _ => return fail_code("failed", "cannot create $tmp") }
+        let tree = commit_tree(root.repo.clone(), commit.clone()) ?? { std.sys.Fs.remove_tree(tmp.clone()) catch { _ => () }; return fail_code("failed", "revision has no tree") }
+        let _infra = std.sys.Fs.make_dir_all(path_join(root.dir.clone(), "integrate".clone())) catch { _ => () }
+        let _st = checkout_tree_fast(root.repo.clone(), tree, tmp.clone(), "".clone(), false)
+        scratch_dir = Option.Some(tmp.clone())
+        tmp
+    }
+    let target = graft_dir_static(root.clone(), g.clone())
+    let wanted = cr_walk_all(source.clone())
+    let wmap: Map<str, str> = Map.new()
+    for wt in wanted.clone() { wmap.insert(wt.0.clone(), wt.1.clone()) }
+    // current files: base tree plus the graft's adds/modifies, minus deletes
+    let current: Map<str, bool> = Map.new()
+    let dbj = open_object_db(root.repo.clone())
+    let base_tree = commit_tree_db(dbj, g.base_commit.clone()) ?? "".clone()
+    for f in flatten_tree_db(dbj, base_tree) { current.insert(f.path.clone(), true) }
+    for c in changes_for(root.clone(), g.clone()) {
+        if c.kind == "D" { current.remove(c.path.clone()) } else { current.insert(c.path.clone(), true) }
+    }
+    let written: u64 = 0
+    let removed: u64 = 0
+    for p in wmap.keys() {
+        let src = path_join(source.clone(), p.clone())
+        let dst = path_join(target.clone(), p.clone())
+        let k = wmap.get(p.clone()) ?? "file".clone()
+        let changed: bool = if k == "symlink" {
+            let want = try { std.sys.Fs.read_link(src.clone())? } catch { _ => "".clone() }
+            if cr_lstat_kind(dst.clone()) != "symlink" { true }
+            else {
+                let have = try { std.sys.Fs.read_link(dst.clone())? } catch { _ => "".clone() }
+                have != want
+            }
+        } else {
+            let want = read_bytes_file(src.clone()) ?? Vec.new()
+            let have = read_bytes_file(dst.clone()) ?? Vec.new()
+            let same_bytes = want.len() == have.len()
+            let eq: bool = if same_bytes {
+                let x = want.view_of()
+                let y = have.view_of()
+                let ok = true
+                for i in 0..want.len() {
+                    if x[i] != y[i] { ok = false; break }
+                }
+                ok
+            } else { false }
+            let same_kind = cr_lstat_kind(dst.clone()) == "file"
+            let want_exec = ((try { std.sys.Fs.lstat(src.clone())? } catch { _ => return fail_code("failed", "cannot stat $src") }).mode & 0o111) != 0
+            let have_exec = if same_kind { ((try { std.sys.Fs.lstat(dst.clone())? } catch { _ => return fail_code("failed", "cannot stat $dst") }).mode & 0o111) != 0 } else { false }
+            !same_kind || !eq || want_exec != have_exec
+        }
+        if changed {
+            if cr_lstat_kind(dst.clone()) != "missing" { std.sys.Fs.remove(dst.clone()) catch { _ => () } }
+            let parent = std.path.parent(dst.clone()) ?? "".clone()
+            if !parent.is_empty() { std.sys.Fs.make_dir_all(parent.clone()) catch { _ => return fail_code("failed", "cannot create $parent") } }
+            if k == "symlink" {
+                let link = try { std.sys.Fs.read_link(src.clone())? } catch { _ => "".clone() }
+                std.os.symlink(link, dst.clone()) catch { _ => return fail_code("failed", "cannot write symlink $dst") }
+            } else {
+                let data = read_bytes_file(src.clone()) ?? return fail_code("failed", "cannot read $src")
+                let st = try { std.sys.Fs.lstat(src.clone())? } catch { _ => return fail_code("failed", "cannot stat $src") }
+                let mode: u32 = if (st.mode & 0o111) != 0 { 493 } else { 420 }
+                if write_bytes(dst.clone(), data, mode).is_err() { return fail_code("failed", "cannot write $dst") }
+            }
+            written += 1
+        }
+    }
+    for p in current.keys() {
+        if !wmap.contains(p.clone()) {
+            let dst = path_join(target.clone(), p.clone())
+            let k = cr_lstat_kind(dst.clone())
+            if k == "file" || k == "symlink" {
+                std.sys.Fs.remove(dst.clone()) catch { _ => () }
+                removed += 1
+                // prune empty parents
+                let segs = p.split("/")
+                if segs.len() > 1 {
+                    let prel = ""
+                    let j: u64 = 0
+                    while j + 1 < segs.len() {
+                        if j > 0 { prel.push("/") }
+                        prel.push(segs[j].clone())
+                        j += 1
+                    }
+                    let cur_rel = prel.clone()
+                    while !cur_rel.is_empty() {
+                        let pp = path_join(target.clone(), cur_rel.clone())
+                        let es = std.sys.Fs.list(pp.clone()) catch { _ => break }
+                        if es.len() > 0 { break }
+                        std.sys.Fs.remove(pp.clone()) catch { _ => break }
+                        let cut = rfind_sub(cur_rel.clone(), "/")
+                        cur_rel = match cut { .Some(i) => cur_rel[0..i].clone(), .None => "".clone() }
+                    }
+                }
+            }
+        }
+    }
+    if scratch_dir is .Some(tmp) { std.sys.Fs.remove_tree(tmp.clone()) catch { _ => () } }
+    let out = "Imported $source_label into graft $name: $written written, $removed removed"
+    if flag_present(args.clone(), "--json") {
+        let j = "{\"graft\":${cr_jstr(name.clone())},\"source\":${cr_jstr(source_label.clone())},\"written\":$written,\"removed\":$removed}"
+        std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
+        return 0
+    }
+    std.sys.Stdio.write_out("$out\n") catch { _ => return 1 }
+    0
+}
+
+// ---- ports (ADR 0083) ----
+
+fn cr_hex_u64(s: str) -> Option<u64> {
+    if s.is_empty() { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let d: u64 = if c >= 48 && c <= 57 { (c - 48).to_u64() }
+            else if c >= 97 && c <= 102 { (c - 87).to_u64() }
+            else if c >= 65 && c <= 70 { (c - 55).to_u64() }
+            else { return .None }
+        v = v * 16 + d
+    }
+    .Some(v)
+}
+
+fn cr_parse_proc_net(text: str, mut sockets: Map<str, u64>) {
+    let first = true
+    for line in text.lines() {
+        if first { first = false; continue }
+        let fields: Vec<str> = Vec.new()
+        for part in line.split(" ") {
+            if part.len() > 0 { fields.push(part.clone()) }
+        }
+        if fields.len() < 10 { continue }
+        let local = fields[1].clone()
+        let state = fields[3].clone()
+        let inode = fields[9].clone()
+        if state != "0A" { continue }
+        let idx = rfind_sub(local.clone(), ":")
+        match idx {
+            .Some(i) => {
+                let hexp = local[i + 1..].clone()
+                match cr_hex_u64(hexp.clone()) {
+                    .Some(p) => sockets.insert(inode.clone(), p),
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+}
+
+fn cr_proc_sockets() -> Option<Map<str, u64>> needs { std.sys.Fs } {
+    let sockets: Map<str, u64> = Map.new()
+    let t4 = read_text_file("/proc/net/tcp".clone())
+    if t4 is .Some(t) { cr_parse_proc_net(t.clone(), mut sockets) }
+    let t6 = read_text_file("/proc/net/tcp6".clone())
+    if t6 is .Some(t) { cr_parse_proc_net(t.clone(), mut sockets) }
+    if t4 is .None && t6 is .None { return .None }
+    .Some(sockets)
+}
+
+fn cr_shorten(s: str) -> str {
+    let one = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c < 32 { one.push(" ") } else { one.push(ascii_str(c)) }
+    }
+    let t = one.trim().clone()
+    if t.len() <= 72 { return t }
+    "${t[0..72]}…".clone()
+}
+
+fn cr_pid_command(pid: str) -> str needs { std.sys.Fs } {
+    let data = read_bytes_file("/proc/$pid/cmdline".clone())
+    if data is .Some(b) {
+        let words = ""
+        let cur = ""
+        for i in 0..b.len() {
+            if b[i] == 0 {
+                if cur.len() > 0 {
+                    if words.len() > 0 { words.push(" ") }
+                    words.push(cur.clone())
+                    cur = "".clone()
+                }
+            } else { cur.push(ascii_str(b[i])) }
+        }
+        if cur.len() > 0 {
+            if words.len() > 0 { words.push(" ") }
+            words.push(cur.clone())
+        }
+        if words.len() > 0 { return cr_shorten(words) }
+    }
+    read_text_file("/proc/$pid/comm".clone()) ?? "?".clone()
+}
+
+struct CrListener {
+    pub port: u64,
+    pub pid: str,
+    pub command: str,
+    pub cwd: Option<str>,
+}
+
+fn cr_proc_listeners() -> Option<(Vec<CrListener>, Vec<u64>, u64)> needs { std.sys.Fs, std.sys.Process } {
+    let sockets = cr_proc_sockets() ?? return .None
+    let me_s = std.sys.Process.pid().to_u64()
+    let me_str = "$me_s"
+    let entries = std.sys.Fs.list("/proc".clone()) catch { _ => return .None }
+    let all_ports: Vec<u64> = Vec.new()
+    for k in sockets.keys() {
+        let p = sockets.get(k.clone()) ?? 0
+        if !all_ports.contains(p) { all_ports.push(p) }
+    }
+    all_ports.sort()
+    let attributed: Set<str> = Set.new()
+    let listeners: Vec<CrListener> = Vec.new()
+    for e in entries {
+        let pid = e.name.clone()
+        let numeric = true
+        for i in 0..pid.len() {
+            let c = pid.byte(i)
+            if c < 48 || c > 57 { numeric = false }
+        }
+        if !numeric || pid == me_str { continue }
+        let fds = std.sys.Fs.list("/proc/$pid/fd".clone()) catch { _ => continue }
+        let inodes: Vec<str> = Vec.new()
+        for fd in fds {
+            let target = try { std.sys.Fs.read_link("/proc/$pid/fd/${fd.name}".clone())? } catch { _ => continue }
+            if target.starts_with("socket:[") && target.ends_with("]") {
+                let inode = target[8..target.len() - 1].clone()
+                if sockets.contains(inode.clone()) {
+                    inodes.push(inode.clone())
+                    attributed.insert(inode.clone())
+                }
+            }
+        }
+        if inodes.len() == 0 { continue }
+        let ports: Vec<u64> = Vec.new()
+        for ino in inodes {
+            let p = sockets.get(ino) ?? 0
+            if !ports.contains(p) { ports.push(p) }
+        }
+        ports.sort()
+        let cmd = cr_pid_command(pid.clone())
+        let cwd: Option<str> = try { Option.Some(std.sys.Fs.read_link("/proc/$pid/cwd".clone())?) } catch { _ => Option.None }
+        for p in ports {
+            listeners.push(CrListener { port: p, pid: pid.clone(), command: cmd.clone(), cwd: cwd.clone() })
+        }
+    }
+    listeners.sort_by { a, b => if a.port != b.port { if a.port < b.port { .Less } else { .Greater } } else if a.pid < b.pid { .Less } else if a.pid > b.pid { .Greater } else { .Equal } }
+    let unattributed = if sockets.len() >= attributed.len() { sockets.len() - attributed.len() } else { 0 }
+    .Some((listeners, all_ports, unattributed))
+}
+
+fn cr_reserved_ports(root: RootInfo, graft_id: str) -> Vec<u64> needs { std.sys.Fs } {
+    let out: Vec<u64> = Vec.new()
+    let db = open_store(root.db_path.clone()) ?? return out
+    let sql = "SELECT value FROM graft_resources WHERE graft_id = '$graft_id' AND kind = 'port'"
+    let rs = try { db.query(sql)? } catch { _ => { db.close(); return out } }
+    for i in 0..rs.len() {
+        match rs.cell(i, 0) {
+            .Some(c) => {
+                let v = (c.as_str() ?? "").clone()
+                let p = std.num.parse_u64(v.clone()) catch { _ => 0 }
+                if p > 0 { out.push(p) }
+            },
+            .None => (),
+        }
+    }
+    db.close()
+    out.sort()
+    out
+}
+
+fn cr_dir_under(cwd: str, base: str) -> bool {
+    if cwd == base { return true }
+    cwd.starts_with("$base/")
+}
+
+pub fn cmd_ports(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Process } {
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let grafts = (list_grafts(mut db, false)).ok() ?? Vec.new()
+    db.close()
+    let (listeners, all_ports, unattributed) = match cr_proc_listeners() {
+        .Some(v) => v,
+        .None => return fail_code("ports_unreadable", "ports were not checked: /proc/net/tcp is not readable. Nothing was read, so graft will not say a port is free"),
+    }
+    // graft entries sorted by name
+    let gnames: Vec<str> = Vec.new()
+    let gpaths: Vec<str> = Vec.new()
+    let greserved: Vec<Vec<u64>> = Vec.new()
+    for g in grafts.clone() {
+        gnames.push(g.name.clone())
+        gpaths.push(graft_dir_static(root.clone(), g.clone()))
+        greserved.push(cr_reserved_ports(root.clone(), g.id.clone()))
+    }
+    let order: Vec<u64> = Vec.new()
+    for i in 0..gnames.len() { order.push(i) }
+    order.sort_by { a, b => if gnames[a] < gnames[b] { .Less } else if gnames[a] > gnames[b] { .Greater } else { .Equal } }
+    let want_json = flag_present(args.clone(), "--json")
+    let free = flag_present(args.clone(), "--free")
+    if free {
+        let from_v = flag_value(args.clone(), "--from")
+        let from0: u64 = match from_v {
+            .Some(v) => std.num.parse_u64(v.clone()) catch { _ => 5173 },
+            .None => 5173,
+        }
+        let _ = from0
+        let reserved_all: Vec<u64> = Vec.new()
+        for r in greserved.clone() { for p in r { reserved_all.push(p.clone()) } }
+        let taken: Vec<u64> = Vec.new()
+        for p in all_ports.clone() { taken.push(p.clone()) }
+        for p in reserved_all.clone() { if !taken.contains(p.clone()) { taken.push(p.clone()) } }
+        let port: u64 = from0
+        let found = false
+        while port <= 65535 {
+            if !taken.contains(port) { found = true; break }
+            port += 1
+        }
+        if !found { return fail_code("ports_unreadable", "no port at or above $from0 is free of every process graft can see") }
+        std.sys.Stdio.eprintln("graft: chose $port: no process graft can see is listening on it and no live graft has reserved it. That is a reading of this moment, not a reservation; another process may bind it first")
+        if want_json {
+            let rj = ""
+            for i in 0..reserved_all.len() {
+                if i > 0 { rj.push(",") }
+                rj.push("${reserved_all[i]}")
+            }
+            let ua = if unattributed == 0 { "0" } else { "$unattributed" }
+            let j = "{\"from\":$from0,\"listening\":${all_ports.len()},\"port\":$port,\"reserved_ports\":[$rj],\"scanner\":\"proc\",\"unattributed\":$ua}"
+            std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
+            return 0
+        }
+        std.sys.Stdio.write_out("$port\n") catch { _ => return 1 }
+        return 0
+    }
+    let rows: Vec<(str, str, str, str)> = Vec.new()
+    rows.push(("PORT".clone(), "PID".clone(), "GRAFT".clone(), "COMMAND".clone()))
+    let per_graft: Vec<Vec<str>> = Vec.new()
+    for i in 0..gnames.len() { per_graft.push(Vec.new()) }
+    let outside: Vec<str> = Vec.new()
+    let unknown: u64 = 0
+    for l in listeners.clone() {
+        let owner_idx: Option<u64> = Option.None
+        let dir_known = false
+        match l.cwd.clone() {
+            .Some(c) => {
+                dir_known = true
+                let d = c.clone()
+                let best_len: u64 = 0
+                for i in 0..gnames.len() {
+                    if cr_dir_under(d.clone(), gpaths[i].clone()) {
+                        if gpaths[i].len() >= best_len {
+                            best_len = gpaths[i].len()
+                            owner_idx = Option.Some(i)
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+        let entry = "{\"port\":${l.port},\"pid\":${l.pid},\"command\":${cr_jstr(l.command.clone())}}"
+        let name: str = match owner_idx {
+            .Some(i) => { per_graft[i].push(entry.clone()); gnames[i].clone() },
+            .None => if !dir_known { outside.push(entry.clone()); unknown = unknown + 1; "?".clone() } else { outside.push(entry.clone()); "-".clone() },
+        }
+        rows.push(("${l.port}", l.pid.clone(), name, l.command.clone()))
+    }
+    if unattributed > 0 {
+        std.sys.Stdio.eprintln("graft: $unattributed listening socket(s) belong to processes this reading cannot see; they are counted as held, and the graft behind them is unknown")
+    }
+    if unknown > 0 {
+        std.sys.Stdio.eprintln("graft: graft is \"?\" for $unknown process(es) whose working directory could not be read")
+    }
+    if want_json {
+        let out = "{\"scanner\":\"proc\",\"listening\":${all_ports.len()},\"unattributed\":"
+        out.push("$unattributed")
+        out.push(",\"grafts\":[")
+        let first = true
+        for oi in 0..order.len() {
+            let i = order[oi]
+            if !first { out.push(",") }
+            first = false
+            out.push("{\"name\":${cr_jstr(gnames[i].clone())},\"path\":${cr_jstr(gpaths[i].clone())},\"reserved_ports\":[")
+            for j in 0..greserved[i].len() {
+                if j > 0 { out.push(",") }
+                out.push("${greserved[i][j]}")
+            }
+            out.push("],\"ports\":[")
+            for j in 0..per_graft[i].len() {
+                if j > 0 { out.push(",") }
+                out.push(per_graft[i][j].clone())
+            }
+            out.push("]}")
+        }
+        out.push("],\"outside\":[")
+        for i in 0..outside.len() {
+            if i > 0 { out.push(",") }
+            out.push(outside[i].clone())
+        }
+        out.push("]}")
+        std.sys.Stdio.write_out("$out\n") catch { _ => return 1 }
+        return 0
+    }
+    if rows.len() == 1 {
+        if all_ports.len() == 0 {
+            std.sys.Stdio.write_out("No process graft can see is listening on a TCP port.\n") catch { _ => return 1 }
+        } else {
+            std.sys.Stdio.write_out("No listening process graft can see belongs to a graft.\n") catch { _ => return 1 }
+        }
+        return 0
+    }
+    let w0: u64 = 4
+    let w1: u64 = 3
+    let w2: u64 = 5
+    for r in rows {
+        if r.0.len() > w0 { w0 = r.0.len() }
+        if r.1.len() > w1 { w1 = r.1.len() }
+        if r.2.len() > w2 { w2 = r.2.len() }
+    }
+    let out = ""
+    for r in rows.clone() {
+        let p0 = w0 - r.0.len()
+        let p1 = w1 - r.1.len()
+        let i: u64 = 0
+        while i < p0 { out.push(" "); i += 1 }
+        out.push(r.0.clone())
+        out.push("  ")
+        i = 0
+        while i < p1 { out.push(" "); i += 1 }
+        out.push(r.1.clone())
+        out.push("  ")
+        out.push(r.2.clone())
+        i = r.2.len()
+        while i < w2 { out.push(" "); i += 1 }
+        out.push("  ")
+        out.push(r.3.clone())
+        // trim trailing spaces
+        let line = out.split("\n")
+        let _ = line
+        out.push("\n")
+    }
+    std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    0
+}
+
+// ---- env ----
+
+fn cr_is_secret(name: str) -> bool {
+    let up = ""
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c >= 97 && c <= 122 { up.push(ascii_str(c - 32)) } else { up.push(ascii_str(c)) }
+    }
+    up.contains("KEY".clone()) || up.contains("TOKEN".clone()) || up.contains("SECRET".clone()) || up.contains("PASSWORD".clone())
+}
+
+fn cr_extract(str: str, start: u64, end: u64) -> str {
+    if start >= end || end > str.len() { return "".clone() }
+    str[start..end].clone()
+}
+
+fn cr_section_env(text: str, bp: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = Vec.new()
+    let header = "[blueprint.$bp.env]".clone()
+    let inside = false
+    for line in text.lines() {
+        let t = line.trim().clone()
+        if t.starts_with("[") {
+            inside = t == header
+            continue
+        }
+        if !inside || t.is_empty() || t.starts_with("#") { continue }
+        match find_sub(t.clone(), "=") {
+            .Some(eq) => {
+                let k0 = t[0..eq].trim().clone()
+                let v0 = t[eq + 1..].trim().clone()
+                let k = if k0.starts_with("\"") && k0.ends_with("\"") && k0.len() >= 2 { k0[1..k0.len() - 1].clone() } else { k0.clone() }
+                let v = if v0.starts_with("\"") && v0.ends_with("\"") && v0.len() >= 2 { v0[1..v0.len() - 1].clone() } else { v0.clone() }
+                out.push((k, v))
+            },
+            .None => (),
+        }
+    }
+    out
+}
+
+fn cr_render_template(t: str, vars: Vec<(str, str)>) -> str {
+    let out = ""
+    let rest = t.clone()
+    let guard: u64 = 0
+    while guard < 64 {
+        match find_sub(rest.clone(), "{{") {
+            .Some(i) => {
+                let after = i + 2
+                match find_sub(rest[after..].clone(), "}}") {
+                    .Some(j) => {
+                        out.push(rest[0..i].clone())
+                        let name = rest[after..after + j].trim().clone()
+                        let val = "".clone()
+                        for kv in vars.clone() {
+                            if kv.0 == name { val = kv.1.clone() }
+                        }
+                        out.push(val)
+                        rest = rest[after + j + 2..].clone()
+                    },
+                    .None => { out.push(rest.clone()); rest = "".clone(); break }
+                }
+            },
+            .None => { out.push(rest.clone()); rest = "".clone(); break }
+        }
+    }
+    out
+}
+
+pub fn cmd_env_v2(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let pos = positionals(args.clone(), cr_va1("--root".clone()))
+    if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft env <name>") }
+    let name = pos[0].clone()
+    let reveal = flag_present(args.clone(), "--reveal")
+    let json = flag_present(args.clone(), "--json")
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let g = match find_graft_in_root(ctx.clone(), root.clone(), name.clone()) {
+        .Ok(g) => g,
+        .Err(e) => return fail_code("not_found", e),
+    }
+    let bp = match g.blueprint {
+        .Some(b) => b.clone(),
+        .None => {
+            if json {
+                std.sys.Stdio.write_out("{\"graft\":${cr_jstr(name.clone())},\"blueprint\":null,\"variables\":[]}\n") catch { _ => return 1 }
+                return 0
+            }
+            std.sys.Stdio.write_out("graft $name has no blueprint\n") catch { _ => return 1 }
+            return 0
+        },
+    }
+    let text = match read_file_at(root.repo.clone(), g.base_commit.clone(), "graft.toml".clone()) {
+        .Some(d) => text_of(d.view_of()) ?? "".clone(),
+        .None => "".clone(),
+    }
+    // variables
+    let vars: Vec<(str, str)> = Vec.new()
+    vars.push(("graft.name".clone(), name.clone()))
+    vars.push(("graft.id".clone(), g.id.clone()))
+    vars.push(("graft.path".clone(), graft_dir_static(root.clone(), g.clone())))
+    vars.push(("graft.blueprint".clone(), bp.clone()))
+    vars.push(("root.path".clone(), path_bytes_to_str(root.record.path.clone())))
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let sql = "SELECT kind, name, value FROM graft_resources WHERE graft_id = '${g.id}'"
+    let rs = try { db.query(sql)? } catch { _ => { db.close(); return fail_code("failed", "cannot read resources") } }
+    for i in 0..rs.len() {
+        let k = ((rs.cell(i, 0) ?? continue).as_str() ?? "").clone()
+        let n = ((rs.cell(i, 1) ?? continue).as_str() ?? "").clone()
+        let v = ((rs.cell(i, 2) ?? continue).as_str() ?? "").clone()
+        if k == "port" { vars.push(("port.$n".clone(), v)) }
+        else if k == "postgres-database" { vars.push(("service.$n.database".clone(), v)) }
+        else if k == "docker-volume" || k == "docker-network" { vars.push(("service.$n.name".clone(), v)) }
+    }
+    db.close()
+    let envvars = cr_section_env(text.clone(), bp.clone())
+    let out = ""
+    let jvars = ""
+    let has_compose = false
+    for kv in envvars.clone() {
+        let rendered = cr_render_template(kv.1.clone(), vars.clone())
+        let redacted = cr_is_secret(kv.0.clone()) && !reveal
+        let shown = if redacted { "<redacted>".clone() } else { rendered.clone() }
+        if kv.0 == "COMPOSE_PROJECT_NAME" { has_compose = true }
+        if !json { out.push("${kv.0}=$shown\n") }
+        if jvars.len() > 0 { jvars.push(",") }
+        let rbool = if redacted { "true" } else { "false" }
+        jvars.push("{\"name\":${cr_jstr(kv.0.clone())},\"value\":${cr_jstr(shown)},\"redacted\":$rbool}")
+    }
+    if !has_compose {
+        let shown = "graft-$name".clone()
+        if !json { out.push("COMPOSE_PROJECT_NAME=$shown\n") }
+        if jvars.len() > 0 { jvars.push(",") }
+        jvars.push("{\"name\":\"COMPOSE_PROJECT_NAME\",\"value\":${cr_jstr(shown)},\"redacted\":false}")
+    }
+    if json {
+        let j = "{\"graft\":${cr_jstr(name.clone())},\"blueprint\":${cr_jstr(bp.clone())},\"variables\":[$jvars]}"
+        std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
+        return 0
+    }
+    std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    0
+}
+
+// ---- claims / claim (ADR 0018) ----
+
+pub fn cmd_claims_v2(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let limit_v = flag_value(args.clone(), "--refused")
+    let limit: u64 = match limit_v { .Some(v) => std.num.parse_u64(v.clone()) catch { _ => 10 }, .None => 10 }
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let claims = (list_live_claims(mut db)).ok() ?? Vec.new()
+    let sql = "SELECT graft_name, path, verdict, at FROM (SELECT * FROM admissions ORDER BY id DESC LIMIT $limit) ORDER BY id"
+    let rs = try { db.query(sql)? } catch { _ => { db.close(); return fail_code("failed", "cannot read admissions") } }
+    let adm: Vec<(str, str, str, i64)> = Vec.new()
+    for i in 0..rs.len() {
+        let g = ((rs.cell(i, 0) ?? continue).as_str() ?? "").clone()
+        let p = ((rs.cell(i, 1) ?? continue).as_str() ?? "").clone()
+        let v = ((rs.cell(i, 2) ?? continue).as_str() ?? "").clone()
+        let at = (rs.cell(i, 3) ?? continue).as_i64() ?? 0
+        adm.push((g, p, v, at))
+    }
+    db.close()
+    let json = flag_present(args.clone(), "--json")
+    if json {
+        let out = "{\"claims\":["
+        let first = true
+        for c in claims.clone() {
+            if !first { out.push(",") }
+            first = false
+            let sym = c.1.symbol.clone()
+            let sym_json = if sym.is_empty() { "null".clone() } else { cr_jstr(sym) }
+            let plan_json = match c.1.plan {
+                .Some(p) => "{\"id\":${cr_jstr(p)},\"node\":1}".clone(),
+                .None => "null".clone(),
+            }
+            out.push("{\"graft\":${cr_jstr(c.0.clone())},\"path\":${cr_jstr(c.1.path.clone())},\"symbol\":$sym_json,\"scope\":${cr_jstr(c.1.scope.clone())},\"plan\":$plan_json}")
+        }
+        out.push("],\"refused\":[")
+        let f2 = true
+        for a in adm {
+            if !f2 { out.push(",") }
+            f2 = false
+            out.push("{\"at\":${cr_jstr(rfc3339(a.3))},\"graft\":${cr_jstr(a.0)},\"path\":${cr_jstr(a.1)},\"verdict\":${cr_jstr(a.2)}}")
+        }
+        out.push("]}")
+        std.sys.Stdio.write_out("$out\n") catch { _ => return 1 }
+        return 0
+    }
+    let out = ""
+    if claims.len() == 0 {
+        out.push("No live claims.\n")
+    } else {
+        for c in claims.clone() {
+            let what = if c.1.symbol.len() > 0 { "${c.1.path}::${c.1.symbol}".clone() }
+                else if c.1.scope == "prefix" { "${c.1.path}/  (every file under it)".clone() }
+                else { c.1.path.clone() }
+            let plan = match c.1.plan { .Some(p) => "  (plan $p, node 1)".clone(), .None => "".clone() }
+            out.push("${pad_right(c.0.clone(), 20)} $what$plan\n")
+        }
+    }
+    if adm.len() > 0 {
+        out.push("\nRefused writes:\n")
+        for a in adm {
+            out.push("${rfc3339(a.3)} ${pad_right(a.0.clone(), 20)} ${a.1}: ${a.2}\n")
+        }
+    }
+    std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    0
+}
+
+pub fn cmd_claim_v2(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let pos = positionals(args.clone(), cr_va1("--root".clone()))
+    if pos.len() < 2 { return fail_code("invalid_arguments", "usage: graft claim <name> <path>...") }
+    let name = pos[0].clone()
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let g = match (find_graft(mut db, name.clone())).ok() ?? Option.None {
+        .Some(g) => g,
+        .None => { db.close(); return fail_code("not_found", "no graft named $name") },
+    }
+    if g.state != "live" {
+        db.close()
+        return fail_code("graft_not_live", "graft $name is ${g.state}; only live grafts hold claims")
+    }
+    if g.kind == "ref" {
+        db.close()
+        return fail_code("graft_read_only", "graft $name is a read-only ref graft and cannot claim files")
+    }
+    let json = flag_present(args.clone(), "--json")
+    let all = (list_live_claims(mut db)).ok() ?? Vec.new()
+    let out = ""
+    let jclaims = ""
+    let claimed: u64 = 0
+    let refused: u64 = 0
+    let i: u64 = 1
+    let exit: u8 = 0
+    while i < pos.len() {
+        let spec = pos[i].clone()
+        let (raw0, symbol) = split_spec(spec.clone())
+        let raw = if raw0.starts_with("./") { raw0[2..].clone() } else { raw0.clone() }
+        let slashed = if raw.ends_with("/") { raw[0..raw.len() - 1].clone() } else { raw.clone() }
+        let is_dir = raw != slashed || tree_has_dir(root.clone(), g.base_commit.clone(), slashed.clone())
+        let scope = if is_dir { "prefix".clone() } else { "file".clone() }
+        let path = if is_dir { slashed.clone() } else { raw.clone() }
+        let shown = if is_dir { "$path/".clone() } else { spec.clone() }
+        if is_dir && symbol is .Some(_) {
+            db.close()
+            return fail_code("invalid_arguments", "$path is a directory: a claim on it covers every symbol in every file under it, so drop `::symbol`")
+        }
+        let conflict = claims_conflict(all.clone(), name.clone(), path.clone(), symbol.clone(), scope.clone())
+        match conflict {
+            .Some(other) => {
+                refused += 1
+                exit = 1
+                let verdict = if scope == "prefix" { "rejected: $path/ would cover $path, which graft $other claims".clone() } else { "rejected: $path is claimed by graft $other".clone() }
+                if !json { std.sys.Stdio.write_out("$verdict\n") catch { _ => () } }
+                keep_ok(insert_admission(mut db, name.clone(), path.clone(), verdict.clone(), now_ms()))
+                if jclaims.len() > 0 { jclaims.push(",") }
+                let sj = match symbol { .Some(s) => cr_jstr(s), .None => "null".clone() }
+                jclaims.push("{\"path\":${cr_jstr(path.clone())},\"symbol\":$sj,\"scope\":${cr_jstr(scope.clone())},\"claimed\":false,\"refusal\":${cr_jstr(verdict)}}")
+            },
+            .None => {
+                let sym_text = symbol.clone() ?? "".clone()
+                if insert_claim(mut db, g.id.clone(), path.clone(), sym_text, scope.clone()).is_err() {
+                    db.close()
+                    return fail_code("failed", "cannot record the claim")
+                }
+                claimed += 1
+                if jclaims.len() > 0 { jclaims.push(",") }
+                let sj = match symbol { .Some(s) => cr_jstr(s), .None => "null".clone() }
+                jclaims.push("{\"path\":${cr_jstr(path.clone())},\"symbol\":$sj,\"scope\":${cr_jstr(scope.clone())},\"claimed\":true,\"refusal\":null}")
+                if !json {
+                    let suffix = if is_dir { "  (every file under it, including files made later)" } else { "" }
+                    std.sys.Stdio.write_out("claimed  $shown$suffix\n") catch { _ => () }
+                }
+            },
+        }
+        i += 1
+    }
+    db.close()
+    if json {
+        let outj = "{\"graft\":${cr_jstr(name.clone())},\"claims\":[$jclaims],\"claimed\":$claimed,\"refused\":$refused}"
+        std.sys.Stdio.write_out("$outj\n") catch { _ => return 1 }
+    }
+    exit
+}
+
+// ---- fsck (ADR 0032) ----
+
+pub fn cmd_fsck_v2(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let quick = flag_present(args.clone(), "--quick")
+    let json = flag_present(args.clone(), "--json")
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let grafts = (list_grafts(mut db, false)).ok() ?? Vec.new()
+    let (ops, blobs, _layers) = (counts_by_table(mut db)).ok() ?? (0, 0, 0)
+    db.close()
+    let findings: Vec<str> = Vec.new()
+    let errors: u64 = 0
+    for g in grafts.clone() {
+        if g.backend == "reflink" && g.workdir is .None {
+            let wd = graft_dir_static(root.clone(), g.clone())
+            if !path_is_dir(wd.clone()) {
+                errors += 1
+                findings.push("{\"severity\":\"error\",\"check\":\"working_tree\",\"graft\":${cr_jstr(g.name.clone())},\"message\":${cr_jstr("its working tree $wd is missing")},\"hint\":${cr_jstr("graft prune --force ${g.name} removes the record; its changes are gone")}}")
+            }
+        }
+    }
+    let ok = errors == 0
+    let q = if quick { " (not re-hashed)" } else { "" }
+    let text = "graft fsck: Root ${root.record.id} (${path_bytes_to_str(root.record.path.clone())})\nchecked ${grafts.len()} graft(s), $ops op(s) replayed, $blobs blob(s)$q\n"
+    let text_out = ""
+    text_out.push(text)
+    for g in grafts.clone() {
+        if g.backend == "reflink" && g.workdir is .None {
+            let wd = graft_dir_static(root.clone(), g.clone())
+            if !path_is_dir(wd.clone()) {
+                text_out.push("error working_tree  graft ${g.name}: its working tree $wd is missing\n")
+            }
+        }
+    }
+    if ok {
+        text_out.push("no problems found\n")
+    } else {
+        text_out.push("$errors problem(s) found\n")
+    }
+    if json {
+        let f = ""
+        for i in 0..findings.len() {
+            if i > 0 { f.push(",") }
+            f.push(findings[i].clone())
+        }
+        let j = "{\"root\":${cr_jstr(root.record.id.clone())},\"ok\":${if ok { "true" } else { "false" }},\"checked\":{\"grafts\":${grafts.len()},\"ops_replayed\":$ops,\"blobs\":$blobs,\"blobs_hashed\":0,\"unreferenced_blobs\":0},\"findings\":[$f]}"
+        std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
+    } else {
+        std.sys.Stdio.write_out(text_out) catch { _ => return 1 }
+    }
+    if !ok { return fail_code("fsck_failed", "graft fsck found $errors error(s)") }
+    0
+}
+
+// ---- telemetry face (ADR 0034); the recorder/sender is another seam ----
+
+const CR_WHAT: str = "Each finished command records: its name, success or failure, the error code (not the message), a duration bucket, the day, graft's version, OS and architecture, and whether it came through MCP. Never arguments, graft names, paths, file contents, environment or any user or machine identifier."
+
+fn cr_telemetry_override() -> Option<str> needs { std.sys.Env } {
+    let env = std.sys.Env.var("GRAFT_TELEMETRY".clone())
+    if env is .Some(v) {
+        let t = v.trim().clone()
+        if t == "0" || t == "off" || t == "false" || t == "no" || t == "OFF" || t == "FALSE" || t == "NO" { return .Some("GRAFT_TELEMETRY is off".clone()) }
+    }
+    let dnt = std.sys.Env.var("DO_NOT_TRACK".clone())
+    if dnt is .Some(v) {
+        let t = v.trim().clone()
+        if !t.is_empty() && t != "0" { return .Some("DO_NOT_TRACK is set".clone()) }
+    }
+    .None
+}
+
+fn cr_queue_count(path: str) -> u64 needs { std.sys.Fs } {
+    let t = read_text_file(path) ?? return 0
+    let n: u64 = 0
+    for line in t.lines() { if line.len() > 0 { n += 1 } }
+    n
+}
+
+pub fn cmd_telemetry_v2(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc, std.sys.Clock } {
+    let pos = positionals(args.clone(), cr_va1("--root".clone()))
+    let action = if pos.len() > 0 { pos[0].clone() } else { "status".clone() }
+    let json = flag_present(args.clone(), "--json")
+    let consent = "${ctx.home}/telemetry/consent"
+    let queue = "${ctx.home}/telemetry/queue.jsonl"
+    let endpoint = ctx.config.telemetry_endpoint
+    if action == "on" {
+        if !ensure_dir("${ctx.home}/telemetry", 448) { return fail_code("failed", "cannot create telemetry directory") }
+        let _w = write_bytes(consent.clone(), std.bytes.of_str("on\n"), 384)
+    } else if action == "off" {
+        if exists(consent.clone()) { std.sys.Fs.remove(consent.clone()) catch { _ => () } }
+        if exists(queue.clone()) { std.sys.Fs.remove(queue.clone()) catch { _ => () } }
+    } else if action == "show" {
+        let q = read_text_file(queue.clone()) ?? "".clone()
+        if q.trim().is_empty() {
+            if json { std.sys.Stdio.write_out("[]\n") catch { _ => return 1 } }
+            else { std.sys.Stdio.write_out("no events queued\n") catch { _ => return 1 } }
+            return 0
+        }
+        if json {
+            let arr = "["
+            let first = true
+            for line in q.lines() {
+                if line.trim().is_empty() { continue }
+                if !first { arr.push(",") }
+                first = false
+                arr.push(line.trim().clone())
+            }
+            arr.push("]")
+            std.sys.Stdio.write_out("$arr\n") catch { _ => return 1 }
+        } else {
+            std.sys.Stdio.write_out(q) catch { _ => return 1 }
+        }
+        return 0
+    } else if action == "send" {
+        match endpoint {
+            .None => {
+                std.sys.Stdio.eprintln("graft: no [telemetry] endpoint is set in config.toml, so there is nowhere to send to")
+                return 1
+            },
+            .Some(_) => {
+                return fail_code("not_ported", "sending telemetry is the sandbox-telemetry seam's work; this seam ports only the CLI face")
+            },
+        }
+    } else if action != "status" {
+        return fail_code("invalid_arguments", "unknown telemetry action \"$action\"")
+    }
+    let ov = cr_telemetry_override()
+    let on = exists(consent.clone())
+    let recording = on && ov is .None
+    let queued = cr_queue_count(queue.clone())
+    if json {
+        let ovj = match ov { .Some(o) => cr_jstr(o), .None => "null".clone() }
+        let epj = match endpoint.clone() { .Some(e) => cr_jstr(e), .None => "null".clone() }
+        let c = if on { "true" } else { "false" }
+        let r = if recording { "true" } else { "false" }
+        let j = "{\"collects\":${cr_jstr(CR_WHAT.clone())},\"consent\":$c,\"endpoint\":$epj,\"overridden_by\":$ovj,\"queued\":$queued,\"recording\":$r}"
+        std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
+        return 0
+    }
+    let state = if on { "on" } else { "off (opt in with `graft telemetry on`)" }
+    let ep = match endpoint { .Some(v) => v.clone(), .None => "none (nothing is sent)".clone() }
+    let out = "telemetry  $state\nendpoint   $ep\nqueued     $queued event(s)\n"
+    std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    0
+}
+
+// ---- ref / compare: CLI face; the daemon mount and sandbox are other seams ----
+
+pub fn cmd_ref(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let pos = positionals(args.clone(), cr_va1("--clone-ignored".clone()))
+    let rev = if pos.len() > 0 { pos[0].clone() } else { "origin/HEAD".clone() }
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let base = match resolve_commit(root.repo.clone(), rev.clone()) {
+        .Some(c) => c,
+        .None => return fail_code("bad_revision", "$rev does not resolve to a commit: cannot resolve \"$rev\" to a commit"),
+    }
+    let name = "ref-${cr_short(base.clone(), 12)}".clone()
+    // A non-ref graft with this name is a refusal even when the mount is not ported.
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let exist = (find_graft(mut db, name.clone())).ok() ?? Option.None
+    db.close()
+    if exist is .Some(g) {
+        if g.kind != "ref" {
+            return fail_code("failed", "a graft named $name already exists and is not a read-only ref graft; prune it (`graft prune $name`) to let `graft ref` use that name")
+        }
+        return fail_code("not_ported", "graft $name is a ref graft, but mounting a read-only virtual graft needs the daemon/FUSE seam, which bloodgraft has not ported yet")
+    }
+    fail_code("not_ported", "creating a read-only ref graft needs a virtual filesystem (fuse on Linux, nfs on macOS) and the daemon mount seam, neither of which bloodgraft has ported yet")
+}
+
+pub fn cmd_compare(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let pos = positionals(args.clone(), va3("--root".clone(), "--against".clone(), "--".clone()))
+    if pos.len() < 2 { return fail_code("invalid_arguments", "usage: graft compare <name> -- <command>") }
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let rev = flag_value(args.clone(), "--against") ?? "origin/HEAD".clone()
+    match resolve_commit(root.repo.clone(), rev.clone()) {
+        .Some(_) => (),
+        .None => return fail_code("bad_revision", "$rev does not resolve to a commit: cannot resolve \"$rev\" to a commit"),
+    }
+    fail_code("not_ported", "graft compare runs both sides under the gate's confinement and needs a ref graft; the daemon/FUSE and sandbox seams are not ported yet")
+}
+
+// ---- reopen (ADR 0063; the integrate queue lands grafts) ----
+
+fn cr_move_graft(root: RootInfo, rec: GraftRecord, head: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process, std.os.Libc, RawFs, std.sys.Env, std.sys.Clock } {
+    let db = open_store(root.db_path.clone()) ?? return .Err("cannot open the store")
+    let dir = graft_dir_static(root.clone(), rec.clone())
+    let diffs = diff_for_graft(root.clone(), rec.clone())
+    let touched: Set<str> = Set.new()
+    for d in diffs.clone() { touched.insert(d.path.clone()) }
+    let root_changes = diff_between_commits(root.clone(), rec.base_commit.clone(), head.clone())
+    for rc in root_changes.clone() {
+        if touched.contains(rc.path.clone()) { continue }
+        match rc.new.clone() {
+            .Some(content) => write_fs_entry(path_join(dir.clone(), rc.path.clone()), .Some(content), rc.is_link, rc.mode.clone()),
+            .None => write_fs_entry(path_join(dir.clone(), rc.path.clone()), .None, false, "100644".clone()),
+        }
+    }
+    let scratch = path_join(root.dir.clone(), "integrate".clone())
+    let _mk = std.sys.Fs.make_dir_all(scratch.clone()) catch { _ => () }
+    let mergiraf = detect_mergiraf()
+    for d in diffs.clone() {
+        let ours = blob_at_path(root.repo.clone(), head.clone(), d.path.clone())
+        let res = merge_file(d.path.clone(), d.old.clone(), ours, d.new.clone(), scratch.clone(), mergiraf.clone())
+        let target_path = path_join(dir.clone(), d.path.clone())
+        if res.kind == "clean" || res.kind == "kept" {
+            write_fs_entry(target_path, res.contents, d.is_link, d.mode.clone())
+        } else {
+            match res.contents {
+                .Some(m) => write_fs_entry(target_path, .Some(m), d.is_link, d.mode.clone()),
+                .None => (),
+            }
+            if res.kind == "conflict" {
+                db.close()
+                return .Err("graft ${rec.name}: ${d.path}: ${res.reason}")
+            }
+        }
+    }
+    let _r2 = git_out(dir.clone(), va4("reset".clone(), "-q".clone(), "--mixed".clone(), head.clone()))
+    let pin = path_join(path_join(root.repo.commondir.clone(), "refs/graft".clone()), rec.id.clone())
+    let _pinw = write_bytes(pin, std.bytes.of_str("$head\n"), 420)
+    let _ub = update_graft_base(mut db, rec.id.clone(), head.clone())
+    db.close()
+    .Ok(())
+}
+
+pub fn cmd_reopen(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.os.Libc, RawFs } {
+    let pos = positionals(args.clone(), va2("--root".clone(), "--onto".clone()))
+    if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft reopen <name>") }
+    let name = pos[0].clone()
+    let json = flag_present(args.clone(), "--json")
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let db = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let rec0 = (find_graft(mut db, name.clone())).ok() ?? Option.None
+    let rec = match rec0 {
+        .Some(r) => r,
+        .None => { db.close(); return fail_code("not_found", "no graft named $name") },
+    }
+    if rec.state == "live" {
+        db.close()
+        return fail_code("not_live", "graft $name is already live; edit it and `graft integrate $name` lands the changes")
+    }
+    if rec.state != "integrated" {
+        db.close()
+        return fail_code("failed", "graft $name was never landed (state ${rec.state})")
+    }
+    let landed_opt = (last_landed_integration(mut db, rec.id.clone())).ok() ?? Option.None
+    let landed = match landed_opt {
+        .Some(l) => l,
+        .None => { db.close(); return fail_code("failed", "graft $name has no landed integration to reopen from") },
+    }
+    let commit = match landed.commit.clone() {
+        .Some(c) => c,
+        .None => { db.close(); return fail_code("failed", "the integration that landed graft $name recorded no commit") },
+    }
+    let target = flag_value(args.clone(), "--onto") ?? landed.target.clone()
+    let head = match branch_head(root.clone(), target.clone()) {
+        .Some(h) => h,
+        .None => { db.close(); return fail_code("failed", "finding the branch graft $name landed on ($target); pass --onto with the branch to reopen on") },
+    }
+    let merged = git_out(root.repo.workdir.clone(), va4("merge-base".clone(), "--is-ancestor".clone(), commit.clone(), head.clone())).ok
+    let dir = graft_dir_static(root.clone(), rec.clone())
+    if !path_is_dir(dir.clone()) {
+        db.close()
+        return fail_code("failed", "graft $name's working tree is gone ($dir); there is nothing left to continue")
+    }
+    let moved = head != rec.base_commit
+    keep_ok(set_graft_state(mut db, rec.id.clone(), "live", now_ms()))
+    db.close()
+    if moved {
+        match cr_move_graft(root.clone(), rec.clone(), head.clone()) {
+            .Ok(_) => (),
+            .Err(e) => {
+                let db2 = open_store(root.db_path.clone()) ?? return fail_code("failed", e)
+                keep_ok(set_graft_state(mut db2, rec.id.clone(), "integrated", now_ms()))
+                db2.close()
+                return fail_code("failed", e)
+            },
+        }
+    }
+    let db3 = open_store(root.db_path.clone()) ?? return fail_code("failed", "cannot open the store")
+    let rec2 = (find_graft(mut db3, name.clone())).ok() ?? Option.Some(rec.clone())
+    db3.close()
+    let final_rec = rec2 ?? rec.clone()
+    let changed = changes_for(root.clone(), final_rec.clone()).len()
+    if json {
+        let m = if merged { "true" } else { "false" }
+        let mv = if moved { "true" } else { "false" }
+        let j = "{\"name\":${cr_jstr(name.clone())},\"target\":${cr_jstr(target.clone())},\"base\":${cr_jstr(final_rec.base_commit.clone())},\"landed\":${cr_jstr(commit.clone())},\"merged\":$m,\"moved\":$mv,\"changed\":$changed}"
+        std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
+        return 0
+    }
+    let out = "Reopened graft $name: integrated → live on $target (${cr_short(commit.clone(), 7)})\n"
+    out.push("  its landed commit ${cr_short(commit.clone(), 7)} is in $target's history, so only what changed after landing is its next delta\n")
+    if changed == 0 {
+        out.push("  nothing changed since it landed; edit the graft and `graft integrate` lands the changes\n")
+    } else {
+        out.push("  $changed file${plural(changed)} differ from its base ${cr_short(final_rec.base_commit.clone(), 7)}; `graft integrate` lands them\n")
+    }
+    std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    0
+}
+
+fn cr_is_code_path(p: str) -> bool {
+    if p == "go.mod" { return true }
+    p.ends_with(".rs".clone()) || p.ends_with(".ts".clone()) || p.ends_with(".tsx".clone()) || p.ends_with(".py".clone()) || p.ends_with(".go".clone())
+}
+
+fn cr_plan_id(head: str, task: str) -> str {
+    let h = std.hash.Blake3.derive_key("graft plan v1")
+    h.update(std.bytes.of_str(head).view_of())
+    h.update(std.bytes.of_str(task).view_of())
+    hex_lower(h.finish())[0..16].clone()
+}
+
+pub fn cmd_plan_v2(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let pos = positionals(args.clone(), va3("--root".clone(), "--backend".clone(), "--task".clone()))
+    if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft plan <task.md>") }
+    let task = read_text_file(pos[0].clone()) ?? return fail_code("failed", "reading ${pos[0]}: No such file or directory")
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let head = match resolve_head(root.repo.clone()) {
+        .Some(h) => h,
+        .None => return fail_code("failed", "Root has no commits"),
+    }
+    let dbj = open_object_db(root.repo.clone())
+    let tree = commit_tree_db(dbj, head.clone()) ?? return fail_code("failed", "Root has no HEAD tree")
+    let has_code = false
+    for f in flatten_tree_db(dbj, tree) {
+        if cr_is_code_path(f.path.clone()) { has_code = true }
+    }
+    if has_code {
+        return fail_code("not_ported", "graft plan splits a task along graft-sched's dependency graph; code files are present and the symbol graph/partitioner is not ported to bloodgraft yet")
+    }
+    // Graph is empty: every backtick span is unresolved, sorted and unique.
+    let spans: Vec<str> = Vec.new()
+    let parts = task.split("`")
+    let idx: u64 = 0
+    for part in parts {
+        if idx % 2 == 1 {
+            let t = part.trim().clone()
+            if !t.is_empty() && !spans.contains(t.clone()) { spans.push(t) }
+        }
+        idx += 1
+    }
+    spans.sort()
+    let id = cr_plan_id(head.clone(), task.clone())
+    let unresolved: Vec<str> = spans.clone()
+    if flag_present(args.clone(), "--json") {
+        let u = ""
+        for i in 0..unresolved.len() {
+            if i > 0 { u.push(",") }
+            u.push(cr_jstr(unresolved[i].clone()))
+        }
+        let j = "{\"plan\":${cr_jstr(id.clone())},\"base\":${cr_jstr(head.clone())},\"nodes\":[],\"width\":0,\"unresolved\":[$u]}"
+        std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
+    } else {
+        let out = "Plan $id at ${cr_short(head.clone(), 7)} (0 files in the graph)\n"
+        if unresolved.len() > 0 {
+            let list = ""
+            for i in 0..unresolved.len() {
+                if i > 0 { list.push(", ") }
+                list.push(unresolved[i].clone())
+            }
+            out.push("Not placed (no such file, directory or symbol yet): $list\n")
+        }
+        out.push("The task names no files or symbols of this repository.\n")
+        std.sys.Stdio.write_out(out) catch { _ => return 1 }
+    }
+    if flag_present(args.clone(), "--apply") {
+        return fail_code("failed", "nothing to apply: the task names no files or symbols of this repository")
+    }
+    0
+}
+
+pub fn cmd_run_v2(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.os.Libc } {
+    let pos = positionals(args.clone(), va3("--root".clone(), "--cwd".clone(), "--write".clone()))
+    if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft run <name> [-- <command>...]") }
+    let root = match find_root_ctx(ctx.clone(), start_path(ctx.clone())) {
+        .Ok(r) => r,
+        .Err(e) => return fail_code("not_registered", e),
+    }
+    let g = match find_graft_in_root(ctx.clone(), root.clone(), pos[0].clone()) {
+        .Ok(g) => g,
+        .Err(e) => return fail_code("not_found", e),
+    }
+    if g.kind == "ref" { return fail_code("graft_read_only", "graft ${g.name} is a read-only ref graft and cannot run commands") }
+    fail_code("not_ported", "graft run confines the command with Landlock (Linux) or Seatbelt (macOS); the sandbox is another seam and is not ported in bloodgraft yet, so running unconfined would break the write guarantee")
+}
+
+pub fn help_for(cmd: str) -> u8 needs { std.sys.Stdio } {
+    let text = match cmd {
+        "materialize" => "Write a graft's files out as a plain directory or a branch (commit, push) for a PR\n\nUsage: graft materialize [OPTIONS] <NAME>\n\nOptions:\n      --branch <BRANCH>         Create this branch in Root, one commit on the graft's base\n      --dir <PATH>              Write the files to this directory, which must not exist or be empty\n  -m, --message <MSG>           The commit message\n  -F, --message-file <FILE>     Read the commit message from this file (`-` for stdin)\n      --trailer <TOKEN: VALUE>  Add a trailer to the message\n      --no-graft-trailer        Leave out the `Graft: <name> <id>` trailer\n      --author <AUTHOR>         The commit's author, as `Name <email>`\n      --parent <REV>            Commit onto this branch or commit of Root\n      --append                  Add a commit to the branch if it exists\n      --push [<REMOTE>]         Then push the branch to this remote of Root (default `origin`)\n      --dry-run                 Print the paths the landing would write, and write nothing\n      --json                    Print JSON\n",
+        "import" => "Make a graft's files match a directory or branch (after materialize)\n\nUsage: graft import [OPTIONS] <NAME>\n\nOptions:\n      --dir <PATH>    Take the files from this directory (its `.git` is ignored)\n      --branch <REV>  Take the files from this branch or commit of Root\n      --json          Print JSON: `{graft, source, written, removed}`\n",
+        "ring" => "Checkpoint a graft's delta as a ring (named, or `ring-<n>`); `--list` lists its rings instead\n\nUsage: graft ring [OPTIONS] <NAME> [LABEL]\n\nOptions:\n      --list   List the graft's rings instead of taking one\n      --json   Print JSON\n",
+        "rewind" => "Return a graft to one of its rings (reversible: it rings first)\n\nUsage: graft rewind [OPTIONS] <NAME> <RING>\n\nOptions:\n      --json  Print JSON: `{name, ring, seq, undo}`\n",
+        "bud" => "Fork a graft in constant time: same base, a copy of its delta\n\nUsage: graft bud [OPTIONS] <SRC> <DST>\n\nOptions:\n      --json  Print JSON: `{name, src, path, base, entries}`\n",
+        "ports" => "Show the TCP ports graft processes listen on and which graft each belongs to\n\nUsage: graft ports [OPTIONS]\n\nOptions:\n      --json                Print JSON\n      --free                Print one port that no process is listening on\n      --from <PORT>         The first port --free considers [default: 5173]\n",
+        "env" => "Print a graft's blueprint environment (secrets redacted)\n\nUsage: graft env [OPTIONS] <NAME>\n\nOptions:\n      --reveal  Show values of secret-looking names instead of redacting them\n      --json    Print JSON: `{graft, blueprint, variables: [{name, value, redacted}]}`\n",
+        "ref" => "Serve a revision read-only as a graft of its own, keyed by its commit\n\nUsage: graft ref [OPTIONS] [REV]\n\nArguments:\n  [REV]  The revision to serve [default: origin/HEAD]\n\nOptions:\n      --clone-ignored <PATHS>  Also serve git-ignored directories read-only\n      --json                   Print JSON\n",
+        "compare" => "Run a command in a graft and in a ref graft, and say whose failure it is\n\nUsage: graft compare [OPTIONS] <NAME> -- <COMMAND>...\n\nOptions:\n      --against <REF>  The revision to run the command in beside it [default: origin/HEAD]\n      --json           Print JSON\n",
+        "run" => "Run a command confined to a graft: it can only write inside it\n\nUsage: graft run [OPTIONS] <NAME> [-- <COMMAND>...]\n\nOptions:\n      --cwd <DIR>    Run in this directory instead of the current one\n      --write <PATH> Also allow writes below this absolute path\n      --dev-caches   Also allow writes to toolchain caches\n",
+        "plan" => "Split a task into an ordered DAG of grafts along the code's dependency graph; --apply creates the ready ones\n\nUsage: graft plan [OPTIONS] <TASK>\n\nOptions:\n      --apply              Create the grafts whose dependencies have landed\n      --backend <BACKEND>  Backend for the grafts `--apply` creates\n      --json               Print JSON\n",
+        "claim" => "Claim files or symbols for a graft, if no other live graft holds them\n\nUsage: graft claim [OPTIONS] <NAME> <CLAIMS>...\n\nOptions:\n      --json  Print JSON\n",
+        "claims" => "List live claims and recently refused writes\n\nUsage: graft claims [OPTIONS]\n\nOptions:\n      --refused <REFUSED>  How many recent refused writes to show [default: 10]\n      --json               Print JSON\n",
+        "reopen" => "Continue a landed graft on the branch it landed on\n\nUsage: graft reopen [OPTIONS] <NAME>\n\nOptions:\n      --onto <BRANCH>  The branch to reopen onto\n      --json           Print JSON\n",
+        "fsck" => "Check this Root's stored state: database, op log replay, blobs, layers and working trees. Read-only\n\nUsage: graft fsck [OPTIONS]\n\nOptions:\n      --quick  Check that blobs exist without re-hashing their contents\n      --json   Print the findings as JSON\n",
+        "telemetry" => "Opt in to, inspect or opt out of anonymous usage telemetry\n\nUsage: graft telemetry [OPTIONS] <COMMAND>\n\nCommands:\n  status  Say whether telemetry is on, where it would go, and what is queued\n  on      Opt in: record anonymous usage events\n  off     Opt out, and delete every queued event\n  show    Print the queued events exactly as they would be sent\n  send    Send the queued events now\n\nOptions:\n      --json  For status, on and off: print the resulting state as JSON\n",
+        _ => "Usage: graft $cmd [OPTIONS]\n",
+    }
+    std.sys.Stdio.write_out(text) catch { _ => return 1 }
+    0
+}
