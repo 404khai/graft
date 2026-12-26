@@ -6,8 +6,10 @@
 #   bloodgraft/parity.sh [--keep]
 set -u
 ROOT=/workspace/graft
-RUST="$ROOT/target/release/graft"
-BLOOD="$ROOT/bloodgraft/build/bloodgraft"
+RUST="${GRAFT_RUST_BIN:-$ROOT/target/release/graft}"
+if [ ! -x "$RUST" ]; then RUST="$(cd "$(dirname "$0")/.." && pwd)/target/release/graft"; fi
+BLOOD="${BLOOD_BIN:-$ROOT/bloodgraft/build/bloodgraft}"
+if [ ! -x "$BLOOD" ]; then BLOOD="$(cd "$(dirname "$0")" && pwd)/build/bloodgraft"; fi
 WORK="${TMPDIR:-/tmp}/bg-parity-$$"
 KEEP=0
 [ "${1:-}" = "--keep" ] && KEEP=1
@@ -123,6 +125,80 @@ def total(path):
 a, b = total(sys.argv[1]), total(sys.argv[2])
 print(f"  ok   diffstat totals match {a}" if a == b and a else f"  FAIL diffstat totals: rust={a} blood={b}")
 PY
+
+
+echo "== cli-rest verbs on tree-10k: Rust vs Blood =="
+BENCH="$(dirname "$RUST")/graft-bench"
+T10BASE="$WORK/t10/tree-10k"
+if [ -x "$BENCH" ]; then
+  rm -rf "$WORK/t10"
+  "$BENCH" fixture tree-10k "$WORK/t10" >/dev/null
+fi
+printf 'Change `graft.toml`\n' > "$WORK/task.md"
+cli_rest_side() {
+  local bin=$1 home=$2 out=$3 tag=$4
+  rm -rf "$WORK/repo" "$home" "$out" "$WORK/matdir-$tag"
+  mkdir -p "$out"
+  cp -a "$T10BASE" "$WORK/repo"
+  cd "$WORK/repo"
+  export GRAFT_HOME="$home"
+  local G="$bin"
+  $G init >/dev/null 2>&1
+  $G new w >/dev/null 2>&1
+  local P; P=$($G path w 2>/dev/null)
+  printf '\n# cli-rest parity\n' >> "$P/graft.toml"
+  $G claim w graft.toml --json > "$out/claim.json" 2>/dev/null; echo $? > "$out/claim.code"
+  $G claims --json > "$out/claims.json" 2>/dev/null; echo $? > "$out/claims.code"
+  $G materialize w --dir "$WORK/matdir-$tag" > "$out/matdir.txt" 2>/dev/null; echo $? > "$out/matdir.code"
+  $G materialize w --branch "b$tag" --json > "$out/mat.json" 2>/dev/null; echo $? > "$out/mat.code"
+  $G materialize w --branch "d$tag" --dry-run --json > "$out/dry.json" 2>/dev/null; echo $? > "$out/dry.code"
+  $G ring w --json > "$out/ring.json" 2>/dev/null; echo $? > "$out/ring.code"
+  $G ring w --list --json > "$out/ringlist.json" 2>/dev/null; echo $? > "$out/ringlist.code"
+  $G rewind w ring-1 --json > "$out/rewind.json" 2>/dev/null; echo $? > "$out/rewind.code"
+  $G import w --branch HEAD --json > "$out/import.json" 2>/dev/null; echo $? > "$out/import.code"
+  $G ports --json > "$out/ports.json" 2>/dev/null; echo $? > "$out/ports.code"
+  $G env w --json > "$out/env.json" 2>/dev/null; echo $? > "$out/env.code"
+  $G fsck --json > "$out/fsck.json" 2>/dev/null; echo $? > "$out/fsck.code"
+  $G telemetry status --json > "$out/tel-status.json" 2>/dev/null; echo $? > "$out/tel-status.code"
+  $G telemetry on --json > "$out/tel-on.json" 2>/dev/null; echo $? > "$out/tel-on.code"
+  $G telemetry show > "$out/tel-show.txt" 2>/dev/null; echo $? > "$out/tel-show.code"
+  $G telemetry send >/dev/null 2>&1; echo $? > "$out/tel-send.code"
+  $G telemetry off --json > "$out/tel-off.json" 2>/dev/null; echo $? > "$out/tel-off.code"
+  $G plan "$WORK/task.md" --json > "$out/plan.json" 2>/dev/null; echo $? > "$out/plan.code"
+  $G bud w w2 >/dev/null 2>&1; echo $? > "$out/bud.code"
+  $G reopen w >/dev/null 2>&1; echo $? > "$out/reopen.code"
+  $G ref HEAD >/dev/null 2>&1; echo $? > "$out/ref.code"
+  $G compare w -- echo hi >/dev/null 2>&1; echo $? > "$out/compare.code"
+  rm -rf "$WORK/matdir-$tag"
+}
+cli_rest_side "$RUST" "$WORK/home-t10-rust" "$WORK/t10rust" rust
+cli_rest_side "$BLOOD" "$WORK/home-t10-blood" "$WORK/t10blood" blood
+for f in claim claims matdir mat dry ring ringlist rewind import ports env fsck tel-status tel-on tel-show tel-send tel-off plan bud reopen ref compare; do
+  if [ "$(cat "$WORK/t10rust/$f.code")" = "$(cat "$WORK/t10blood/$f.code")" ]; then ok "cli-rest exit $f ($(cat "$WORK/t10rust/$f.code"))"
+  else bad "cli-rest exit $f: rust=$(cat "$WORK/t10rust/$f.code") blood=$(cat "$WORK/t10blood/$f.code")"; fi
+done
+echo "  note run: the sandbox seam owns Landlock/Seatbelt; bloodgraft refuses run clearly until it lands"
+python3 - "$WORK/t10rust" "$WORK/t10blood" <<'PY'
+import json, os, sys
+rust, blood = sys.argv[1], sys.argv[2]
+def shape(x):
+    if isinstance(x, dict):
+        return {k: shape(v) for k, v in sorted(x.items())}
+    if isinstance(x, list):
+        return [shape(x[0])] if x else []
+    return type(x).__name__
+bad = 0
+for f in ["claim.json","claims.json","mat.json","dry.json","ring.json","ringlist.json","rewind.json","import.json","ports.json","env.json","fsck.json","tel-status.json","tel-on.json","tel-off.json","plan.json"]:
+    a = json.load(open(os.path.join(rust, f)))
+    b = json.load(open(os.path.join(blood, f)))
+    if shape(a) == shape(b):
+        print(f"  ok   cli-rest JSON keys {f}")
+    else:
+        bad += 1
+        print(f"  FAIL cli-rest JSON keys {f}\n    rust={shape(a)}\n    blood={shape(b)}")
+sys.exit(1 if bad else 0)
+PY
+if [ $? = 0 ]; then pass=$((pass+1)); else fail=$((fail+1)); fi
 
 echo "== pass=$pass fail=$fail =="
 if [ "$KEEP" = "0" ]; then
