@@ -701,6 +701,7 @@ test "replaying the op log reproduces the delta (300 cases)" {
         }
         db.close()
         if exists(path.clone()) { std.sys.Fs.remove(path.clone()) catch { _ => () } }
-        let _ = exists(path.clone())
+        if exists("$path-wal".clone()) { std.sys.Fs.remove("$path-wal".clone()) catch { _ => () } }
+        if exists("$path-shm".clone()) { std.sys.Fs.remove("$path-shm".clone()) catch { _ => () } }
     }
 }
