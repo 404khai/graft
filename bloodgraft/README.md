@@ -36,7 +36,7 @@ Blood as it stands (no such item yet).
 | 10 | graft-sandbox: Landlock / Seatbelt | todo | — | — |
 | 11 | graft-blueprint: layers (`[[layer]]`, layer cache, trust) | done for layers — `[[layer]]` parsing/validation, content-keyed cache, build once and reuse, reflink-or-copy sharing, `.git/info/exclude`, `[shell] program`, `graft trust`, `graft gc` (never removes referenced layers); lock held by in-process registry + OS flock (ADR 0092) | layer key and 242-file layer tree byte-identical to Rust on the `rust` fixture; build-once/reuse, unsafe-path, tracked-path, failing-build and gc parity checked | table below |
 | 12 | graft-mcp: 36 tools + radar resources (ADR 0019/0088/0089) | partial — stdio JSON-RPC server with the exact tools/list snapshot and `graft://radar` resources; 14 tools run the Blood CLI, 22 return a clear refusal naming the unported seam | initialize/tools/list/resources and list/path/status/diff/init/new/prune match Rust on the same fixture; JSON bodies are subsets | `results/mcp.csv` (`mcp_bench.py`) |
-| 13 | graft-daemon: graftd IPC, stats, mount lifecycle | todo | — | — |
+| 13 | graft-daemon: graftd IPC, stats, mount lifecycle, `graft doctor` real probes | partial — graftd (`build/graftd`), JSON-RPC socket, `graft daemon status/stop`, `graft stats`, version ping, log path (`run/graftd.log`), real doctor probes (fs type, reflink, FUSE/NFS, sandbox, schema, space, deps); virtual mount is a single dispatch hook refused until the FUSE/NFS backend lands | daemon/doctor parity vs Rust 0.5.0 on the `rust` fixture (see below) | `results/daemon.csv` |
 | 14 | graft-integrate: queue, rebase, merge, test gate, land, landing bay | todo | — | — |
 | 15 | telemetry (opt-in), crash reports, doctor `--report` | todo | — | — |
 | 16 | Property tests (op-log replay) + backend conformance suite | todo | — | — |
@@ -62,6 +62,21 @@ plus the scanner verbs used by the benchmark (`dump`, `scan`, `defslist`, `overl
 `prune` preserves work that is already on a Root branch (as `materialize --branch`
 leaves it), matching Rust: a graft whose changed files all match a branch is
 removed without `--force`; an unmaterialized edit still refuses (`work_would_be_lost`).
+
+### Daemon and doctor parity (branch `bloodgraft-daemon`)
+
+Same fixture (`bench/graft-bench` `rust`) and same Rust 0.5.0 binary: RPC
+request/response bytes, `daemon status`, `stats`, `stats --json`, `daemon stop`
+and `doctor` text/JSON shapes match (modulo PID, uptime, RSS and the SQLite
+database bytes). Doctor text/JSON diff is empty after normalizing measured
+sizes; `graftd` `ping`, `stats`, `mounts`, `gc`, `sync`, `unmount`, invalid
+params/graft name, unsupported method and `shutdown` responses match the Rust
+daemon; a reflink graft mount is refused with the same message. Benchmarks
+(medians of 5 runs, `bloodgraft/results/daemon.csv`): doctor 3.41 ms vs 13.88
+ms, daemon status 1.32 ms vs 4.46 ms, stats 1.32 ms vs 2.43 ms, daemon stop
+21.79 ms vs 24.62 ms. The only known JSON text difference is the parse-error
+message for malformed JSON (`invalid JSON` vs serde's location text; same
+code -32700).
 
 ### Verified with the Rust binary (`./bloodgraft/parity.sh`)
 

@@ -1,6 +1,6 @@
 namespace bloodgraft
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, std.sys.FsSys } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.os.Libc, std.sys.FsSys } {
     let all = std.os.args()
     if all.len() == 0 { return usage() }
     let cmd = all[0].clone()
@@ -13,12 +13,12 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
 }
 
 fn usage() -> u8 needs { std.sys.Stdio } {
-    let text = "graft $VERSION\n\nUsage: graft <command> [options]\n\nCommands:\n  init      Register a git repository as a Root\n  root      Show the Root for a git repository\n  new       Create a graft\n  ls        List grafts\n  path      Print a graft's working-tree path\n  status    Show what changed in a graft since its base\n  diff      Show a graft's changes as a unified diff\n  prune     Remove a graft\n  adopt     Register an existing directory as a graft\n  exec      Run a command in a graft's directory\n  log       Show a graft's op log\n  doctor    Report platform, filesystem and reflink support\n"
+    let text = "graft $VERSION\n\nUsage: graft <command> [options]\n\nCommands:\n  init      Register a git repository as a Root\n  root      Show the Root for a git repository\n  new       Create a graft\n  ls        List grafts\n  path      Print a graft's working-tree path\n  status    Show what changed in a graft since its base\n  diff      Show a graft's changes as a unified diff\n  prune     Remove a graft\n  adopt     Register an existing directory as a graft\n  exec      Run a command in a graft's directory\n  log       Show a graft's op log\n  doctor    Report platform, filesystem and reflink support\n  daemon    Show or stop graftd, the daemon that serves virtual grafts\n  stats     Show what graftd has served: operations, latency, cache, memory\n"
     std.sys.Stdio.write_out(text) catch { _ => return 1 }
     0
 }
 
-fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.os.Libc, RawFs, std.sys.FsSys } {
+fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.os.Libc, RawFs, std.sys.FsSys } {
     let rest: Vec<str> = Vec.new()
     let i: u64 = 1
     while i < all.len() {
@@ -37,7 +37,9 @@ fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
         return fail_code("failed", "cannot load Graft's configuration")
     }
     let ctx = ctx_res.ok() ?? return fail_code("failed", "cannot load configuration")
-    if cmd == "doctor" { return cmd_doctor(ctx) }
+    if cmd == "doctor" { return doctor_cmd(ctx, rest) }
+    if cmd == "daemon" { return cmd_daemon(ctx, rest) }
+    if cmd == "stats" { return cmd_stats(ctx, rest) }
     if cmd == "init" { return cmd_init(ctx, rest) }
     if cmd == "root" { return cmd_root(ctx, rest) }
     if cmd == "forget" { return cmd_forget(ctx, rest) }
@@ -58,7 +60,6 @@ fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     if cmd == "claim" { return cmd_claim(ctx, rest) }
     if cmd == "claims" { return cmd_claims(ctx, rest) }
     if cmd == "queue" { return cmd_queue(ctx, rest) }
-    if cmd == "stats" { return cmd_stats(ctx, rest) }
     if cmd == "telemetry" { return cmd_telemetry(ctx, rest) }
     if cmd == "fsck" { return cmd_fsck(ctx, rest) }
     if cmd == "gc" { return cmd_gc(ctx, rest) }
