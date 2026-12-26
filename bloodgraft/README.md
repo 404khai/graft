@@ -6,7 +6,7 @@ verified against the Rust binary, the benchmarks, and what is still missing.
 
 Branch `bloodgraft`, off `main` at graft **0.5.0**. Never merged, no PR.
 
-Final head: `bloodgraft` at `507a9c3` (all seams merged; this README pass is docs-only on top).
+Final head: `bloodgraft` at `79f3670` (all seams merged; base now includes main's `b91ef42` `fix(integrate): honour merge=union attributes when landing`; this README pass is docs-only on top).
 
 | | |
 | --- | --- |
