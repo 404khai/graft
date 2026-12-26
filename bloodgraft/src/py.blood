@@ -1,0 +1,193 @@
+namespace bloodgraft
+
+/// Split source into line start offsets.
+fn py_lines(src: [u8]) -> Vec<u64> {
+    let starts: Vec<u64> = []
+    starts.push(0)
+    let i: u64 = 0
+    while i < src.len() {
+        if src[i] == '\n' { starts.push(i + 1) }
+        i += 1
+    }
+    starts
+}
+
+fn py_line_content_end(src: [u8], start: u64, line_end: u64) -> u64 {
+    let e = line_end
+    while e > start && (src[e - 1] == '\r' || src[e - 1] == ' ' || src[e - 1] == '\t') { e -= 1 }
+    e
+}
+
+fn py_indent(src: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    let n: u64 = 0
+    while i < end && (src[i] == ' ' || src[i] == '\t') {
+        if src[i] == '\t' { n += 8 } else { n += 1 }
+        i += 1
+    }
+    n
+}
+
+fn py_first_nonspace(src: [u8], start: u64, end: u64) -> u64 {
+    let i = start
+    while i < end && (src[i] == ' ' || src[i] == '\t') { i += 1 }
+    i
+}
+
+fn py_blank(src: [u8], start: u64, end: u64) -> bool {
+    let i = py_first_nonspace(src, start, end)
+    if i >= end { return true }
+    src[i] == '#' || src[i] == '\n' || src[i] == '\r'
+}
+
+/// The line index range (exclusive end) of the block headed by `header`.
+/// If the header has an inline suite after `:`, the block is that same line.
+fn py_block_end(src: [u8], starts: Vec<u64>, header: u64, header_indent: u64, hi_line: u64, colon: u64, line_end: u64) -> u64 {
+    // inline suite?
+    let k = colon + 1
+    while k < line_end && (src[k] == ' ' || src[k] == '\t' || src[k] == '\r') { k += 1 }
+    if k < line_end {
+        return header + 1
+    }
+    let last = header
+    let j = header + 1
+    while j < hi_line {
+        let ls = starts[j]
+        let le = if j + 1 < starts.len() { starts[j + 1] - 1 } else { src.len() }
+        if py_blank(src, ls, le) { j += 1; continue }
+        let ind = py_indent(src, ls, le)
+        if ind <= header_indent { break }
+        last = j
+        j += 1
+    }
+    last + 1
+}
+
+fn py_walk(src: [u8], starts: Vec<u64>, first_line: u64, last_line: u64, prefix: str, mut defs: Map<str, str>) {
+    let li = first_line
+    while li < last_line {
+        let ls = starts[li]
+        let le = if li + 1 < starts.len() { starts[li + 1] - 1 } else { src.len() }
+        let le = py_line_content_end(src, ls, le)
+        if py_blank(src, ls, le) { li += 1; continue }
+        let ind = py_indent(src, ls, le)
+        let ns = py_first_nonspace(src, ls, le)
+        let kw = ns
+        // async def
+        if at(src, kw, "async") && kw + 5 < le && is_ws(src[kw + 5]) {
+            let p = py_first_nonspace(src, kw + 5, le)
+            if at(src, p, "def") && (p + 3 >= le || !is_ident(src[p + 3])) { kw = p }
+        }
+        // def
+        let handled = false
+        if at(src, kw, "def") && kw + 3 < le && (is_ws(src[kw + 3]) || src[kw + 3] == '(') {
+            let n0 = py_first_nonspace(src, kw + 3, le)
+            let n1 = ident_end(src, n0, le)
+            if n1 > n0 {
+                let name = str_of(src, n0, n1)
+                let colon = find_at_depth0(src, n1, le, ':', false)
+                if colon != NONE_U64 {
+                    let bend = py_block_end(src, starts.clone(), li, ind, last_line, colon, le)
+                    let last_idx = bend - 1
+                    let last_end_line = if last_idx + 1 < starts.len() { starts[last_idx + 1] - 1 } else { src.len() }
+                    let text_end = py_line_content_end(src, starts[last_idx], last_end_line)
+                    let item_start = if kw == ns { ns } else { ns }
+                    add_def(mut defs, qualify(prefix, ".", name), str_of(src, item_start, text_end))
+                    py_walk(src, starts.clone(), li + 1, bend, prefix, mut defs)
+                    li = bend
+                    handled = true
+                }
+            }
+        }
+        if handled { continue }
+        // class
+        if at(src, kw, "class") && kw + 5 < le && is_ws(src[kw + 5]) {
+            let n0 = py_first_nonspace(src, kw + 5, le)
+            let n1 = ident_end(src, n0, le)
+            if n1 > n0 {
+                let name = str_of(src, n0, n1)
+                let colon = find_at_depth0(src, n1, le, ':', false)
+                if colon != NONE_U64 {
+                    let bend = py_block_end(src, starts.clone(), li, ind, last_line, colon, le)
+                    let last_idx = bend - 1
+                    let last_end_line = if last_idx + 1 < starts.len() { starts[last_idx + 1] - 1 } else { src.len() }
+                    let text_end = py_line_content_end(src, starts[last_idx], last_end_line)
+                    let inner = qualify(prefix, ".", name)
+                    add_def(mut defs, inner, str_of(src, ns, text_end))
+                    py_walk(src, starts.clone(), li + 1, bend, inner, mut defs)
+                    li = bend
+                    continue
+                }
+            }
+        }
+        // Control blocks: descend into their bodies for nested definitions.
+        if le > 0 && src[le - 1] == ':' {
+            let colon = le - 1
+            let bend = py_block_end(src, starts.clone(), li, ind, last_line, colon, le)
+            if bend > li + 1 {
+                py_walk(src, starts.clone(), li + 1, bend, prefix, mut defs)
+                li = bend
+                continue
+            }
+        }
+        li += 1
+    }
+}
+
+pub fn py_definitions(src: [u8]) -> Option<Map<str, str>> {
+    if src.len() > 0 && !balanced_py(src) { return .None }
+    let defs: Map<str, str> = Map.new()
+    let starts = py_lines(src)
+    py_walk(src, starts, 0, py_line_count(src), "", mut defs)
+    .Some(defs)
+}
+
+fn py_line_count(src: [u8]) -> u64 {
+    let n: u64 = 1
+    let i: u64 = 0
+    while i < src.len() {
+        if src[i] == '\n' { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// Basic parser-error check for Python: balanced (), [], {} outside strings/comments.
+fn balanced_py(src: [u8]) -> bool {
+    let hi = src.len()
+    let stack: Vec<u8> = []
+    let j: u64 = 0
+    while j < hi {
+        let c = src[j]
+        if c == '#' {
+            j = skip_line_comment(src, j + 1, hi)
+        } else if c == '"' || c == '\'' {
+            // triple quotes?
+            if j + 2 < hi && src[j + 1] == c && src[j + 2] == c {
+                let q = c
+                j += 3
+                while j + 2 < hi && !(src[j] == q && src[j + 1] == q && src[j + 2] == q) {
+                    if src[j] == '\\' { j += 2 } else { j += 1 }
+                }
+                if j + 2 >= hi { return false }
+                j += 3
+            } else {
+                let e = skip_quoted(src, j, hi, c)
+                if e >= hi && !(hi > 0 && src[hi - 1] == c) { return false }
+                j = e
+            }
+        } else if c == '(' || c == '[' || c == '{' {
+            stack.push(c)
+            j += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            if stack.is_empty() { return false }
+            let o = stack.pop() ?? return false
+            let ok = (o == '(' && c == ')') || (o == '[' && c == ']') || (o == '{' && c == '}')
+            if !ok { return false }
+            j += 1
+        } else {
+            j += 1
+        }
+    }
+    stack.is_empty()
+}

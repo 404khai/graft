@@ -1,0 +1,139 @@
+namespace bloodgraft
+
+
+@derive(Copy, Eq)
+pub enum Lang { Rust, TypeScript, Tsx, Python, Go }
+
+pub fn lang_of(path: str) -> Option<Lang> {
+    let dot = path.rfind(".") ?? return .None
+    let ext = path[dot + 1..]
+    if ext == "rs" { .Some(Lang.Rust) }
+    else if ext == "ts" || ext == "mts" || ext == "cts" { .Some(Lang.TypeScript) }
+    else if ext == "tsx" { .Some(Lang.Tsx) }
+    else if ext == "py" { .Some(Lang.Python) }
+    else if ext == "go" { .Some(Lang.Go) }
+    else { .None }
+}
+
+pub fn separator(lang: Lang) -> str {
+    if lang == Lang.Rust { "::" } else { "." }
+}
+
+pub fn definitions(lang: Lang, src: [u8]) -> Option<Map<str, str>> {
+    match lang {
+        .Rust => rust_definitions(src),
+        .TypeScript => ts_definitions(src),
+        .Tsx => tsx_definitions(src),
+        .Python => py_definitions(src),
+        .Go => go_definitions(src),
+    }
+}
+
+pub fn sorted_keys(m: Map<str, str>) -> Vec<str> {
+    let ks = m.keys()
+    ks.sort()
+    ks
+}
+
+pub fn changed_symbols(path: str, old: Option<Vec<u8>>, new: Option<Vec<u8>>) -> Option<Vec<str>> {
+    let lang = lang_of(path)?
+    let empty: Vec<u8> = []
+    let old_src: [u8] = match old {
+        .Some(v) => v.view_of(),
+        .None => empty.view_of(),
+    }
+    let new_src: [u8] = match new {
+        .Some(v) => v.view_of(),
+        .None => empty.view_of(),
+    }
+    let olds = definitions(lang, old_src)?
+    let news = definitions(lang, new_src)?
+    let changed: Map<str, bool> = Map.new()
+    let old_ks = olds.keys()
+    for k in old_ks {
+        let nv = news.lookup(k)
+        let same = match nv {
+            .Some(v) => v == (olds.get(k) ?? ""),
+            .None => false,
+        }
+        if !same {
+            changed.insert(k.clone(), true)
+        }
+    }
+    let new_ks = news.keys()
+    for k in new_ks {
+        if !olds.contains(k) {
+            changed.insert(k.clone(), true)
+        }
+    }
+    let sep = separator(lang)
+    let names = changed.keys()
+    names.sort()
+    let leaves: Vec<str> = []
+    for n in names {
+        let prefix = "$n$sep"
+        let inner = false
+        for m in changed.keys() {
+            if m.starts_with(prefix) {
+                inner = true
+                break
+            }
+        }
+        if !inner {
+            leaves.push(n.clone())
+        }
+    }
+    .Some(leaves)
+}
+
+test "langs" {
+    assert lang_of("a.rs") == .Some(Lang.Rust)
+    assert lang_of("a.tsx") == .Some(Lang.Tsx)
+    assert lang_of("a.md") == .None
+}
+
+test "rust functions and methods" {
+    let old = "use a::b;\nfn one() { 1 }\nfn two() { 2 }\nstruct S;\nimpl S {\n    fn m(&self) {}\n    fn n(&self) {}\n}\n"
+    let new = old.replace("{ 2 }", "{ 3 }").replace("fn n(&self) {}", "fn n(&self) { x() }")
+    let changed = changed_symbols("a.rs", .Some(std.bytes.of_str(old)), .Some(std.bytes.of_str(new)))
+    assert changed == .Some(["S::n", "two"])
+    let renamed = old.replace("use a::b;", "use a::c;")
+    let changed = changed_symbols("a.rs", .Some(std.bytes.of_str(old)), .Some(std.bytes.of_str(renamed)))
+    let none_str: Vec<str> = []
+    assert changed == .Some(none_str)
+    let added = "${old}fn three() {}\n"
+    let changed = changed_symbols("a.rs", .Some(std.bytes.of_str(old)), .Some(std.bytes.of_str(added)))
+    assert changed == .Some(["three"])
+}
+
+test "unknown or broken files have no symbols" {
+    assert changed_symbols("a.md", .None, .Some(b"x".to_vec())) == .None
+    assert changed_symbols("a.rs", .Some(b"fn a() {}".to_vec()), .Some(b"fn a( {".to_vec())) == .None
+}
+
+test "typescript python and go" {
+    let ts = "export function a() { return 1 }\nexport const b = () => 2\nclass C {\n  m() { return 3 }\n  n() { return 4 }\n}\n"
+    let changed = changed_symbols("x.ts", .Some(std.bytes.of_str(ts)), .Some(std.bytes.of_str(ts.replace("return 4", "return 5"))))
+    assert changed == .Some(["C.n"])
+    let changed = changed_symbols("x.ts", .Some(std.bytes.of_str(ts)), .Some(std.bytes.of_str(ts.replace("=> 2", "=> 9"))))
+    assert changed == .Some(["b"])
+    let py = "import os\n\ndef f():\n    return 1\n\nclass K:\n    def m(self):\n        return 2\n"
+    let changed = changed_symbols("x.py", .Some(std.bytes.of_str(py)), .Some(std.bytes.of_str(py.replace("return 2", "return 3"))))
+    assert changed == .Some(["K.m"])
+    let go = "package p\n\nfunc F() int { return 1 }\n\ntype S struct{}\n\nfunc (s *S) M() int { return 2 }\n"
+    let changed = changed_symbols("x.go", .Some(std.bytes.of_str(go)), .Some(std.bytes.of_str(go.replace("return 2", "return 3"))))
+    assert changed == .Some(["S.M"])
+    let changed = changed_symbols("x.go", .Some(std.bytes.of_str(go)), .Some(std.bytes.of_str(go.replace("return 1", "return 0"))))
+    assert changed == .Some(["F"])
+    let added = changed_symbols("x.py", .None, .Some(std.bytes.of_str("def f():\n    pass\n")))
+    assert added == .Some(["f"])
+}
+
+test "repeated names get suffixes" {
+    let src = "fn a() { 1 }\nfn a() { 2 }\n"
+    let defs = definitions(.Rust, std.bytes.of_str(src)) ?? return
+    assert defs.contains("a")
+    assert defs.contains("a#2")
+    let changed = changed_symbols("a.rs", .Some(std.bytes.of_str(src)), .Some(std.bytes.of_str("fn a() { 1 }\nfn a() { 3 }\n")))
+    assert changed == .Some(["a#2"])
+}

@@ -1,0 +1,301 @@
+namespace bloodgraft
+
+pub const NONE_U64: u64 = 18446744073709551615
+
+@inline
+pub fn at(src: [u8], i: u64, s: str) -> bool {
+    let n = s.len()
+    if i + n > src.len() { return false }
+    let k: u64 = 0
+    while k < n {
+        if src[i + k] != s.byte(k) { return false }
+        k += 1
+    }
+    true
+}
+
+@inline
+pub fn is_ws(c: u8) -> bool {
+    c == ' ' || c == '\n' || c == '\r' || c == '\t' || c == 11 || c == 12
+}
+
+@inline
+pub fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+@inline
+pub fn is_alpha(c: u8) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 128
+}
+
+@inline
+pub fn is_ident(c: u8) -> bool { is_alpha(c) || is_digit(c) }
+
+@inline
+pub fn is_hex(c: u8) -> bool {
+    is_digit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+pub fn ident_end(src: [u8], i: u64, hi: u64) -> u64 {
+    let j = i
+    while j < hi && is_ident(src[j]) { j += 1 }
+    j
+}
+
+pub fn str_of(src: [u8], a: u64, b: u64) -> str {
+    if b <= a { return "" }
+    std.text.from_utf8_slice(src[a..b]) ?? ""
+}
+
+/// Skip a `//` line comment (returns byte after the newline).
+pub fn skip_line_comment(src: [u8], i: u64, hi: u64) -> u64 {
+    let j = i
+    while j < hi && src[j] != '\n' { j += 1 }
+    j
+}
+
+/// Skip a C-style block comment starting at `/*`, returning the byte after it.
+pub fn skip_block_comment(src: [u8], i: u64, hi: u64, nested: bool) -> u64 {
+    let j = i + 2
+    let depth: u64 = 1
+    while j < hi {
+        if nested && j + 1 < hi && src[j] == '/' && src[j + 1] == '*' {
+            depth += 1
+            j += 2
+        } else if j + 1 < hi && src[j] == '*' && src[j + 1] == '/' {
+            depth -= 1
+            j += 2
+            if depth == 0 { return j }
+        } else {
+            j += 1
+        }
+    }
+    hi
+}
+
+/// Skip a quoted string starting at the opening quote `q` (single or double), with escapes.
+pub fn skip_quoted(src: [u8], i: u64, hi: u64, quote: u8) -> u64 {
+    let j = i + 1
+    while j < hi {
+        let c = src[j]
+        if c == '\\' { j += 2 } else if c == quote { return j + 1 } else { j += 1 }
+    }
+    hi
+}
+
+/// Skip a Rust raw string starting at the `r`/`br` prefix; returns `None` if not one.
+pub fn skip_rust_raw(src: [u8], i: u64, hi: u64) -> Option<u64> {
+    let j = i
+    if j < hi && src[j] == 'b' { j += 1 }
+    if j >= hi || src[j] != 'r' { return .None }
+    j += 1
+    let hashes_start = j
+    while j < hi && src[j] == '#' { j += 1 }
+    let hashes = j - hashes_start
+    if j >= hi || src[j] != '"' { return .None }
+    j += 1
+    while j < hi {
+        if src[j] == '"' {
+            let k: u64 = 0
+            while k < hashes && j + 1 + k < hi && src[j + 1 + k] == '#' { k += 1 }
+            if k == hashes { return .Some(j + 1 + hashes) }
+        }
+        j += 1
+    }
+    .Some(hi)
+}
+
+/// Skip whitespace and comments in a C-like (Rust/TS/Go) source range.
+pub fn skip_trivia(src: [u8], i: u64, hi: u64, nested_block: bool) -> u64 {
+    let j = i
+    while j < hi {
+        let c = src[j]
+        if is_ws(c) {
+            j += 1
+        } else if c == '/' && j + 1 < hi && src[j + 1] == '/' {
+            j = skip_line_comment(src, j + 2, hi)
+        } else if c == '/' && j + 1 < hi && src[j + 1] == '*' {
+            j = skip_block_comment(src, j, hi, nested_block)
+        } else {
+            return j
+        }
+    }
+    j
+}
+
+/// Skip a string/char literal at `j` if one starts there; returns the next index.
+pub fn skip_literal_c(src: [u8], j: u64, hi: u64, rust: bool) -> Option<u64> {
+    if j >= hi { return .None }
+    let c = src[j]
+    if c == '"' { return .Some(skip_quoted(src, j, hi, '"')) }
+    if c == '\'' {
+        if rust {
+            // A char literal has a closing quote within a short span; otherwise a lifetime.
+            if j + 2 < hi && src[j + 1] == '\\' {
+                let k = j + 2
+                while k < hi && k < j + 10 && src[k] != '\'' && src[k] != '\n' { k += 1 }
+                if k < hi && src[k] == '\'' { return .Some(k + 1) }
+            } else if j + 2 < hi && src[j + 2] == '\'' {
+                return .Some(j + 3)
+            }
+            return .None
+        }
+        return .Some(skip_quoted(src, j, hi, '\''))
+    }
+    if rust && (c == 'r' || c == 'b') {
+        if skip_rust_raw(src, j, hi) is .Some(e) { return .Some(e) }
+        if c == 'b' && j + 1 < hi && src[j + 1] == '"' { return .Some(skip_quoted(src, j + 1, hi, '"')) }
+        if c == 'b' && j + 1 < hi && src[j + 1] == '\'' { return .Some(skip_quoted(src, j + 1, hi, '\'')) }
+    }
+    .None
+}
+
+/// Skip a template literal in TS (backticks, with `\` escapes and `${}` nesting).
+pub fn skip_template(src: [u8], i: u64, hi: u64) -> u64 {
+    let j = i + 1
+    while j < hi {
+        if src[j] == '\\' { j += 2 }
+        else if src[j] == '`' { return j + 1 }
+        else { j += 1 }
+    }
+    hi
+}
+
+/// Match an opening delimiter at `i`, returning the index after its closing partner.
+/// Skips comments and string literals as configured. Returns NONE_U64 if unmatched.
+pub fn match_delim(src: [u8], i: u64, hi: u64, open: u8, close: u8, rust: bool, ts: bool) -> u64 {
+    if i >= hi || src[i] != open { return NONE_U64 }
+    let j = i + 1
+    let depth: u64 = 1
+    while j < hi {
+        let c = src[j]
+        if c == open { depth += 1; j += 1 }
+        else if c == close {
+            depth -= 1
+            j += 1
+            if depth == 0 { return j }
+        } else if c == '/' && j + 1 < hi && src[j + 1] == '/' {
+            j = skip_line_comment(src, j + 2, hi)
+        } else if c == '/' && j + 1 < hi && src[j + 1] == '*' {
+            j = skip_block_comment(src, j, hi, rust)
+        } else if ts && c == '`' {
+            j = skip_template(src, j, hi)
+        } else if skip_literal_c(src, j, hi, rust) is .Some(e) {
+            j = e
+        } else {
+            j += 1
+        }
+    }
+    NONE_U64
+}
+
+/// Find `needle` at depth 0 from `i` to `hi` (outside (), [], {}), skipping literals.
+pub fn find_at_depth0(src: [u8], i: u64, hi: u64, needle: u8, rust: bool) -> u64 {
+    let j = i
+    let par: u64 = 0
+    let brk: u64 = 0
+    let brc: u64 = 0
+    while j < hi {
+        let c = src[j]
+        if c == '/' && j + 1 < hi && src[j + 1] == '/' {
+            j = skip_line_comment(src, j + 2, hi)
+        } else if c == '/' && j + 1 < hi && src[j + 1] == '*' {
+            j = skip_block_comment(src, j, hi, rust)
+        } else if skip_literal_c(src, j, hi, rust) is .Some(e) {
+            j = e
+        } else if c == needle && par == 0 && brk == 0 && brc == 0 {
+            return j
+        } else {
+            if c == '(' { par += 1 } else if c == ')' { if par > 0 { par -= 1 } }
+            else if c == '[' { brk += 1 } else if c == ']' { if brk > 0 { brk -= 1 } }
+            else if c == '{' { brc += 1 } else if c == '}' { if brc > 0 { brc -= 1 } }
+            j += 1
+        }
+    }
+    NONE_U64
+}
+
+/// Validate that (), [], {} are balanced and strings/comments close, for Rust-like sources.
+pub fn balanced_rust(src: [u8]) -> bool {
+    let hi = src.len()
+    let stack: Vec<u8> = []
+    let j: u64 = 0
+    while j < hi {
+        let c = src[j]
+        if c == '/' && j + 1 < hi && src[j + 1] == '/' {
+            j = skip_line_comment(src, j + 2, hi)
+        } else if c == '/' && j + 1 < hi && src[j + 1] == '*' {
+            let e = skip_block_comment(src, j, hi, true)
+            if e >= hi && !(hi >= 2 && src[hi - 2] == '*' && src[hi - 1] == '/') { return false }
+            j = e
+        } else if skip_literal_c(src, j, hi, true) is .Some(e) {
+            j = e
+        } else if c == '"' {
+            return false
+        } else if c == '(' || c == '[' || c == '{' {
+            stack.push(c)
+            j += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            if stack.is_empty() { return false }
+            let o = stack.pop() ?? return false
+            let ok = (o == '(' && c == ')') || (o == '[' && c == ']') || (o == '{' && c == '}')
+            if !ok { return false }
+            j += 1
+        } else {
+            j += 1
+        }
+    }
+    stack.is_empty()
+}
+
+/// Validate balanced delimiters for TS/Go (C-style strings/comments, no Rust raw strings).
+pub fn balanced_c(src: [u8], ts: bool) -> bool {
+    let hi = src.len()
+    let stack: Vec<u8> = []
+    let j: u64 = 0
+    while j < hi {
+        let c = src[j]
+        if c == '/' && j + 1 < hi && src[j + 1] == '/' {
+            j = skip_line_comment(src, j + 2, hi)
+        } else if c == '/' && j + 1 < hi && src[j + 1] == '*' {
+            let e = skip_block_comment(src, j, hi, false)
+            if e >= hi && !(hi >= 2 && src[hi - 2] == '*' && src[hi - 1] == '/') { return false }
+            j = e
+        } else if ts && c == '`' {
+            let e = skip_template(src, j, hi)
+            if e > hi || (e == hi && !(hi > 0 && src[hi - 1] == '`')) { return false }
+            j = e
+        } else if skip_literal_c(src, j, hi, false) is .Some(e) {
+            if e >= hi && !(hi > 0 && src[hi - 1] == '"' || hi > 0 && src[hi - 1] == '\'') { return false }
+            j = e
+        } else if c == '"' || c == '\'' {
+            return false
+        } else if c == '(' || c == '[' || c == '{' {
+            stack.push(c)
+            j += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            if stack.is_empty() { return false }
+            let o = stack.pop() ?? return false
+            let ok = (o == '(' && c == ')') || (o == '[' && c == ']') || (o == '{' && c == '}')
+            if !ok { return false }
+            j += 1
+        } else {
+            j += 1
+        }
+    }
+    stack.is_empty()
+}
+
+pub fn qualify(prefix: str, sep: str, name: str) -> str {
+    if prefix.is_empty() { name.clone() } else { "$prefix$sep$name" }
+}
+
+/// Add `name -> body` to `defs`, suffixing repeated names with `#2`, `#3`...
+pub fn add_def(mut defs: Map<str, str>, name: str, move body: str) {
+    let key = name.clone()
+    let n: u64 = 1
+    while defs.contains(key) {
+        n += 1
+        key = "$name#$n"
+    }
+    defs.insert(key, body)
+}

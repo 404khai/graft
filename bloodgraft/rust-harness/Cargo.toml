@@ -1,0 +1,12 @@
+[workspace]
+
+[package]
+name = "symbols-harness"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+graft-radar = { path = "../../crates/graft-radar" }
+
+[profile.release]
+debug = false
