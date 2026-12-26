@@ -209,7 +209,7 @@ pub fn changes_for(root: RootInfo, g: GraftRecord) -> Vec<GraftChange> needs { s
     let excludes = exclude_patterns(wd.clone())
     let base_map: Map<str, str> = Map.new()
     for f in base_files {
-        base_map.insert(f.path.clone(), f.sha.clone())
+        base_map.insert(f.path.clone(), "${f.sha}:${f.mode}")
     }
     let out: Vec<GraftChange> = Vec.new()
     let seen: Set<str> = Set.new()
@@ -219,7 +219,7 @@ pub fn changes_for(root: RootInfo, g: GraftRecord) -> Vec<GraftChange> needs { s
         match base_map.lookup(w.path.clone()) {
             .None => out.push(GraftChange { path: w.path.clone(), kind: "A".clone() }),
             .Some(bs) => {
-                if bs != w.sha {
+                if bs != "${w.sha}:${w.mode}" {
                     out.push(GraftChange { path: w.path.clone(), kind: "M".clone() })
                 }
             },
@@ -826,7 +826,7 @@ pub fn cmd_log(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
     0
 }
 
-pub fn cmd_prune(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process } {
+pub fn cmd_prune(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process, RawFuse } {
     let pos = positionals(args.clone(), ["--root"])
     if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft prune <name>") }
     let name = pos[0].clone()
@@ -857,9 +857,12 @@ pub fn cmd_prune(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
         nfs_unmount_quiet(root.clone(), g.clone())
         nfs_clear_delta(root.clone(), g.clone())
     }
+    if g.backend == "fuse" {
+        let _ = fuse_unmount_for_prune(root.clone(), g.clone())
+    }
     if g.workdir is .None {
         if exists(wd.clone()) {
-            std.sys.Fs.remove_tree(wd.clone()) catch { _ => () }
+            remove_tree_force(wd.clone())
         }
     }
     remove_pin_ref(root.repo.clone(), g.id.clone())

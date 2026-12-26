@@ -183,13 +183,36 @@ fn walk_dir(dir: str, prefix: str, mut out: Vec<WorkFile>) needs { std.sys.Fs } 
         if e.kind == std.sys.FileKind.Dir {
             walk_dir(full, rel.clone(), mut out)
         } else if e.kind == std.sys.FileKind.Symlink {
-            out.push(WorkFile { path: rel, mode: "120000".clone(), sha: "".clone() })
+            let target = std.sys.Fs.read_link(full.clone()) catch { _ => "" }
+            let sha = blob_sha_of_bytes(std.bytes.of_str(target).view_of())
+            out.push(WorkFile { path: rel, mode: "120000".clone(), sha: sha })
         } else if e.kind == std.sys.FileKind.File {
             let sha = blob_sha_of_file(full.clone()) ?? ""
             let st = try { std.sys.Fs.lstat(full)? } catch { _ => continue }
             let mode = if (st.mode & 0o111) != 0 { "100755" } else { "100644" }
             out.push(WorkFile { path: rel, mode: mode.clone(), sha: sha })
         }
+    }
+}
+
+pub fn chmod_owned_mode(path: str, mode: u32) needs { std.sys.Fs, std.os.Libc } {
+    let fd = std.sys.Fs.open(path, .Read) catch { _ => return }
+    let raw = std.os.into_raw(fd)
+    std.os.fchmod(raw, mode) catch { _ => () }
+    std.sys.Fs.close_quiet(std.os.from_raw(raw))
+}
+
+pub fn remove_tree_force(path: str) needs { std.sys.Fs, std.os.Libc } {
+    let st = try { std.sys.Fs.lstat(path.clone())? } catch { _ => return }
+    if st.kind == std.sys.FileKind.Dir {
+        chmod_owned_mode(path.clone(), 0o700)
+        let entries = std.sys.Fs.list(path.clone()) catch { _ => Vec.new() }
+        for e in entries {
+            remove_tree_force(path_join(path.clone(), e.name.clone()))
+        }
+        std.sys.Fs.remove(path) catch { _ => () }
+    } else {
+        std.sys.Fs.remove(path) catch { _ => () }
     }
 }
 
