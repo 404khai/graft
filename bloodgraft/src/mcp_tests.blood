@@ -90,14 +90,16 @@ test "mcp rejects unknown tools and arguments" {
 }
 
 test "mcp unavailable commands name what is not ported yet" {
-    match unavailable_reason("graft_plan") {
-        .Some(r) => assert r.contains("scheduler"),
+    match unavailable_reason("graft_ref") {
+        .Some(r) => assert r.contains("virtual filesystem"),
         .None => assert false,
     }
-    match unavailable_reason("graft_ports") {
-        .Some(r) => assert r.contains("port reader"),
+    match unavailable_reason("graft_compare") {
+        .Some(r) => assert r.contains("virtual filesystem"),
         .None => assert false,
     }
+    assert unavailable_reason("graft_plan") is .None
+    assert unavailable_reason("graft_ports") is .None
     assert unavailable_reason("graft_new") is .None
     assert unavailable_reason("graft_list") is .None
 }

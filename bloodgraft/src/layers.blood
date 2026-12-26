@@ -902,8 +902,6 @@ pub fn cmd_trust(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
         } else {
             let j = "{\"ref\":\"$rev\",\"base\":\"$base\",\"approved\":[],\"already_approved\":[],\"note\":\"$note\"}"
             std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
-        } else {
-            std.sys.Stdio.write_out("$note\n") catch { _ => return 1 }
         }
         return 0
     }
@@ -916,8 +914,6 @@ pub fn cmd_trust(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
         } else {
             let j = "{\"ref\":\"$rev\",\"base\":\"$base\",\"approved\":[],\"already_approved\":[],\"note\":\"$note\"}"
             std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
-        } else {
-            std.sys.Stdio.write_out("$note\n") catch { _ => return 1 }
         }
         return 0
     }
@@ -960,8 +956,6 @@ pub fn cmd_trust(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
         }
         j.push("],\"note\":null}")
         std.sys.Stdio.write_out("$j\n") catch { _ => return 1 }
-    } else {
-        std.sys.Stdio.write_out(out) catch { _ => return 1 }
     }
     0
 }
@@ -1061,7 +1055,6 @@ pub fn cmd_gc(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio,
     let out = "$verb $removed layer(s), freeing ${size_human(freed)}. Kept $kept in use"
     if busy > 0 { out.push("; skipped $busy being built") }
     out.push(".\n")
-    if !json { std.sys.Stdio.write_out(out) catch { _ => return 1 } }
     if json {
         let dn = if dry { "true" } else { "false" }
         let j = "{\"dry_run\":$dn,\"removed_layers\":$removed,\"freed_bytes\":$freed,\"kept\":$kept,\"busy\":$busy,\"blobs_removed\":null,\"blobs_freed_bytes\":null,\"trash_removed\":0}"

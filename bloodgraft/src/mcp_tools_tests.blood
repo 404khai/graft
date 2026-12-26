@@ -22,6 +22,13 @@ test "mcp wires every tool whose command exists in the binary" {
         ("graft_trust", "{\"confirm\":true}", "trust --json"),
         ("graft_gc", "{\"dry_run\":true}", "gc --json --dry-run"),
         ("graft_env", "{\"name\":\"a\"}", "env --json a"),
+        ("graft_ports", "{}", "ports --json"),
+        ("graft_bud", "{\"src\":\"a\",\"dst\":\"b\"}", "bud --json a b"),
+        ("graft_ring", "{\"name\":\"a\"}", "ring --json a"),
+        ("graft_rewind", "{\"name\":\"a\",\"ring\":\"r\"}", "rewind --json a r"),
+        ("graft_import", "{\"name\":\"a\",\"dir\":\"/tmp/x\"}", "import --json a --dir /tmp/x"),
+        ("graft_reopen", "{\"name\":\"a\"}", "reopen --json a"),
+        ("graft_plan", "{\"task_file\":\"/tmp/t.md\"}", "plan /tmp/t.md --json"),
     ]
     for s in samples {
         let tool = s.0
@@ -37,15 +44,8 @@ test "mcp wires every tool whose command exists in the binary" {
 // names what is not ported.
 test "mcp still refuses tools whose command the binary lacks" {
     let refused = [
-        ("graft_ports", "{}"),
         ("graft_ref", "{}"),
         ("graft_compare", "{\"name\":\"a\",\"command\":[\"true\"]}"),
-        ("graft_bud", "{\"src\":\"a\",\"dst\":\"b\"}"),
-        ("graft_ring", "{\"name\":\"a\"}"),
-        ("graft_rewind", "{\"name\":\"a\",\"ring\":\"r\"}"),
-        ("graft_import", "{\"name\":\"a\",\"dir\":\"/tmp/x\"}"),
-        ("graft_reopen", "{\"name\":\"a\"}"),
-        ("graft_plan", "{\"task_file\":\"/tmp/t.md\"}"),
     ]
     for r in refused {
         let tool = r.0

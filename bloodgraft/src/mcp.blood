@@ -317,20 +317,8 @@ fn json_after_subcommand(name: str) -> bool {
 
 // Is this command not yet ported in bloodgraft? Returns the refusal reason.
 pub fn unavailable_reason(name: str) -> Option<str> {
-    if name == "graft_ports" {
-        return .Some("graft_ports is not yet available in bloodgraft: the port reader is not ported".clone())
-    }
     if name == "graft_ref" || name == "graft_compare" {
-        return .Some("$name is not yet available in bloodgraft: ref grafts and the compare command are not ported".clone())
-    }
-    if name == "graft_bud" || name == "graft_ring" || name == "graft_rewind" {
-        return .Some("$name is not yet available in bloodgraft: the ring verbs (bud, ring, rewind) are not ported".clone())
-    }
-    if name == "graft_import" || name == "graft_reopen" {
-        return .Some("$name is not yet available in bloodgraft: import and reopen are not ported".clone())
-    }
-    if name == "graft_plan" {
-        return .Some("graft_plan is not yet available in bloodgraft: the scheduler (plan) is not ported".clone())
+        return .Some("$name is not yet available in bloodgraft: ref grafts and the compare command need a virtual filesystem (fuse on Linux, nfs on macOS) and the daemon mount seam, neither ported yet".clone())
     }
     Option.None
 }
