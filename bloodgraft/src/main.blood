@@ -7,7 +7,7 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Cloc
     if cmd == "dump" || cmd == "scan" || cmd == "defslist" || cmd == "overlaps" {
         return run_spike(all)
     }
-    provide { RawFs } {
+    provide { RawFs, RawFuse } {
         run_graft(cmd, all)
     }
 }
@@ -18,7 +18,7 @@ fn usage() -> u8 needs { std.sys.Stdio } {
     0
 }
 
-fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Threads, std.os.Libc, RawFs, std.sys.FsSys } {
+fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Threads, std.os.Libc, RawFs, RawFuse, std.sys.FsSys } {
     let rest: Vec<str> = Vec.new()
     let i: u64 = 1
     while i < all.len() {
@@ -40,6 +40,7 @@ fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     if cmd == "doctor" { return doctor_cmd(ctx, rest) }
     if cmd == "daemon" { return cmd_daemon(ctx, rest) }
     if cmd == "stats" { return cmd_stats(ctx, rest) }
+    if cmd == "fuse" { return cmd_fuse(ctx, rest) }
     if cmd == "init" { return cmd_init(ctx, rest) }
     if cmd == "root" { return cmd_root(ctx, rest) }
     if cmd == "forget" { return cmd_forget(ctx, rest) }
