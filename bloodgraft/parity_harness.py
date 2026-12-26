@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_RUST = os.path.join(ROOT, "target", "release", "graft")
@@ -120,6 +121,23 @@ def home_snapshot(home):
                 continue
             out.add(rel + "/")
     return out
+
+
+def settle_trash(home, timeout=5.0):
+    """Prune retires a graft's tree to mounts/.trash-<id> and deletes it in a
+    background process (ADR 0028), so the home right after the CLI returns is a
+    race. Wait for the trash to drain before snapshotting; a tree that never
+    goes away still shows up and fails the comparison."""
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        pending = False
+        for base, dirs, _ in os.walk(home):
+            if any(d.startswith(".trash-") for d in dirs):
+                pending = True
+                break
+        if not pending:
+            return
+        time.sleep(0.01)
 
 
 def git_refs(repo):
@@ -325,6 +343,7 @@ def run_side(bin_path, side, work, base):
             except subprocess.TimeoutExpired:
                 stdout, stderr, code = "", "TIMEOUT", -9
         after_repo = repo_snapshot(repo)
+        settle_trash(home)
         after_home = home_snapshot(home)
         after_refs = git_refs(repo)
         after_adopted = repo_snapshot(adopted)

@@ -39,7 +39,7 @@ Blood as it stands (no such item yet).
 | 13 | graft-daemon: graftd IPC, stats, mount lifecycle, `graft doctor` real probes | done on Linux — graftd (`build/graftd`), JSON-RPC socket, `graft daemon status/stop`, `graft stats`, version ping, log path (`run/graftd.log`), real doctor probes (fs type, reflink, FUSE/NFS, sandbox, schema, space, deps); IPC `mount`/`unmount`/`prune` drive the FUSE server on Linux (NFS wired for macOS via the `graft nfs` server, not exercised on macOS), remount live grafts on start and unmount them on shutdown; wrong-platform and non-virtual mounts refused with Rust 0.5.0's exact messages | daemon/doctor parity vs Rust 0.5.0 on the `rust` fixture (see below); mount/unmount/prune/mounts responses identical to Rust across 13 requests | `results/daemon.csv` |
 | 14 | graft-integrate: queue, rebase, merge, test gate, land, landing bay | partial — `integrate`, `queue`, `rebase`, `land`, landing bay at `integrate/landing-bay`, Mergiraf/resolver/conflict verdicts, delete/modify, push rejection; gate from graft.toml runs (trust from the layers seam exists); gaps: `gh pr create` not invoked, radar overlap warnings missing, staging without the ctime sweep, `reopen` not ported | Rust-vs-Blood runs: different files land, same hunk conflicts, failing gate keeps graft live, dry-run, delete/modify, history+gate-edit landing match | integrate 4 grafts: tree-10k Rust 2.86 s / Blood 5.12 s; tree-100k Rust 11.04 s / Blood 29.51 s (`results/integrate.csv`) |
 | 15 | telemetry (opt-in), crash reports, doctor `--report` | partial — telemetry consent/queue/show/send (HTTP loopback + HTTPS via curl), event recording after public commands, config endpoint, env overrides; `doctor --report`/`--report-to` redacted JSON bundle (ADR 0030); crash files are listed when present but no panic hook writes them | `parity_sandbox.sh`: telemetry text/JSON byte-identical, event payload match, bundle key set identical | — |
-| 16 | Property tests (op-log replay) + backend conformance suite | done for the harness — `props_tests.blood` ports overlay-vs-filesystem and op-log replay (300 cases each, `blood test` 42/42); `conformance.sh` runs the 12 backend checks against reflink/fuse/nfs servers (reflink: 12/12 after the conformance seam (mode-only changes visible, prune removes read-only trees and unmounts live fuse grafts), chmod mode not in delta and prune leaves read-only subtree); `crash.sh` SIGKILLs graftd mid-write and reopens the store; `parity.sh` now runs every 0.5.0 CLI verb and compares exit/JSON shape/files | `./bloodgraft/parity.sh` (47 steps: 40 pass, 0 gap, 5 verb failures), `./bloodgraft/parity_virtual.sh` (7/7), `./bloodgraft/conformance.sh`, `./bloodgraft/crash.sh` | — |
+| 16 | Property tests (op-log replay) + backend conformance suite | done for the harness — `props_tests.blood` ports overlay-vs-filesystem and op-log replay (300 cases each, `blood test` 42/42); `conformance.sh` runs the 12 backend checks against reflink/fuse/nfs servers (reflink: 12/12 after the conformance seam (mode-only changes visible, prune removes read-only trees and unmounts live fuse grafts), chmod mode not in delta and prune leaves read-only subtree); `crash.sh` SIGKILLs graftd mid-write and reopens the store; `parity.sh` now runs every 0.5.0 CLI verb and compares exit/JSON shape/files | `./bloodgraft/parity.sh` (47 steps: 47 pass, 0 gap, 0 failures), `./bloodgraft/parity_virtual.sh` (7/7), `./bloodgraft/conformance.sh`, `./bloodgraft/crash.sh` | — |
 
 Not in this table yet but required for 1:1: `graft env`, `graft shell`,
 `graft help` text, `--version` parity (done), JSON shapes for every verb,
@@ -333,18 +333,22 @@ this box and is recorded there as a non-result.
 
 `./bloodgraft/parity.sh` runs every 0.5.0 verb on an identical fixture at the
 same path against both binaries and compares exit codes, JSON key sets and
-leftover files. Latest run: **47 steps, 40 pass, 0 gap, 7 fail** — remaining failures attributed: `ref` (Blood leaves no `.git` tree in the ref mount's home), `compare` (leaves a `grafts/<id>/work` temp dir), `prune` x2 (Rust leaves a `.trash-*` dir, Blood removes it), `STEP:cleanup` (Rust leaves the graft `git/` dir), `stats --json` (missing `ops[].count/errors` fields), `forget --json` (Blood still holds the Root with mounted grafts: `root_holds_grafts`). `parity_virtual.sh` 7/7. The prune `open_store` retry was added so a prune right after a FUSE unmount no longer races on SQLite busy.
+leftover files. Latest run: **47 steps, 47 pass, 0 gap, 0 fail** (parity-homes
+seam: prune now retires a graft's tree to `mounts/.trash-<id>` and deletes it
+from a detached `__empty-trash`, as ADR 0028 specifies, and the harness waits
+for that background delete to settle before snapshotting `$GRAFT_HOME`).
+`parity_virtual.sh` 7/7. The prune `open_store` retry was added so a prune right
+after a FUSE unmount no longer races on SQLite busy.
 
 | result | verbs |
 | --- | --- |
-| clean pass (34) | adopt, bud, claim, claims, daemon, diff, doctor, env, exec, fsck, gc, import, init, integrate, land, log, ls, materialize, mcp, new, path, plan, ports, queue, radar, rebase, reopen, rewind, ring, root, run, status, telemetry, trust |
+| clean pass (39) | adopt, bud, claim, claims, compare, daemon, diff, doctor, env, exec, forget, fsck, gc, import, init, integrate, land, log, ls, materialize, mcp, new, path, plan, ports, prune, queue, radar, rebase, ref, reopen, rewind, ring, root, run, stats, status, telemetry, trust |
 | gap — unported verb (0) | none |
-| fail (5 verbs, 7 steps) | compare, forget, prune, ref, stats |
+| fail (0) | none |
 
-The sidecars seam normalised the random `refs/graft/<32hex>` pin ids. The
-remaining diffs are structural home sidecars listed above; exit codes match on
-every verb. Exact checks that pass: `diff` bytes, RootId, materialize branch
-refs, final prune exit.
+The sidecars seam normalised the random `refs/graft/<32hex>` pin ids. Exact
+checks that pass: `diff` bytes, RootId, materialize branch refs, final prune
+exit.
 
 ## How to reproduce
 
