@@ -34,16 +34,11 @@ pub fn mcp_escape(s: str) -> str {
             out.push(hex_lower_byte(hi))
             out.push(hex_lower_byte(lo))
         } else if b >= 128 {
-            // pass through UTF-8 bytes
-            let start = i
+            // pass through the whole UTF-8 character
             let n: u64 = if (b & 224) == 192 { 2 } else if (b & 240) == 224 { 3 } else if (b & 248) == 240 { 4 } else { 1 }
-            let j = i
             let lim = if i + n <= s.len() { i + n } else { s.len() }
-            while j < lim {
-                out.push(s[j..j + 1].clone())
-                j += 1
-            }
-            i = j
+            out.push(s[i..lim].clone())
+            i = lim
             continue
         } else {
             out.push(s[i..i + 1].clone())
@@ -322,29 +317,20 @@ fn json_after_subcommand(name: str) -> bool {
 
 // Is this command not yet ported in bloodgraft? Returns the refusal reason.
 pub fn unavailable_reason(name: str) -> Option<str> {
-    if name == "graft_fsck" || name == "graft_stats" {
-        return .Some("$name is not yet available in bloodgraft: the daemon/state probes (graftd, stats, fsck) are not ported".clone())
-    }
     if name == "graft_ports" {
         return .Some("graft_ports is not yet available in bloodgraft: the port reader is not ported".clone())
     }
     if name == "graft_ref" || name == "graft_compare" {
-        return .Some("$name is not yet available in bloodgraft: ref grafts and the compare command need a virtual filesystem (the fuse/nfs backends are not ported)".clone())
+        return .Some("$name is not yet available in bloodgraft: ref grafts and the compare command are not ported".clone())
     }
     if name == "graft_bud" || name == "graft_ring" || name == "graft_rewind" {
-        return .Some("$name is not yet available in bloodgraft: rings and bud need a virtual graft (the fuse/nfs backends and delta writer are not ported)".clone())
+        return .Some("$name is not yet available in bloodgraft: the ring verbs (bud, ring, rewind) are not ported".clone())
     }
-    if name == "graft_materialize" || name == "graft_import" {
-        return .Some("$name is not yet available in bloodgraft: materialize/import are not ported".clone())
+    if name == "graft_import" || name == "graft_reopen" {
+        return .Some("$name is not yet available in bloodgraft: import and reopen are not ported".clone())
     }
-    if name == "graft_reopen" || name == "graft_integrate" || name == "graft_land" || name == "graft_queue" || name == "graft_rebase" {
-        return .Some("$name is not yet available in bloodgraft: the integrate queue, landing and rebase are not ported".clone())
-    }
-    if name == "graft_plan" || name == "graft_claim" || name == "graft_claims" {
-        return .Some("$name is not yet available in bloodgraft: the scheduler (plan, claims) is not ported".clone())
-    }
-    if name == "graft_env" || name == "graft_trust" || name == "graft_gc" {
-        return .Some("$name is not yet available in bloodgraft: blueprints, layer cache and trust are not ported".clone())
+    if name == "graft_plan" {
+        return .Some("graft_plan is not yet available in bloodgraft: the scheduler (plan) is not ported".clone())
     }
     Option.None
 }
@@ -582,8 +568,11 @@ pub fn build_invocation(name: str, args: std.json.Cursor) -> Result<Inv, str> {
         }
         if has_field(args, "message") {
             match word(args, "message")? {
-                .Some(m) => a.push("--message=$m"),
-                .None => (),
+                .Some(m) => {
+                    a.push("--message".clone())
+                    a.push(m.clone())
+                },
+                .None => return .Err("message must be a string".clone()),
             }
         }
         if flag(args, "squash")? { a.push("--squash".clone()) }
@@ -859,6 +848,93 @@ fn error_result(stdout: str, stderr: str, request_id: str) -> str {
     tool_error_response_from_text(text)
 }
 
+// Mirrors the Rust MCP server's result handling for commands whose failure
+// code is the JSON they printed instead of a coded stderr line: graft_integrate
+// reports the failing request's code, graft_land reports its own code and, for
+// landing_failed, the failing request's.
+fn json_failure_code(name: str, stdout: str) -> Option<(str, str)> {
+    let trimmed = stdout.trim()
+    if !(trimmed.starts_with("{") && trimmed.ends_with("}")) { return Option.None }
+    let bytes = std.bytes.of_str(trimmed)
+    let root = std.json.Cursor.new(bytes.view_of())
+    if name == "graft_integrate" {
+        let results_opt: Option<std.json.Cursor> = cfield(root, "results")
+        match results_opt {
+            .None => return Option.None,
+            .Some(results) => {
+                let total: u64 = 0
+                let failed: u64 = 0
+                let code = "".clone()
+                let it = results
+                loop {
+                    let nxt: Option<std.json.Cursor> = try { it.next_elem()? } catch { _ => break }
+                    match nxt {
+                        .None => break,
+                        .Some(el) => {
+                            total += 1
+                            let state = cursor_str(el.clone(), "state") ?? "".clone()
+                            if state != "landed" {
+                                failed += 1
+                                if code.len() == 0 {
+                                    code = cursor_str(el.clone(), "code") ?? "".clone()
+                                }
+                            }
+                        },
+                    }
+                }
+                if failed > 0 && code.len() > 0 {
+                    return Option.Some((code, "$failed of $total requests did not land; see output"))
+                }
+            },
+        }
+        return Option.None
+    }
+    if name == "graft_land" {
+        let code = cursor_str(root.clone(), "code") ?? "".clone()
+        if code.len() == 0 { return Option.None }
+        if code == "landing_failed" {
+            match cfield(root.clone(), "results") {
+                .Some(results) => {
+                    let it = results
+                    loop {
+                        let nxt: Option<std.json.Cursor> = try { it.next_elem()? } catch { _ => break }
+                        match nxt {
+                            .None => break,
+                            .Some(el) => {
+                                let state = cursor_str(el.clone(), "state") ?? "".clone()
+                                if state != "landed" {
+                                    let c = cursor_str(el.clone(), "code") ?? "".clone()
+                                    if c.len() > 0 { code = c }
+                                    break
+                                }
+                            },
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+        return Option.Some((code, "the command failed".clone()))
+    }
+    Option.None
+}
+
+fn error_result_named(name: str, stdout: str, stderr: str, request_id: str) -> str {
+    let coded = first_error_code(stderr.clone())
+    match coded {
+        .Some(_) => return error_result(stdout, stderr, request_id),
+        .None => (),
+    }
+    match json_failure_code(name, stdout.clone()) {
+        .Some(pair) => {
+            let out = stdout.trim().clone()
+            let text = "{\"code\":${jq(pair.0)},\"message\":${jq(pair.1)},\"hint\":null,\"output\":${jq(out)},\"request_id\":${jq(request_id)}}"
+            return tool_error_response_from_text(text)
+        },
+        .None => return error_result(stdout, stderr, request_id),
+    }
+}
+
 fn tool_error_response_from_text(text: str) -> str {
     "{\"content\":[{\"type\":\"text\",\"text\":${jq(text)}}],\"isError\":true}"
 }
@@ -1124,7 +1200,7 @@ fn call_tool(name: str, args: std.json.Cursor, cwd: str, seq: u64) -> str needs 
     if name == "graft_prune" && ran.stdout.trim().starts_with("would refuse to prune") {
         return error_result(ran.stdout.clone(), ran.stderr.clone(), make_request_id(seq))
     }
-    error_result(ran.stdout.clone(), ran.stderr.clone(), make_request_id(seq))
+    error_result_named(name, ran.stdout.clone(), ran.stderr.clone(), make_request_id(seq))
 }
 
 fn find_name_arg(args: Vec<str>) -> str {

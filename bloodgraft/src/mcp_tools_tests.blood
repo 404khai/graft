@@ -1,0 +1,75 @@
+namespace bloodgraft
+
+fn mcp_tools_call(name: str, args_json: str) -> Result<str, str> {
+    let bytes = std.bytes.of_str(args_json)
+    let c = std.json.Cursor.new(bytes.view_of())
+    let inv = build_invocation(name, c)?
+    .Ok(std.text.join(inv.args, " "))
+}
+
+// Every tool whose CLI command exists must not carry a "not ported" refusal.
+test "mcp wires every tool whose command exists in the binary" {
+    let samples = [
+        ("graft_fsck", "{}", "fsck --json"),
+        ("graft_stats", "{}", "stats --json"),
+        ("graft_materialize", "{\"name\":\"a\",\"branch\":\"feat/x\"}", "materialize --json a --branch feat/x"),
+        ("graft_integrate", "{\"names\":[\"a\"],\"dry_run\":true}", "integrate --json a --dry-run"),
+        ("graft_land", "{\"names\":[\"a\"],\"dry_run\":true}", "land --json a --dry-run"),
+        ("graft_queue", "{}", "queue --json"),
+        ("graft_rebase", "{\"name\":\"a\",\"onto\":\"main\"}", "rebase --json a --onto main"),
+        ("graft_claim", "{\"name\":\"a\",\"claims\":[\"src/\"]}", "claim --json a src/"),
+        ("graft_claims", "{}", "claims --json"),
+        ("graft_trust", "{\"confirm\":true}", "trust --json"),
+        ("graft_gc", "{\"dry_run\":true}", "gc --json --dry-run"),
+        ("graft_env", "{\"name\":\"a\"}", "env --json a"),
+    ]
+    for s in samples {
+        let tool = s.0
+        let args = s.1
+        let want = s.2
+        let got = mcp_tools_call(tool.clone(), args.clone()).ok() ?? "error"
+        assert got == want
+        assert unavailable_reason(tool.clone()) is .None
+    }
+}
+
+// The tools whose commands are still missing in the binary keep a refusal that
+// names what is not ported.
+test "mcp still refuses tools whose command the binary lacks" {
+    let refused = [
+        ("graft_ports", "{}"),
+        ("graft_ref", "{}"),
+        ("graft_compare", "{\"name\":\"a\",\"command\":[\"true\"]}"),
+        ("graft_bud", "{\"src\":\"a\",\"dst\":\"b\"}"),
+        ("graft_ring", "{\"name\":\"a\"}"),
+        ("graft_rewind", "{\"name\":\"a\",\"ring\":\"r\"}"),
+        ("graft_import", "{\"name\":\"a\",\"dir\":\"/tmp/x\"}"),
+        ("graft_reopen", "{\"name\":\"a\"}"),
+        ("graft_plan", "{\"task_file\":\"/tmp/t.md\"}"),
+    ]
+    for r in refused {
+        let tool = r.0
+        let args = r.1
+        let inv = mcp_tools_call(tool.clone(), args.clone())
+        match inv {
+            .Ok(_) => (),
+            .Err(_) => assert false,
+        }
+        match unavailable_reason(tool.clone()) {
+            .Some(reason) => assert reason.contains("not yet available in bloodgraft"),
+            .None => assert false,
+        }
+    }
+}
+
+test "mcp wired argument mapping matches the rust server cases" {
+    assert (mcp_tools_call("graft_fsck", "{\"quick\":true}").ok() ?? "") == "fsck --json --quick"
+    assert (mcp_tools_call("graft_materialize", "{\"name\":\"a\",\"branch\":\"feat/x\",\"message\":\"m\"}").ok() ?? "") == "materialize --json a --branch feat/x --message=m"
+    assert (mcp_tools_call("graft_integrate", "{\"names\":[\"a\"],\"onto\":\"new\",\"test\":\"cargo test\",\"squash\":true,\"dry_run\":true,\"create_branch\":true}").ok() ?? "") == "integrate --json a --onto new --test=cargo test --squash --dry-run --create-branch"
+    assert (mcp_tools_call("graft_queue", "{\"limit\":5,\"prune\":true,\"all\":true,\"dry_run\":true}").ok() ?? "") == "queue --json --limit=5 --prune --all --dry-run"
+    assert (mcp_tools_call("graft_claim", "{\"name\":\"a\",\"claims\":[\"src/\",\"lib.py::f\"]}").ok() ?? "") == "claim --json a src/ lib.py::f"
+    assert (mcp_tools_call("graft_claims", "{\"refused\":5}").ok() ?? "") == "claims --json --refused=5"
+    assert (mcp_tools_call("graft_trust", "{\"confirm\":true,\"from\":\"HEAD~1\"}").ok() ?? "") == "trust --json --from HEAD~1"
+    assert (mcp_tools_call("graft_gc", "{\"confirm\":true}").ok() ?? "") == "gc --json"
+    assert (mcp_tools_call("graft_env", "{\"name\":\"a\",\"reveal\":true,\"confirm\":true}").ok() ?? "") == "env --json a --reveal"
+}

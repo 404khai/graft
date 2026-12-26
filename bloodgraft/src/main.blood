@@ -64,7 +64,6 @@ fn run_graft(cmd: str, all: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, s
     if cmd == "bud" { return cmd_bud(ctx, rest) }
     if cmd == "ring" { return cmd_ring(ctx, rest) }
     if cmd == "rewind" { return cmd_rewind(ctx, rest) }
-    if cmd == "reflink-rings" { return fail_code("backend_unsupported", "bud, ring and rewind need a virtual graft; reflink grafts hold no delta") }
     if cmd == "nfs" { return cmd_nfs(ctx, rest) }
     if cmd == "nfs-unmount" { return cmd_nfs_unmount(ctx, rest) }
     if cmd == "radar" { return cmd_radar(ctx, rest) }
