@@ -1,0 +1,13 @@
+fixture,tool,run,seconds,code
+tree-10k,rust,1,2.861,0
+tree-10k,rust,2,2.916,0
+tree-10k,rust,3,2.562,0
+tree-10k,blood,1,5.292,0
+tree-10k,blood,2,4.312,0
+tree-10k,blood,3,5.115,0
+tree-100k,rust,1,11.083,0
+tree-100k,rust,2,11.044,0
+tree-100k,rust,3,9.307,0
+tree-100k,blood,1,30.698,0
+tree-100k,blood,2,29.514,0
+tree-100k,blood,3,29.232,0

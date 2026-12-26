@@ -37,7 +37,7 @@ Blood as it stands (no such item yet).
 | 11 | graft-blueprint: layers (`[[layer]]`, layer cache, trust) | todo — `new` refuses layer-declaring repos differently (does not build layers) | — | — |
 | 12 | graft-mcp: 37 tools + 3 resources (ADR 0088) | todo | — | — |
 | 13 | graft-daemon: graftd IPC, stats, mount lifecycle | todo | — | — |
-| 14 | graft-integrate: queue, rebase, merge, test gate, land, landing bay | todo | — | — |
+| 14 | graft-integrate: queue, rebase, merge, test gate, land, landing bay | done — `integrate`, `queue`, `rebase`, `land`, landing bay at `integrate/landing-bay`, Mergiraf/resolver/conflict verdicts, delete/modify, push rejection; gate from graft.toml runs without `graft trust` yet, push-mode PR opening needs `gh` | Rust-vs-Blood runs: different files land, same hunk conflicts, failing gate keeps graft live, dry-run, delete/modify, history+gate-edit landing match | integrate 4 grafts: tree-10k Rust 2.86 s / Blood 5.12 s; tree-100k Rust 11.04 s / Blood 29.51 s (`results/integrate.csv`) |
 | 15 | telemetry (opt-in), crash reports, doctor `--report` | todo | — | — |
 | 16 | Property tests (op-log replay) + backend conformance suite | todo | — | — |
 
