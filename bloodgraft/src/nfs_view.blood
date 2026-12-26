@@ -1,0 +1,1557 @@
+namespace bloodgraft
+
+// The virtual graft tree that the NFS server serves: the base tree from
+// Root's git object store, overlaid with layers and the graft's private
+// delta. Writes copy up into a staging file and are journaled into the
+// delta and op log once the file has been idle for IDLE_MS.
+
+pub const NFS_OK: u32 = 0
+pub const NFS3ERR_PERM: u32 = 1
+pub const NFS3ERR_NOENT: u32 = 2
+pub const NFS3ERR_IO: u32 = 5
+pub const NFS3ERR_ACCES: u32 = 13
+pub const NFS3ERR_EXIST: u32 = 17
+pub const NFS3ERR_XDEV: u32 = 18
+pub const NFS3ERR_NOTDIR: u32 = 20
+pub const NFS3ERR_ISDIR: u32 = 21
+pub const NFS3ERR_INVAL: u32 = 22
+pub const NFS3ERR_FBIG: u32 = 27
+pub const NFS3ERR_NOSPC: u32 = 28
+pub const NFS3ERR_ROFS: u32 = 30
+pub const NFS3ERR_NAMETOOLONG: u32 = 63
+pub const NFS3ERR_NOTEMPTY: u32 = 66
+pub const NFS3ERR_BADHANDLE: u32 = 10001
+pub const NFS3ERR_NOTSUPP: u32 = 10004
+pub const NFS3ERR_SERVERFAULT: u32 = 10006
+pub const NFS3ERR_STALE_LOCAL: u32 = 70
+pub const NFS3ERR_JUKEBOX: u32 = 10008
+
+pub const KIND_REG: u8 = 1
+pub const KIND_DIR: u8 = 2
+pub const KIND_LINK: u8 = 3
+pub const KIND_TOMB: u8 = 4
+
+pub const IDLE_MS: i64 = 500
+
+@derive(Copy, Show)
+pub struct NfsErr { pub code: u32 }
+
+pub fn nerr(code: u32) -> NfsErr { NfsErr { code: code } }
+
+@derive(Copy, Show)
+pub struct NAttr {
+    pub ino: u64,
+    pub ftype: u32,
+    pub mode: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub size: u64,
+    pub mtime_s: i64,
+    pub nlink: u32,
+}
+
+pub struct DEntry {
+    pub kind: u8,
+    pub blob: str,
+    pub target: str,
+    pub mode: u32,
+    pub mtime_s: i64,
+    pub size: u64,
+}
+
+pub struct Staged {
+    pub path: str,
+    pub work: str,
+    pub mode: u32,
+    pub mtime_s: i64,
+    pub dirty: bool,
+    pub last_ms: i64,
+    pub size: u64,
+}
+
+pub struct LayerEntry {
+    pub path: str,
+    pub source: str,
+}
+
+pub struct NfsView {
+    pub base_tree: str,
+    pub base_mtime_s: i64,
+    pub db: ObjectDb,
+    pub blobs_dir: str,
+    pub work_dir: str,
+    pub graft_id: str,
+    pub git_dir: str,
+    pub git_name: str,
+    pub git_base: str,
+    pub git_state: u8,
+    pub git_started_ms: i64,
+    pub uid: u32,
+    pub gid: u32,
+    pub layers: Vec<LayerEntry>,
+    pub delta: Map<str, DEntry>,
+    pub staged: Map<u64, Staged>,
+    pub ino_of: Map<str, u64>,
+    pub path_of: Map<u64, str>,
+    pub next_ino: u64,
+    pub trees: Map<str, Vec<TreeEntry>>,
+    pub sizes: Map<str, u64>,
+    pub db_path: str,
+    pub next_seq: u64,
+}
+
+fn now_ms_nfs() -> i64 needs { std.sys.Clock, std.os.Libc } {
+    std.time.wall_ns() / 1000000
+}
+
+fn join_rel(dir: str, name: str) -> str {
+    if dir.is_empty() { name.clone() } else { "$dir/$name" }
+}
+
+fn parent_rel(p: str) -> str {
+    if p.is_empty() { return "".clone() }
+    let i = p.len()
+    while i > 0 {
+        if p.byte(i - 1) == 47 {
+            return p[0..i - 1].clone()
+        }
+        i -= 1
+    }
+    "".clone()
+}
+
+fn base_rel(p: str) -> str {
+    let i = p.len()
+    while i > 0 {
+        if p.byte(i - 1) == 47 {
+            return p[i..p.len()].clone()
+        }
+        i -= 1
+    }
+    p.clone()
+}
+
+fn blake3_hex_local(b: [u8]) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(b)
+    hex_lower(h.finish())
+}
+
+fn read_blob(blobs_dir: str, sha: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    if sha.len() < 2 { return .None }
+    let p = "$blobs_dir/${sha[0..2]}/$sha"
+    read_bytes_file(p)
+}
+
+pub fn nfs_view_new(spec: NfsViewSpec) -> NfsView needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let repo = Repo { workdir: spec.root_workdir.clone(), gitdir: spec.gitdir.clone(), commondir: spec.commondir.clone() }
+    let dbj = open_object_db(repo.clone())
+    let tree = commit_tree_db(dbj, spec.base_commit.clone()) ?? "".clone()
+    let commit_ms = commit_time_ms(dbj, spec.base_commit.clone())
+    let v = NfsView {
+        base_tree: tree,
+        base_mtime_s: commit_ms / 1000,
+        db: dbj,
+        blobs_dir: spec.blobs_dir.clone(),
+        work_dir: spec.work_dir.clone(),
+        graft_id: spec.graft_id.clone(),
+        git_dir: spec.git_dir.clone(),
+        git_name: spec.name.clone(),
+        git_base: spec.base_commit.clone(),
+        git_state: 0,
+        git_started_ms: 0,
+        uid: spec.uid,
+        gid: spec.gid,
+        layers: Vec.new(),
+        delta: Map.new(),
+        staged: Map.new(),
+        ino_of: Map.new(),
+        path_of: Map.new(),
+        next_ino: 2,
+        trees: Map.new(),
+        sizes: Map.new(),
+        db_path: spec.db_path.clone(),
+        next_seq: 0,
+    }
+    v.ino_of.insert("".clone(), 1u64)
+    v.path_of.insert(1u64, "".clone())
+    v
+}
+
+pub struct NfsViewSpec {
+    pub root_workdir: str,
+    pub gitdir: str,
+    pub commondir: str,
+    pub base_commit: str,
+    pub blobs_dir: str,
+    pub work_dir: str,
+    pub git_dir: str,
+    pub graft_id: str,
+    pub name: str,
+    pub db_path: str,
+    pub uid: u32,
+    pub gid: u32,
+}
+
+fn commit_time_ms(db: ObjectDb, sha: str) -> i64 needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let obj = db_read_object(db, sha) ?? return 0
+    let text = std.text.from_utf8_slice(obj.data.view_of()) ?? return 0
+    for line in text.lines() {
+        if line.is_empty() { break }
+        if line.starts_with("committer ") || line.starts_with("author ") {
+            let sp = line.split(" ")
+            // last two tokens: "<secs> <tz>"
+            let n = sp.len()
+            if n >= 3 {
+                let secs = std.num.parse_i64(sp[n - 2].clone()) ?? 0
+                return secs * 1000
+            }
+        }
+    }
+    0
+}
+
+pub fn ino_for(mut v: NfsView, path: str) -> u64 {
+    match v.ino_of.lookup(path.clone()) {
+        .Some(i) => i,
+        .None => {
+            let i = v.next_ino
+            v.next_ino += 1
+            v.ino_of.insert(path.clone(), i)
+            v.path_of.insert(i, path.clone())
+            i
+        },
+    }
+}
+
+pub fn path_for(v: NfsView, ino: u64) -> Option<str> {
+    v.path_of.lookup(ino)
+}
+
+pub fn forget_subtree(mut v: NfsView, path: str) -> () {
+    let keys = v.ino_of.keys()
+    let prefix = "$path/"
+    let gone: Vec<str> = Vec.new()
+    for k in keys {
+        if k == path || k.starts_with(prefix.clone()) {
+            gone.push(k.clone())
+        }
+    }
+    for k in gone {
+        match v.ino_of.lookup(k.clone()) {
+            .Some(i) => {
+                v.ino_of.remove(k.clone())
+                v.path_of.remove(i)
+            },
+            .None => (),
+        }
+    }
+}
+
+fn get_tree(mut v: NfsView, tree_sha: str) -> Vec<TreeEntry> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    match v.trees.lookup(tree_sha.clone()) {
+        .Some(t) => t,
+        .None => {
+            let obj = db_read_object(v.db, tree_sha.clone()) ?? return Vec.new()
+            if obj.kind != "tree" { return Vec.new() }
+            let ents = parse_tree(obj.data.view_of())
+            v.trees.insert(tree_sha.clone(), ents.clone())
+            ents
+        },
+    }
+}
+
+fn git_lookup(mut v: NfsView, path: str) -> Option<TreeEntry> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    if path.is_empty() { return .None }
+    let parts = path.split("/")
+    let tree = v.base_tree.clone()
+    let idx: u64 = 0
+    while idx < parts.len() {
+        let name = parts[idx].clone()
+        let ents = get_tree(mut v, tree.clone())
+        let found: Option<TreeEntry> = .None
+        for e in ents {
+            if e.name == name {
+                found = .Some(e.clone())
+                break
+            }
+        }
+        match found {
+            .None => return .None,
+            .Some(e) => {
+                if idx + 1 == parts.len() {
+                    return .Some(e)
+                }
+                if e.mode != "40000" && e.mode != "040000" { return .None }
+                tree = e.sha.clone()
+                idx += 1
+            },
+        }
+    }
+    .None
+}
+
+fn layer_lookup(v: NfsView, path: str) -> Option<LayerNode> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    for l in v.layers {
+        if path == l.path {
+            let st = try { std.sys.Fs.lstat(l.source.clone())? } catch { _ => continue }
+            return .Some(host_node(st, l.source.clone(), ""))
+        }
+        let prefix = "${l.path}/"
+        if path.starts_with(prefix.clone()) {
+            let rest = path[l.path.len() + 1..path.len()].clone()
+            let hp = path_join(l.source.clone(), rest.clone())
+            let st = try { std.sys.Fs.lstat(hp.clone())? } catch { _ => continue }
+            return .Some(host_node(st, hp, ""))
+        }
+    }
+    .None
+}
+
+pub struct LayerNode {
+    pub kind: u8,
+    pub mode: u32,
+    pub target: str,
+    pub host_path: str,
+    pub size: u64,
+    pub mtime_s: i64,
+}
+
+fn host_node(st: std.sys.Stat, host_path: str, target: str) -> LayerNode needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let k: u8 = if st.kind == std.sys.FileKind.Dir { KIND_DIR } else if st.kind == std.sys.FileKind.Symlink { KIND_LINK } else { KIND_REG }
+    let t = target.clone()
+    if k == KIND_LINK && t.is_empty() {
+        t = try { std.sys.Fs.read_link(host_path.clone())? } catch { _ => "".clone() }
+    }
+    LayerNode { kind: k, mode: st.mode.to_u32(), target: t.clone(), host_path: host_path.clone(), size: st.len, mtime_s: st.modified.ns / 1000000000 }
+}
+
+fn git_mode(mode: str) -> u32 {
+    if mode == "100755" { 493 } else if mode == "120000" { 41471 } else if mode == "40000" || mode == "040000" { 16877 } else { 420 }
+}
+
+fn git_kind(mode: str) -> u8 {
+    if mode == "40000" || mode == "040000" { KIND_DIR } else if mode == "120000" { KIND_LINK } else { KIND_REG }
+}
+
+fn tombstone_ancestor(v: NfsView, path: str) -> bool {
+    let p = path.clone()
+    while !p.is_empty() {
+        match v.delta.lookup(p.clone()) {
+            .Some(e) => {
+                if e.kind == KIND_TOMB { return true }
+                if p != path && e.kind != KIND_DIR { return true }
+            },
+            .None => (),
+        }
+        p = parent_rel(p.clone())
+    }
+    false
+}
+
+// Whether `path` exists in the merged tree (delta, layer, base tree).
+pub fn node_kind(mut v: NfsView, path: str) -> Option<u8> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    if path.is_empty() { return .Some(KIND_DIR) }
+    if tombstone_ancestor(v, path.clone()) { return .None }
+    match v.delta.lookup(path.clone()) {
+        .Some(e) => {
+            if e.kind == KIND_TOMB { .None } else { .Some(e.kind) }
+        },
+        .None => {
+            if layer_lookup(v, path.clone()) is .Some(l) { return .Some(l.kind) }
+            match git_lookup(mut v, path.clone()) {
+                .Some(e) => .Some(git_kind(e.mode.clone())),
+                .None => .None,
+            }
+        },
+    }
+}
+
+fn blob_size(mut v: NfsView, sha: str) -> u64 needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    match v.sizes.lookup(sha.clone()) {
+        .Some(s) => s,
+        .None => {
+            if sha.len() >= 2 {
+                let bp = "${v.blobs_dir.clone()}/${sha[0..2]}/$sha"
+                if exists(bp.clone()) {
+                    let st = try { std.sys.Fs.lstat(bp)? } catch { _ => return 0 }
+                    v.sizes.insert(sha.clone(), st.len)
+                    return st.len
+                }
+            }
+            let obj = db_read_object(v.db, sha.clone()) ?? return 0
+            let n = obj.data.len()
+            v.sizes.insert(sha.clone(), n)
+            n
+        },
+    }
+}
+
+pub fn attr_of(mut v: NfsView, ino: u64) -> Result<NAttr, NfsErr> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let path = path_for(v, ino) ?? return .Err(nerr(NFS3ERR_BADHANDLE))
+    attr_of_path(mut v, path, ino)
+}
+
+pub fn attr_of_path(mut v: NfsView, path: str, ino: u64) -> Result<NAttr, NfsErr> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    if path.is_empty() { return .Ok(NAttr { ino: ino, ftype: 2, mode: 16877, uid: v.uid, gid: v.gid, size: 4096, mtime_s: v.base_mtime_s, nlink: 2 }) }
+    if is_git_path(path.clone()) {
+        git_ready_or_err(mut v)?
+        let host = host_path_of(v, path.clone())
+        return host_attr(v, ino, host)
+    }
+    // staged files first
+    match v.staged.lookup(ino) {
+        .Some(st) => {
+            let sz = file_len(st.work.clone())
+            return .Ok(NAttr { ino: ino, ftype: 1, mode: st.mode, uid: v.uid, gid: v.gid, size: sz, mtime_s: st.mtime_s, nlink: 1 })
+        },
+        .None => (),
+    }
+    if tombstone_ancestor(v, path.clone()) { return .Err(nerr(NFS3ERR_NOENT)) }
+    match v.delta.lookup(path.clone()) {
+        .Some(e) => {
+            if e.kind == KIND_TOMB { return .Err(nerr(NFS3ERR_NOENT)) }
+            if e.kind == KIND_DIR {
+                return .Ok(NAttr { ino: ino, ftype: 2, mode: e.mode, uid: v.uid, gid: v.gid, size: 4096, mtime_s: e.mtime_s, nlink: 2 })
+            }
+            if e.kind == KIND_LINK {
+                return .Ok(NAttr { ino: ino, ftype: 5, mode: e.mode, uid: v.uid, gid: v.gid, size: e.target.len(), mtime_s: e.mtime_s, nlink: 1 })
+            }
+            let sz = if e.blob.len() > 0 { blob_size(mut v, e.blob.clone()) } else { e.size }
+            return .Ok(NAttr { ino: ino, ftype: 1, mode: e.mode, uid: v.uid, gid: v.gid, size: sz, mtime_s: e.mtime_s, nlink: 1 })
+        },
+        .None => (),
+    }
+    if layer_lookup(v, path.clone()) is .Some(l) {
+        let ft: u32 = if l.kind == KIND_DIR { 2 } else if l.kind == KIND_LINK { 5 } else { 1 }
+        let sz = if l.kind == KIND_LINK { l.target.len() } else { l.size }
+        return .Ok(NAttr { ino: ino, ftype: ft, mode: l.mode, uid: v.uid, gid: v.gid, size: sz, mtime_s: l.mtime_s, nlink: 1 })
+    }
+    match git_lookup(mut v, path.clone()) {
+        .Some(e) => {
+            let k = git_kind(e.mode.clone())
+            let m = git_mode(e.mode.clone())
+            if k == KIND_DIR {
+                return .Ok(NAttr { ino: ino, ftype: 2, mode: m, uid: v.uid, gid: v.gid, size: 4096, mtime_s: v.base_mtime_s, nlink: 2 })
+            }
+            if k == KIND_LINK {
+                let obj = db_read_object(v.db, e.sha.clone()) ?? return .Err(nerr(NFS3ERR_IO))
+                let t = std.text.from_utf8_slice(obj.data.view_of()) ?? ""
+                return .Ok(NAttr { ino: ino, ftype: 5, mode: m, uid: v.uid, gid: v.gid, size: t.len(), mtime_s: v.base_mtime_s, nlink: 1 })
+            }
+            let sz = blob_size(mut v, e.sha.clone())
+            .Ok(NAttr { ino: ino, ftype: 1, mode: m, uid: v.uid, gid: v.gid, size: sz, mtime_s: v.base_mtime_s, nlink: 1 })
+        },
+        .None => .Err(nerr(NFS3ERR_NOENT)),
+    }
+}
+
+fn file_len(path: str) -> u64 needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let st = try { std.sys.Fs.lstat(path)? } catch { _ => return 0 }
+    st.len
+}
+
+pub fn lookup_name(mut v: NfsView, dir_ino: u64, name: str) -> Result<(u64, NAttr), NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let dir = path_for(v, dir_ino) ?? return .Err(nerr(NFS3ERR_BADHANDLE))
+    if name == "." {
+        let a = attr_of_path(mut v, dir.clone(), dir_ino)?
+        return .Ok((dir_ino, a))
+    }
+    if name == ".." {
+        let p = parent_rel(dir.clone())
+        let pino = ino_for(mut v, p.clone())
+        let a = attr_of_path(mut v, p, pino)?
+        return .Ok((pino, a))
+    }
+    if dir == ".git" || dir.starts_with(".git/") {
+        git_ready_or_err(mut v)?
+        let host = host_path_of(v, dir.clone())
+        let child_host = path_join(host.clone(), name.clone())
+        let child = join_rel(dir.clone(), name.clone())
+        let cino = ino_for(mut v, child.clone())
+        match host_attr(v, cino, child_host.clone()) {
+            .Ok(a) => return .Ok((cino, a)),
+            .Err(_) => return .Err(nerr(NFS3ERR_NOENT)),
+        }
+    }
+    // .git is the graft's own git dir once built
+    if name == ".git" && dir.is_empty() {
+        return git_lookup_root(mut v)
+    }
+    let dk = node_kind(mut v, dir.clone()) ?? return .Err(nerr(NFS3ERR_NOENT))
+    if dk != KIND_DIR { return .Err(nerr(NFS3ERR_NOTDIR)) }
+    let child = join_rel(dir.clone(), name.clone())
+    match node_kind(mut v, child.clone()) {
+        .Some(_) => {
+            let ino = ino_for(mut v, child.clone())
+            let a = attr_of_path(mut v, child, ino)?
+            .Ok((ino, a))
+        },
+        .None => .Err(nerr(NFS3ERR_NOENT)),
+    }
+}
+
+// ---- .git handling ---------------------------------------------------------
+
+fn git_marker_ready(v: NfsView) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    exists(path_join(v.git_dir.clone(), "index"))
+}
+
+fn git_marker_failed(v: NfsView) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    exists(path_join(v.git_dir.clone(), ".failed"))
+}
+
+fn git_lookup_root(mut v: NfsView) -> Result<(u64, NAttr), NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    ensure_git_ready(mut v)?
+    let ino = ino_for(mut v, ".git".clone())
+    let a = NAttr { ino: ino, ftype: 2, mode: 16877, uid: v.uid, gid: v.gid, size: 4096, mtime_s: now_ms_nfs() / 1000, nlink: 2 }
+    .Ok((ino, a))
+}
+
+// Answers EAGAIN until the background build of .git finishes and EIO if it
+// failed, as the Rust NFS adapter does (JUKEBOX over the wire).
+fn ensure_git_ready(mut v: NfsView) -> Result<(), NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if git_marker_ready(v) { return .Ok(()) }
+    if git_marker_failed(v) { return .Err(nerr(NFS3ERR_IO)) }
+    if v.git_state == 0 {
+        v.git_state = 1
+        v.git_started_ms = now_ms_nfs()
+        build_git_dir_start(mut v)
+        return .Err(nerr(NFS3ERR_JUKEBOX))
+    }
+    if v.git_state == 1 {
+        if git_marker_ready(v) { v.git_state = 2; return .Ok(()) }
+        if git_marker_failed(v) { v.git_state = 3; return .Err(nerr(NFS3ERR_IO)) }
+        return .Err(nerr(NFS3ERR_JUKEBOX))
+    }
+    if v.git_state == 2 { return .Ok(()) }
+    .Err(nerr(NFS3ERR_IO))
+}
+
+fn build_git_dir_start(mut v: NfsView) needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    // Build synchronously on the first ensure and report JUKEBOX once: the
+    // client retries and finds the index. A failure leaves .failed so every
+    // later access is EIO.
+    let args: Vec<str> = Vec.new()
+    args.push(v.git_dir.clone())
+    args.push(v.git_name.clone())
+    args.push(v.git_base.clone())
+    args.push(v.db.repo.workdir.clone())
+    args.push(v.db.repo.commondir.clone())
+    args.push(v.base_tree.clone())
+    args.push("${v.base_mtime_s}".clone())
+    std.sys.Fs.make_dir_all(v.git_dir.clone()) catch { _ => () }
+    let _ = write_bytes(path_join(v.git_dir.clone(), ".building"), std.bytes.of_str("1"), 420)
+    let ok = build_git_dir(args)
+    if ok {
+        std.sys.Fs.remove(path_join(v.git_dir.clone(), ".building")) catch { _ => () }
+    }
+}
+
+// Builds the graft's private git directory (HEAD, branch ref, alternates,
+// index from the base tree) — the same layout the Rust adapter writes.
+pub fn build_git_dir(args: Vec<str>) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    if args.len() < 7 { return false }
+    let gitdir = args[0].clone()
+    let name = args[1].clone()
+    let base = args[2].clone()
+    let workdir = args[3].clone()
+    let commondir = args[4].clone()
+    let tree_sha = args[5].clone()
+    let commit_s = std.num.parse_i64(args[6].clone()) ?? 0
+    let repo = Repo { workdir: workdir.clone(), gitdir: gitdir.clone(), commondir: commondir.clone() }
+    build_git_dir_inner(gitdir, name, base, repo, tree_sha, commit_s)
+}
+
+fn build_git_dir_inner(gitdir: str, name: str, base: str, repo: Repo, tree_sha: str, commit_s: i64) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let branch = "graft/$name"
+    let refs = path_join(gitdir.clone(), "refs/heads/graft")
+    std.sys.Fs.make_dir_all(refs.clone()) catch { _ => return false }
+    std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "objects/info")) catch { _ => return false }
+    std.sys.Fs.make_dir_all(path_join(gitdir.clone(), "info")) catch { _ => return false }
+    let head_text = "ref: refs/heads/$branch\n"
+    if write_bytes(path_join(gitdir.clone(), "HEAD"), std.bytes.of_str(head_text), 420).is_err() { return false }
+    if write_bytes(path_join(gitdir.clone(), "refs/heads/$branch"), std.bytes.of_str("$base\n"), 420).is_err() { return false }
+    let objects = path_join(repo.commondir.clone(), "objects")
+    if write_bytes(path_join(gitdir.clone(), "objects/info/alternates"), std.bytes.of_str("$objects\n"), 420).is_err() { return false }
+    let cfg = "[core]\n    bare = false\n    logallrefupdates = true\n    checkStat = minimal\n    trustctime = false\n[remote \"root\"]\n    url = ${repo.workdir}\n"
+    if write_bytes(path_join(gitdir.clone(), "config"), std.bytes.of_str(cfg), 420).is_err() { return false }
+    let dbj = open_object_db(repo.clone())
+    let files = flatten_tree_db(dbj, tree_sha.clone())
+    write_virtual_index(gitdir, mut files, commit_s)
+}
+
+fn write_virtual_index(gitdir: str, mut entries: Vec<TreeFile>, commit_s: i64) -> bool needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    entries.sort_by { a, b => if a.path < b.path { .Less } else if a.path > b.path { .Greater } else { .Equal } }
+    let buf: Vec<u8> = Vec.with_capacity<u8>(4096)
+    buf.push_bytes(std.bytes.of_str("DIRC").view_of())
+    buf.push_bytes(nfs_be32(2).view_of())
+    buf.push_bytes(nfs_be32(entries.len().to_u32()).view_of())
+    for f in entries {
+        buf.push_bytes(nfs_be32(commit_s.to_u32()).view_of())
+        buf.push_bytes(nfs_be32(0).view_of())
+        buf.push_bytes(nfs_be32(commit_s.to_u32()).view_of())
+        buf.push_bytes(nfs_be32(0).view_of())
+        buf.push_bytes(nfs_be32(0).view_of())
+        buf.push_bytes(nfs_be32(0).view_of())
+        let mode_oct: u32 = if f.mode == "100755" { 33261 } else if f.mode == "120000" { 40960 } else if f.mode == "160000" { 57344 } else { 33188 }
+        buf.push_bytes(nfs_be32(mode_oct).view_of())
+        buf.push_bytes(nfs_be32(0).view_of())
+        buf.push_bytes(nfs_be32(0).view_of())
+        let sz: u32 = 0
+        buf.push_bytes(nfs_be32(sz).view_of())
+        let sha_bytes = to_hex_bytes(f.sha.clone()) ?? Vec.new()
+        buf.push_bytes(sha_bytes.view_of())
+        let name_len = if f.path.len() < 4095 { f.path.len().to_u16() } else { 4095 }
+        buf.push_bytes(nfs_be16(name_len).view_of())
+        buf.push_bytes(std.bytes.of_str(f.path.clone()).view_of())
+        buf.push(0)
+        let padded = 62 + f.path.len() + 1
+        let need = (8 - (padded % 8)) % 8
+        let k: u64 = 0
+        while k < need {
+            buf.push(0)
+            k += 1
+        }
+    }
+    let digest = std.crypto.sha1(buf.view_of())
+    buf.push_bytes(digest)
+    write_bytes(path_join(gitdir.clone(), "index"), buf, 420).is_ok()
+}
+
+fn nfs_be32(v: u32) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(4)
+    b.push((v >> 24).to_u8())
+    b.push(((v >> 16) & 0xff).to_u8())
+    b.push(((v >> 8) & 0xff).to_u8())
+    b.push((v & 0xff).to_u8())
+    b
+}
+
+fn nfs_be16(v: u16) -> Vec<u8> {
+    let b: Vec<u8> = Vec.with_capacity<u8>(2)
+    b.push((v >> 8).to_u8())
+    b.push((v & 0xff).to_u8())
+    b
+}
+
+// ---- directory listing -----------------------------------------------------
+
+pub struct DirEnt {
+    pub name: str,
+    pub ino: u64,
+    pub attr: NAttr,
+}
+
+fn is_git_path(p: str) -> bool {
+    p == ".git" || p.starts_with(".git/")
+}
+
+fn git_rest(p: str) -> str {
+    if p == ".git" { "".clone() } else { p[5..p.len()].clone() }
+}
+
+fn host_path_of(v: NfsView, p: str) -> str {
+    let rest = git_rest(p.clone())
+    if rest.is_empty() { v.git_dir.clone() } else { path_join(v.git_dir.clone(), rest.clone()) }
+}
+
+fn kind_of_filekind(k: std.sys.FileKind) -> u8 {
+    if k == std.sys.FileKind.Dir { KIND_DIR } else if k == std.sys.FileKind.Symlink { KIND_LINK } else { KIND_REG }
+}
+
+fn host_attr(v: NfsView, ino: u64, host: str) -> Result<NAttr, NfsErr> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let st = try { std.sys.Fs.lstat(host.clone())? } catch { _ => return .Err(nerr(NFS3ERR_NOENT)) }
+    let k = kind_of_filekind(st.kind)
+    let ft: u32 = if k == KIND_DIR { 2 } else if k == KIND_LINK { 5 } else { 1 }
+    .Ok(NAttr { ino: ino, ftype: ft, mode: st.mode.to_u32(), uid: v.uid, gid: v.gid, size: st.len, mtime_s: st.modified.ns / 1000000000, nlink: 1 })
+}
+
+fn git_ready_or_err(mut v: NfsView) -> Result<(), NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    ensure_git_ready(mut v)
+}
+
+pub fn read_dir(mut v: NfsView, dir_ino: u64) -> Result<Vec<DirEnt>, NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let dir = path_for(v, dir_ino) ?? return .Err(nerr(NFS3ERR_BADHANDLE))
+    if is_git_path(dir.clone()) {
+        git_ready_or_err(mut v)?
+        let host = host_path_of(v, dir.clone())
+        let st = try { std.sys.Fs.lstat(host.clone())? } catch { _ => return .Err(nerr(NFS3ERR_NOENT)) }
+        if st.kind != std.sys.FileKind.Dir { return .Err(nerr(NFS3ERR_NOTDIR)) }
+        let items = try { std.sys.Fs.list(host.clone())? } catch { _ => return .Err(nerr(NFS3ERR_IO)) }
+        let out: Vec<DirEnt> = Vec.new()
+        for it in items {
+            let child = join_rel(dir.clone(), it.name.clone())
+            let cino = ino_for(mut v, child.clone())
+            match host_attr(v, cino, path_join(host.clone(), it.name.clone())) {
+                .Ok(attr) => out.push(DirEnt { name: it.name.clone(), ino: cino, attr: attr }),
+                .Err(_) => continue,
+            }
+        }
+        out.sort_by { a, b => if a.ino < b.ino { .Less } else if a.ino > b.ino { .Greater } else { .Equal } }
+        return .Ok(out)
+    }
+    let dk = node_kind(mut v, dir.clone()) ?? return .Err(nerr(NFS3ERR_NOENT))
+    if dk != KIND_DIR { return .Err(nerr(NFS3ERR_NOTDIR)) }
+    let names: Set<str> = Set.new()
+    let dir_key = dir.clone()
+    // lower entries from the base tree
+    if dir_key.is_empty() {
+        let root_tree = v.base_tree.clone()
+        let ents = get_tree(mut v, root_tree)
+        for t in ents {
+            names.insert(t.name.clone())
+        }
+    } else {
+        match git_lookup(mut v, dir_key.clone()) {
+            .Some(e) => {
+                let ents = get_tree(mut v, e.sha.clone())
+                for t in ents {
+                    names.insert(t.name.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    // layer entries
+    for l in v.layers {
+        if l.path == dir_key {
+            let items = std.sys.Fs.list(l.source.clone()) ?? Vec.new()
+            for it in items {
+                names.insert(it.name.clone())
+            }
+        } else if l.path.starts_with("$dir_key/") {
+            let rest = l.path[dir_key.len() + 1..l.path.len()].clone()
+            if !rest.contains("/") {
+                names.insert(rest.clone())
+            }
+        }
+    }
+    // delta entries directly under this directory
+    let dkeys = v.delta.keys()
+    for k in dkeys {
+        if parent_rel(k.clone()) == dir_key {
+            names.insert(base_rel(k.clone()))
+        }
+    }
+    // staged files not yet journaled
+    let skeys = v.staged.keys()
+    for si in skeys {
+        match v.staged.lookup(si) {
+            .Some(st) => {
+                if parent_rel(st.path.clone()) == dir_key {
+                    names.insert(base_rel(st.path.clone()))
+                }
+            },
+            .None => (),
+        }
+    }
+    if dir.is_empty() {
+        names.insert(".git".clone())
+    }
+    let out: Vec<DirEnt> = Vec.new()
+    let name_list = names.items_view()
+    for nm in name_list {
+        let child = join_rel(dir.clone(), nm.clone())
+        if node_kind(mut v, child.clone()) is .None {
+            // maybe staged
+            match staged_for_path(v, child.clone()) {
+                .Some(_) => (),
+                .None => continue,
+            }
+        }
+        let cino = ino_for(mut v, child.clone())
+        match attr_of_path(mut v, child.clone(), cino) {
+            .Ok(a) => out.push(DirEnt { name: nm.clone(), ino: cino, attr: a }),
+            .Err(_) => (),
+        }
+    }
+    out.sort_by { a, b => if a.ino < b.ino { .Less } else if a.ino > b.ino { .Greater } else { .Equal } }
+    .Ok(out)
+}
+
+pub fn staged_for_path(v: NfsView, path: str) -> Option<(u64, Staged)> {
+    let keys = v.staged.keys()
+    for k in keys {
+        match v.staged.lookup(k.clone()) {
+            .Some(st) => {
+                if st.path == path { return .Some((k.clone(), st)) }
+            },
+            .None => (),
+        }
+    }
+    .None
+}
+
+// ---- reading files ---------------------------------------------------------
+
+fn read_host_range(path: str, off: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let fd = try { std.sys.Fs.open(path.clone(), .Read)? } catch { _ => return .None }
+    let into = std.bytes.Bytes.with_capacity(len)
+    let n = try { std.sys.Fs.read_at(fd, off, len, mut into)? } catch { _ => 0 }
+    std.sys.Fs.close_quiet(fd)
+    let all = into.view_of()
+    if n == 0 { return .Some(Vec.new()) }
+    let take = if n < all.len() { n } else { all.len() }
+    let out: Vec<u8> = Vec.with_capacity<u8>(take)
+    out.push_bytes(all[0..take])
+    .Some(out)
+}
+
+fn git_blob_range(mut v: NfsView, sha: str, off: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let obj = db_read_object(v.db, sha.clone()) ?? return .None
+    let data = obj.data
+    if off >= data.len() { return .Some(Vec.new()) }
+    let end0 = if off + len > data.len() { data.len() } else { off + len }
+    let out: Vec<u8> = Vec.with_capacity<u8>(end0 - off)
+    out.push_bytes(data.view_of()[off..end0])
+    .Some(out)
+}
+
+fn blob_range(blobs_dir: str, sha: str, off: u64, len: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    if sha.len() < 2 { return .None }
+    read_host_range("$blobs_dir/${sha[0..2]}/$sha", off, len)
+}
+
+pub fn nfs_read_file(mut v: NfsView, ino: u64, off: u64, count: u64) -> Result<Vec<u8>, NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let path = path_for(v, ino) ?? return .Err(nerr(NFS3ERR_BADHANDLE))
+    nfs_read_file_path(mut v, path, ino, off, count)
+}
+
+fn nfs_read_file_path(mut v: NfsView, path: str, ino: u64, off: u64, count: u64) -> Result<Vec<u8>, NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if is_git_path(path.clone()) {
+        git_ready_or_err(mut v)?
+        let host = host_path_of(v, path.clone())
+        let st = try { std.sys.Fs.lstat(host.clone())? } catch { _ => return .Err(nerr(NFS3ERR_NOENT)) }
+        if st.kind == std.sys.FileKind.Dir { return .Err(nerr(NFS3ERR_ISDIR)) }
+        match read_host_range(host.clone(), off, count) {
+            .Some(d) => return .Ok(d),
+            .None => return .Err(nerr(NFS3ERR_IO)),
+        }
+    }
+    match v.staged.lookup(ino) {
+        .Some(st) => {
+            if st.path != path { return .Err(nerr(NFS3ERR_STALE_LOCAL)) }
+            match read_host_range(st.work.clone(), off, count) {
+                .Some(d) => return .Ok(d),
+                .None => return .Err(nerr(NFS3ERR_IO)),
+            }
+        },
+        .None => (),
+    }
+    if tombstone_ancestor(v, path.clone()) { return .Err(nerr(NFS3ERR_NOENT)) }
+    match v.delta.lookup(path.clone()) {
+        .Some(e) => {
+            if e.kind == KIND_DIR { return .Err(nerr(NFS3ERR_ISDIR)) }
+            if e.kind == KIND_TOMB { return .Err(nerr(NFS3ERR_NOENT)) }
+            if e.kind == KIND_LINK { return .Err(nerr(NFS3ERR_INVAL)) }
+            if e.blob.len() > 0 {
+                return match blob_range(v.blobs_dir.clone(), e.blob.clone(), off, count) {
+                    .Some(d) => .Ok(d),
+                    .None => .Err(nerr(NFS3ERR_IO)),
+                }
+            }
+            let data = match git_lookup(mut v, path.clone()) {
+                .Some(ge) => git_blob_range(mut v, ge.sha.clone(), off, count) ?? Vec.new(),
+                .None => Vec.new(),
+            }
+            return .Ok(data)
+        },
+        .None => (),
+    }
+    if layer_lookup(v, path.clone()) is .Some(l) {
+        if l.kind == KIND_DIR { return .Err(nerr(NFS3ERR_ISDIR)) }
+        match read_host_range(l.host_path.clone(), off, count) {
+            .Some(d) => return .Ok(d),
+            .None => return .Err(nerr(NFS3ERR_IO)),
+        }
+    }
+    match git_lookup(mut v, path.clone()) {
+        .Some(e) => {
+            if git_kind(e.mode.clone()) == KIND_DIR { return .Err(nerr(NFS3ERR_ISDIR)) }
+            if git_kind(e.mode.clone()) == KIND_LINK { return .Err(nerr(NFS3ERR_INVAL)) }
+            match git_blob_range(mut v, e.sha.clone(), off, count) {
+                .Some(d) => .Ok(d),
+                .None => .Err(nerr(NFS3ERR_IO)),
+            }
+        },
+        .None => .Err(nerr(NFS3ERR_NOENT)),
+    }
+}
+
+pub fn read_link(mut v: NfsView, ino: u64) -> Result<str, NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let path = path_for(v, ino) ?? return .Err(nerr(NFS3ERR_BADHANDLE))
+    if tombstone_ancestor(v, path.clone()) { return .Err(nerr(NFS3ERR_NOENT)) }
+    match v.delta.lookup(path.clone()) {
+        .Some(e) => {
+            if e.kind == KIND_LINK { return .Ok(e.target.clone()) }
+            if e.kind == KIND_REG || e.kind == KIND_DIR { return .Err(nerr(NFS3ERR_INVAL)) }
+            return .Err(nerr(NFS3ERR_NOENT))
+        },
+        .None => (),
+    }
+    if layer_lookup(v, path.clone()) is .Some(l) {
+        if l.kind == KIND_LINK { return .Ok(l.target.clone()) }
+        return .Err(nerr(NFS3ERR_INVAL))
+    }
+    match git_lookup(mut v, path.clone()) {
+        .Some(e) => {
+            if git_kind(e.mode.clone()) != KIND_LINK { return .Err(nerr(NFS3ERR_INVAL)) }
+            let obj = db_read_object(v.db, e.sha.clone()) ?? return .Err(nerr(NFS3ERR_IO))
+            .Ok(std.text.from_utf8_slice(obj.data.view_of()) ?? "".clone())
+        },
+        .None => .Err(nerr(NFS3ERR_NOENT)),
+    }
+}
+
+// ---- write path, staging and journaling ------------------------------------
+
+fn work_path(v: NfsView, ino: u64) -> str {
+    path_join(v.work_dir.clone(), "${ino}")
+}
+
+fn make_blob(mut v: NfsView, data: [u8]) -> Option<str> needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let hash = blake3_hex_local(data)
+    let dir = "${
+        v.blobs_dir.clone()}/${hash[0..2]}"
+    std.sys.Fs.make_dir_all(dir.clone()) catch { _ => () }
+    let p = "$dir/$hash"
+    if !exists(p.clone()) {
+        let w = write_bytes(p, bytes_to_vec(data), 420)
+        if w.is_err() { return .None }
+    }
+    .Some(hash)
+}
+
+fn db_delta_put(mut db: bsqlite.Database, gid: str, path: str, kind: str, blob: str, target: str, mode: u32, mtime: i64, opaque: u32) -> () needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let bp = std.bytes.of_str(path.clone())
+    let bt = std.bytes.of_str(target.clone())
+    let blob_val = if blob.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(blob.clone()) }
+    let target_val = if target.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.blob(bt.view_of()) }
+    let sql = "INSERT INTO delta (graft_id, path, kind, blob, lower, target, mode, mtime, opaque) VALUES (?1, ?2, ?3, ?4, NULL, ?5, ?6, ?7, ?8) ON CONFLICT(graft_id, path) DO UPDATE SET kind=excluded.kind, blob=excluded.blob, lower=NULL, target=excluded.target, mode=excluded.mode, mtime=excluded.mtime, opaque=excluded.opaque"
+    let _ = exec_params(mut db, sql, [
+        bsqlite.OwnedVal.text(gid.clone()),
+        bsqlite.OwnedVal.blob(bp.view_of()),
+        bsqlite.OwnedVal.text(kind.clone()),
+        blob_val,
+        target_val,
+        bsqlite.OwnedVal.Int(mode.to_i64()),
+        bsqlite.OwnedVal.Int(mtime),
+        bsqlite.OwnedVal.Int(opaque.to_i64()),
+    ])
+}
+
+fn db_delta_del(mut db: bsqlite.Database, gid: str, path: str) -> () needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let bp = std.bytes.of_str(path.clone())
+    let _ = exec_params(mut db, "DELETE FROM delta WHERE graft_id = ?1 AND path = ?2", [
+        bsqlite.OwnedVal.text(gid.clone()),
+        bsqlite.OwnedVal.blob(bp.view_of()),
+    ])
+}
+
+fn log_op(mut v: NfsView, mut db: bsqlite.Database, kind: str, path: str, path_to: str, blob: str, mode: u32, mtime: i64, target: str) -> () needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    v.next_seq += 1
+    let seq = v.next_seq
+    let bp = std.bytes.of_str(path.clone())
+    let bto = std.bytes.of_str(path_to.clone())
+    let bt = std.bytes.of_str(target.clone())
+    let path_to_val = if path_to.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.blob(bto.view_of()) }
+    let blob_val = if blob.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(blob.clone()) }
+    let target_val = if target.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.blob(bt.view_of()) }
+    let sql = "INSERT INTO op_log (graft_id, seq, at, kind, path, path_to, blob, actor, mode, mtime, target, to_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?8, ?9, ?10, NULL)"
+    let _ = exec_params(mut db, sql, [
+        bsqlite.OwnedVal.text(v.graft_id.clone()),
+        bsqlite.OwnedVal.Int(seq.to_i64()),
+        bsqlite.OwnedVal.Int(now_ms_nfs()),
+        bsqlite.OwnedVal.text(kind.clone()),
+        bsqlite.OwnedVal.blob(bp.view_of()),
+        path_to_val,
+        blob_val,
+        bsqlite.OwnedVal.Int(mode.to_i64()),
+        bsqlite.OwnedVal.Int(mtime),
+        target_val,
+    ])
+}
+
+fn copy_up(mut v: NfsView, ino: u64, path: str, truncate: bool) -> Result<(), NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    match v.staged.lookup(ino) {
+        .Some(st) => {
+            if truncate {
+                let work = st.work.clone()
+                let fd = try { std.sys.Fs.open(work.clone(), .ReadWrite)? } catch { _ => return .Err(nerr(NFS3ERR_IO)) }
+                std.sys.Fs.truncate(fd, 0) catch { _ => () }
+                std.sys.Fs.close_quiet(fd)
+                let st2 = st
+                st2.dirty = true
+                st2.size = 0
+                st2.last_ms = now_ms_nfs()
+                v.staged.insert(ino, move st2)
+            }
+            return .Ok(())
+        },
+        .None => (),
+    }
+    let data: Vec<u8> = if truncate { Vec.new() } else {
+        match nfs_read_file_path(mut v, path.clone(), ino, 0, 1073741824) {
+            .Ok(d) => d,
+            .Err(_) => Vec.new(),
+        }
+    }
+    let mode: u32 = match attr_of_path(mut v, path.clone(), ino) {
+        .Ok(a) => a.mode,
+        .Err(_) => 420,
+    }
+    std.sys.Fs.make_dir_all(v.work_dir.clone()) catch { _ => () }
+    let work = work_path(v, ino)
+    if write_bytes(work.clone(), data.clone(), 384).is_err() { return .Err(nerr(NFS3ERR_IO)) }
+    v.staged.insert(ino, Staged { path: path.clone(), work: work, mode: mode, mtime_s: now_ms_nfs() / 1000, dirty: false, last_ms: now_ms_nfs(), size: data.len() })
+    .Ok(())
+}
+
+pub fn write_ino(mut v: NfsView, ino: u64, off: u64, data: [u8]) -> Result<NAttr, NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let path = path_for(v, ino) ?? return .Err(nerr(NFS3ERR_BADHANDLE))
+    if is_git_path(path.clone()) {
+        git_ready_or_err(mut v)?
+        let host = host_path_of(v, path.clone())
+        let fd = try { std.sys.Fs.open(host.clone(), .ReadWrite)? } catch { _ => return .Err(nerr(NFS3ERR_IO)) }
+        let _n = try { std.sys.Fs.write_at(fd, off, data)? } catch { _ => 0 }
+        std.sys.Fs.close_quiet(fd)
+        return attr_of_path(mut v, path, ino)
+    }
+    // ensure a staged file exists (creating one for a brand new node)
+    let exists_here = match v.staged.lookup(ino) { .Some(_) => true, .None => node_kind(mut v, path.clone()).is_some() }
+    if !exists_here {
+        // create an empty staged file
+        match node_kind(mut v, parent_rel(path.clone())) {
+            .Some(k) => if k != KIND_DIR { return .Err(nerr(NFS3ERR_NOTDIR)) },
+            .None => return .Err(nerr(NFS3ERR_NOENT)),
+        }
+        std.sys.Fs.make_dir_all(v.work_dir.clone()) catch { _ => () }
+        let work = work_path(v, ino)
+        if write_bytes(work.clone(), Vec.new(), 384).is_err() { return .Err(nerr(NFS3ERR_IO)) }
+        v.staged.insert(ino, Staged { path: path.clone(), work: work, mode: 420, mtime_s: now_ms_nfs() / 1000, dirty: true, last_ms: now_ms_nfs(), size: 0 })
+    } else {
+        copy_up(mut v, ino, path.clone(), false)?
+    }
+    let st = match v.staged.lookup(ino) {
+        .Some(s) => s,
+        .None => return .Err(nerr(NFS3ERR_IO)),
+    }
+    let fd = try { std.sys.Fs.open(st.work.clone(), .ReadWrite)? } catch { _ => return .Err(nerr(NFS3ERR_IO)) }
+    let wr = try { std.sys.Fs.write_at(fd, off, data)? } catch { _ => 0 }
+    std.sys.Fs.close_quiet(fd)
+    if wr < data.len() && data.len() > 0 {
+        return .Err(nerr(NFS3ERR_NOSPC))
+    }
+    let end = off + data.len()
+    let st2 = st
+    if end > st2.size { st2.size = end }
+    st2.dirty = true
+    st2.last_ms = now_ms_nfs()
+    if v.staged.lookup(ino) is .Some(st0) {
+        if st0.mtime_s != 0 { st2.mtime_s = now_ms_nfs() / 1000 }
+    }
+    v.staged.insert(ino, move st2)
+    attr_of_path(mut v, path, ino)
+}
+
+fn truncate_ino(mut v: NfsView, ino: u64, size: u64) -> Result<(), NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let path = path_for(v, ino) ?? return .Err(nerr(NFS3ERR_BADHANDLE))
+    if is_git_path(path.clone()) {
+        git_ready_or_err(mut v)?
+        let host = host_path_of(v, path.clone())
+        let fd = try { std.sys.Fs.open(host.clone(), .ReadWrite)? } catch { _ => return .Err(nerr(NFS3ERR_IO)) }
+        std.sys.Fs.truncate(fd, size) catch { _ => () }
+        std.sys.Fs.close_quiet(fd)
+        return .Ok(())
+    }
+    copy_up(mut v, ino, path.clone(), size == 0)?
+    let st = match v.staged.lookup(ino) {
+        .Some(s) => s,
+        .None => return .Err(nerr(NFS3ERR_IO)),
+    }
+    let fd = try { std.sys.Fs.open(st.work.clone(), .ReadWrite)? } catch { _ => return .Err(nerr(NFS3ERR_IO)) }
+    std.sys.Fs.truncate(fd, size) catch { _ => () }
+    std.sys.Fs.close_quiet(fd)
+    let st2 = st
+    st2.size = size
+    st2.dirty = true
+    st2.mtime_s = now_ms_nfs() / 1000
+    st2.last_ms = now_ms_nfs()
+    v.staged.insert(ino, move st2)
+    .Ok(())
+}
+
+pub fn set_attrs(mut v: NfsView, mut db: bsqlite.Database, ino: u64, has_mode: bool, mode: u32, has_size: bool, size: u64, has_mtime: bool, mtime_s: i64) -> Result<NAttr, NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let path = path_for(v, ino) ?? return .Err(nerr(NFS3ERR_BADHANDLE))
+    if is_git_path(path.clone()) {
+        git_ready_or_err(mut v)?
+        let host = host_path_of(v, path.clone())
+        if has_size {
+            let fd = try { std.sys.Fs.open(host.clone(), .ReadWrite)? } catch { _ => return .Err(nerr(NFS3ERR_IO)) }
+            std.sys.Fs.truncate(fd, size) catch { _ => () }
+            std.sys.Fs.close_quiet(fd)
+        }
+        if has_mtime {
+            let ts = std.time.Timestamp { ns: mtime_s * 1000000000 }
+            std.sys.Fs.set_times(host.clone(), std.sys.FileTime.At { value: ts }, std.sys.FileTime.At { value: ts }) catch { _ => () }
+        }
+        return attr_of_path(mut v, path, ino)
+    }
+    if has_size {
+        truncate_ino(mut v, ino, size)?
+    }
+    if has_mode || has_mtime {
+        let known_k: Option<u8> = match node_kind(mut v, path.clone()) {
+            .Some(k) => .Some(k),
+            .None => if staged_for_path(v, path.clone()) is .Some(_) { .Some(KIND_REG) } else { .None },
+        }
+        match known_k {
+            .Some(k) => {
+            if k == KIND_REG {
+                copy_up(mut v, ino, path.clone(), false)?
+                let st = match v.staged.lookup(ino) { .Some(s) => s, .None => return .Err(nerr(NFS3ERR_IO)) }
+                let st2 = st
+                if has_mode { st2.mode = mode }
+                if has_mtime { st2.mtime_s = mtime_s }
+                st2.dirty = true
+                st2.last_ms = now_ms_nfs()
+                v.staged.insert(ino, move st2)
+            } else {
+                // directories and symlinks are journaled at once
+                let old = v.delta.lookup(path.clone())
+                let e = match old {
+                    .Some(d) => d,
+                    .None => match attr_of_path(mut v, path.clone(), ino) {
+                        .Ok(a) => DEntry { kind: k, blob: "".clone(), target: "".clone(), mode: a.mode, mtime_s: a.mtime_s, size: a.size },
+                        .Err(_) => return .Err(nerr(NFS3ERR_NOENT)),
+                    },
+                }
+                if has_mode { e.mode = mode }
+                if has_mtime { e.mtime_s = mtime_s }
+                v.delta.insert(path.clone(), e.clone())
+                db_delta_put(mut db, v.graft_id.clone(), path.clone(), kind_str(e.kind.clone()), e.blob.clone(), e.target.clone(), e.mode, e.mtime_s, 0)
+            }
+            },
+            .None => (),
+        }
+    }
+    attr_of_path(mut v, path, ino)
+}
+
+fn kind_str(k: u8) -> str {
+    if k == KIND_DIR { "dir".clone() } else if k == KIND_LINK { "symlink".clone() } else if k == KIND_TOMB { "tombstone".clone() } else { "file".clone() }
+}
+
+pub fn nfs_read_link(mut v: NfsView, ino: u64) -> Result<str, NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    read_link(mut v, ino)
+}
+
+// ---- journaling ------------------------------------------------------------
+
+pub fn init_next_seq(mut v: NfsView, mut db: bsqlite.Database) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let sql = "SELECT COALESCE(MAX(seq), 0) FROM op_log WHERE graft_id = '${v.graft_id}'"
+    let n = (query_one_i64(mut db, sql)).ok() ?? 0
+    if n > 0 { v.next_seq = n.to_u64() }
+}
+
+fn journal_staged(mut v: NfsView, mut db: bsqlite.Database, ino: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let st = match v.staged.lookup(ino) {
+        .Some(s) => s,
+        .None => return true,
+    }
+    if !st.dirty { return true }
+    let data = read_bytes_file(st.work.clone()) ?? return false
+    let hash = match make_blob(mut v, data.view_of()) {
+        .Some(h) => h,
+        .None => return false,
+    }
+    let path = st.path.clone()
+    db_delta_put(mut db, v.graft_id.clone(), path.clone(), "file".clone(), hash.clone(), "".clone(), st.mode, st.mtime_s, 0)
+    log_op(mut v, mut db, "write".clone(), path.clone(), "".clone(), hash.clone(), st.mode, st.mtime_s, "".clone())
+    let sz = data.len()
+    v.delta.insert(path.clone(), DEntry { kind: KIND_REG, blob: hash, target: "".clone(), mode: st.mode, mtime_s: st.mtime_s, size: sz })
+    std.sys.Fs.remove(st.work.clone()) catch { _ => () }
+    v.staged.remove(ino)
+    true
+}
+
+pub fn journal_due(mut v: NfsView, mut db: bsqlite.Database, force: bool) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let now = now_ms_nfs()
+    let keys = v.staged.keys()
+    let due: Vec<u64> = Vec.new()
+    for k in keys {
+        match v.staged.lookup(k.clone()) {
+            .Some(st) => {
+                if st.dirty && (force || now - st.last_ms >= IDLE_MS) {
+                    due.push(k.clone())
+                }
+            },
+            .None => (),
+        }
+    }
+    if due.len() == 0 { return }
+    if exec_db(mut db, "BEGIN IMMEDIATE").is_err() { return }
+    let ok = true
+    for ino in due {
+        if !journal_staged(mut v, mut db, ino) { ok = false }
+    }
+    if ok {
+        if exec_db(mut db, "COMMIT").is_err() { rollback_quiet(mut db) }
+    } else {
+        rollback_quiet(mut db)
+    }
+}
+
+pub fn journal_all(mut v: NfsView, mut db: bsqlite.Database) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    journal_due(mut v, mut db, true)
+}
+
+// ---- mutations -------------------------------------------------------------
+
+fn parent_is_dir(mut v: NfsView, path: str) -> Result<(), NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let p = parent_rel(path.clone())
+    match node_kind(mut v, p.clone()) {
+        .Some(k) => if k == KIND_DIR { .Ok(()) } else { .Err(nerr(NFS3ERR_NOTDIR)) },
+        .None => if p.is_empty() { .Ok(()) } else { .Err(nerr(NFS3ERR_NOENT)) },
+    }
+}
+
+pub fn create_file(mut v: NfsView, mut db: bsqlite.Database, dir_ino: u64, name: str, mode: u32) -> Result<(u64, NAttr), NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if name.starts_with("._") { return .Err(nerr(NFS3ERR_NOTSUPP)) }
+    let dir = path_for(v, dir_ino) ?? return .Err(nerr(NFS3ERR_BADHANDLE))
+    let child = join_rel(dir.clone(), name.clone())
+    if is_git_path(child.clone()) {
+        git_ready_or_err(mut v)?
+        let host = host_path_of(v, child.clone())
+        if exists(host.clone()) { return .Err(nerr(NFS3ERR_EXIST)) }
+        if write_bytes(host.clone(), Vec.new(), 384).is_err() { return .Err(nerr(NFS3ERR_IO)) }
+        let ino = ino_for(mut v, child.clone())
+        let a = host_attr(v, ino, host)?
+        return .Ok((ino, a))
+    }
+    parent_is_dir(mut v, child.clone())?
+    if node_kind(mut v, child.clone()) is .Some(_) {
+        return .Err(nerr(NFS3ERR_EXIST))
+    }
+    if staged_for_path(v, child.clone()) is .Some(_) {
+        return .Err(nerr(NFS3ERR_EXIST))
+    }
+    let ino = ino_for(mut v, child.clone())
+    std.sys.Fs.make_dir_all(v.work_dir.clone()) catch { _ => () }
+    let work = work_path(v, ino)
+    let m = if mode == 0 { 420 } else { mode }
+    if write_bytes(work.clone(), Vec.new(), 384).is_err() { return .Err(nerr(NFS3ERR_IO)) }
+    let now = now_ms_nfs()
+    v.staged.insert(ino, Staged { path: child.clone(), work: work, mode: m, mtime_s: now / 1000, dirty: true, last_ms: now, size: 0 })
+    let a = attr_of_path(mut v, child, ino)?
+    .Ok((ino, a))
+}
+
+pub fn mkdir_op(mut v: NfsView, mut db: bsqlite.Database, dir_ino: u64, name: str) -> Result<(u64, NAttr), NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if name.starts_with("._") { return .Err(nerr(NFS3ERR_NOTSUPP)) }
+    let dir = path_for(v, dir_ino) ?? return .Err(nerr(NFS3ERR_BADHANDLE))
+    let child = join_rel(dir.clone(), name.clone())
+    if is_git_path(child.clone()) {
+        git_ready_or_err(mut v)?
+        let host = host_path_of(v, child.clone())
+        if exists(host.clone()) { return .Err(nerr(NFS3ERR_EXIST)) }
+        std.sys.Fs.make_dir_all(host.clone()) catch { _ => return .Err(nerr(NFS3ERR_IO)) }
+        let ino = ino_for(mut v, child.clone())
+        let a = host_attr(v, ino, host)?
+        return .Ok((ino, a))
+    }
+    parent_is_dir(mut v, child.clone())?
+    if node_kind(mut v, child.clone()) is .Some(_) { return .Err(nerr(NFS3ERR_EXIST)) }
+    let ino = ino_for(mut v, child.clone())
+    let now = now_ms_nfs() / 1000
+    let e = DEntry { kind: KIND_DIR, blob: "".clone(), target: "".clone(), mode: 16877, mtime_s: now, size: 4096 }
+    db_delta_put(mut db, v.graft_id.clone(), child.clone(), "dir".clone(), "".clone(), "".clone(), 16877, now, 0)
+    log_op(mut v, mut db, "mkdir".clone(), child.clone(), "".clone(), "".clone(), 16877, now, "".clone())
+    v.delta.insert(child.clone(), e)
+    let a = attr_of_path(mut v, child, ino)?
+    .Ok((ino, a))
+}
+
+pub fn symlink_op(mut v: NfsView, mut db: bsqlite.Database, dir_ino: u64, name: str, target: str) -> Result<(u64, NAttr), NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let dir = path_for(v, dir_ino) ?? return .Err(nerr(NFS3ERR_BADHANDLE))
+    let child = join_rel(dir.clone(), name.clone())
+    if is_git_path(child.clone()) {
+        git_ready_or_err(mut v)?
+        let host = host_path_of(v, child.clone())
+        std.os.symlink(target.clone(), host.clone()) catch { _ => return .Err(nerr(NFS3ERR_EXIST)) }
+        let ino = ino_for(mut v, child.clone())
+        let a = host_attr(v, ino, host)?
+        return .Ok((ino, a))
+    }
+    parent_is_dir(mut v, child.clone())?
+    if node_kind(mut v, child.clone()) is .Some(_) { return .Err(nerr(NFS3ERR_EXIST)) }
+    let ino = ino_for(mut v, child.clone())
+    let now = now_ms_nfs() / 1000
+    let e = DEntry { kind: KIND_LINK, blob: "".clone(), target: target.clone(), mode: 41471, mtime_s: now, size: target.len() }
+    db_delta_put(mut db, v.graft_id.clone(), child.clone(), "symlink".clone(), "".clone(), target.clone(), 41471, now, 0)
+    log_op(mut v, mut db, "symlink".clone(), child.clone(), "".clone(), "".clone(), 41471, now, target.clone())
+    v.delta.insert(child.clone(), e)
+    let a = attr_of_path(mut v, child, ino)?
+    .Ok((ino, a))
+}
+
+fn lower_exists(mut v: NfsView, path: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if layer_lookup(v, path.clone()) is .Some(_) { return true }
+    if git_lookup(mut v, path.clone()) is .Some(_) { return true }
+    false
+}
+
+pub fn remove_op(mut v: NfsView, mut db: bsqlite.Database, dir_ino: u64, name: str) -> Result<(), NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let dir = path_for(v, dir_ino) ?? return .Err(nerr(NFS3ERR_BADHANDLE))
+    let child = join_rel(dir.clone(), name.clone())
+    if is_git_path(child.clone()) {
+        git_ready_or_err(mut v)?
+        let host = host_path_of(v, child.clone())
+        let st = try { std.sys.Fs.lstat(host.clone())? } catch { _ => return .Err(nerr(NFS3ERR_NOENT)) }
+        if st.kind == std.sys.FileKind.Dir {
+            std.sys.Fs.remove(host.clone()) catch { _ => return .Err(nerr(NFS3ERR_NOTEMPTY)) }
+        } else {
+            std.sys.Fs.remove(host.clone()) catch { _ => return .Err(nerr(NFS3ERR_IO)) }
+        }
+        forget_subtree(mut v, child.clone())
+        return .Ok(())
+    }
+    let k = node_kind(mut v, child.clone()) ?? {
+        if staged_for_path(v, child.clone()) is .Some(_) { KIND_REG } else { return .Err(nerr(NFS3ERR_NOENT)) }
+    }
+    if k == KIND_DIR {
+        // must be empty
+        let sub = read_dir(mut v, ino_for(mut v, child.clone()))?
+        if sub.len() > 0 { return .Err(nerr(NFS3ERR_NOTEMPTY)) }
+    }
+    // drop any staged file for it
+    match staged_for_path(v, child.clone()) {
+        .Some(pair) => {
+            let ino = pair.0
+            match v.staged.lookup(ino) {
+                .Some(st) => {
+                    std.sys.Fs.remove(st.work.clone()) catch { _ => () }
+                    v.staged.remove(ino)
+                },
+                .None => (),
+            }
+        },
+        .None => (),
+    }
+    let now = now_ms_nfs() / 1000
+    let was_lower = lower_exists(mut v, child.clone())
+    if was_lower {
+        let e = DEntry { kind: KIND_TOMB, blob: "".clone(), target: "".clone(), mode: 0, mtime_s: now, size: 0 }
+        db_delta_put(mut db, v.graft_id.clone(), child.clone(), "tombstone".clone(), "".clone(), "".clone(), 0, now, 0)
+        v.delta.insert(child.clone(), e)
+    } else {
+        db_delta_del(mut db, v.graft_id.clone(), child.clone())
+        v.delta.remove(child.clone())
+    }
+    let opk = if k == KIND_DIR { "rmdir".clone() } else { "unlink".clone() }
+    log_op(mut v, mut db, opk, child.clone(), "".clone(), "".clone(), 0, now, "".clone())
+    forget_subtree(mut v, child.clone())
+    .Ok(())
+}
+
+fn materialize(mut v: NfsView, mut db: bsqlite.Database, path: str, ino: u64) -> Result<DEntry, NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    // journal any staged change for the path first
+    match v.staged.lookup(ino) {
+        .Some(st) => {
+            if st.path == path && st.dirty {
+                let _ = journal_staged(mut v, mut db, ino)
+            }
+        },
+        .None => (),
+    }
+    if v.delta.lookup(path.clone()) is .Some(e) {
+        if e.kind != KIND_TOMB { return .Ok(e) }
+    }
+    let k = node_kind(mut v, path.clone()) ?? return .Err(nerr(NFS3ERR_NOENT))
+    if k == KIND_DIR {
+        let now = now_ms_nfs() / 1000
+        return .Ok(DEntry { kind: KIND_DIR, blob: "".clone(), target: "".clone(), mode: 16877, mtime_s: now, size: 4096 })
+    }
+    if k == KIND_LINK {
+        let t = read_link(mut v, ino)?
+        let now = now_ms_nfs() / 1000
+        return .Ok(DEntry { kind: KIND_LINK, blob: "".clone(), target: t.clone(), mode: 41471, mtime_s: now, size: t.len() })
+    }
+    let data = nfs_read_file_path(mut v, path.clone(), ino, 0, 1073741824)?
+    let hash = match make_blob(mut v, data.view_of()) {
+        .Some(h) => h,
+        .None => return .Err(nerr(NFS3ERR_IO)),
+    }
+    let a = attr_of_path(mut v, path, ino)?
+    .Ok(DEntry { kind: KIND_REG, blob: hash, target: "".clone(), mode: a.mode, mtime_s: a.mtime_s, size: a.size })
+}
+
+fn put_entry(mut v: NfsView, mut db: bsqlite.Database, path: str, e: DEntry) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    db_delta_put(mut db, v.graft_id.clone(), path.clone(), kind_str(e.kind.clone()), e.blob.clone(), e.target.clone(), e.mode, e.mtime_s, 0)
+    v.delta.insert(path.clone(), e.clone())
+}
+
+fn tombstone(mut v: NfsView, mut db: bsqlite.Database, path: str) -> () needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let exists_lower = lower_exists(mut v, path.clone())
+    if exists_lower || v.delta.contains(path.clone()) {
+        let now = now_ms_nfs() / 1000
+        let e = DEntry { kind: KIND_TOMB, blob: "".clone(), target: "".clone(), mode: 0, mtime_s: now, size: 0 }
+        db_delta_put(mut db, v.graft_id.clone(), path.clone(), "tombstone".clone(), "".clone(), "".clone(), 0, now, 0)
+        v.delta.insert(path.clone(), e.clone())
+    }
+}
+
+fn subtree_paths(mut v: NfsView, path: str) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let out: Vec<str> = Vec.new()
+    out.push(path.clone())
+    // delta entries under path
+    let dkeys = v.delta.keys()
+    let prefix = "$path/"
+    for k in dkeys {
+        if k.starts_with(prefix.clone()) { out.push(k.clone()) }
+    }
+    // lower subtree entries
+    let ino = ino_for(mut v, path.clone())
+    match read_dir(mut v, ino) {
+        .Ok(ents) => {
+            for e in ents {
+                let cp = join_rel(path.clone(), e.name.clone())
+                if node_kind(mut v, cp.clone()) is .Some(kk) {
+                    if kk == KIND_DIR && !out.contains(cp.clone()) {
+                        let deeper = subtree_paths(mut v, cp.clone())
+                        for d in deeper { if !out.contains(d.clone()) { out.push(d.clone()) } }
+                    } else if !out.contains(cp.clone()) {
+                        out.push(cp.clone())
+                    }
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    out
+}
+
+pub fn rename_op(mut v: NfsView, mut db: bsqlite.Database, from_dir_ino: u64, from_name: str, to_dir_ino: u64, to_name: str) -> Result<(), NfsErr> needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let fd0 = path_for(v, from_dir_ino) ?? return .Err(nerr(NFS3ERR_BADHANDLE))
+    let td0 = path_for(v, to_dir_ino) ?? return .Err(nerr(NFS3ERR_BADHANDLE))
+    let from = join_rel(fd0.clone(), from_name.clone())
+    let to = join_rel(td0.clone(), to_name.clone())
+    let is_git_from = is_git_path(from.clone()) || is_git_path(to.clone())
+    if is_git_from {
+        if !is_git_path(from.clone()) || !is_git_path(to.clone()) { return .Err(nerr(NFS3ERR_INVAL)) }
+        git_ready_or_err(mut v)?
+        let fh = host_path_of(v, from.clone())
+        let th = host_path_of(v, to.clone())
+        std.sys.Fs.rename(fh.clone(), th.clone()) catch { _ => return .Err(nerr(NFS3ERR_IO)) }
+        // move inode mapping
+        let keys = v.ino_of.keys()
+        for k in keys {
+            if k == from || k.starts_with("$from/") {
+                let rest = k[from.len()..k.len()].clone()
+                let nk = "$to$rest"
+                match v.ino_of.lookup(k.clone()) {
+                    .Some(i) => {
+                        v.ino_of.remove(k.clone())
+                        v.ino_of.insert(nk.clone(), i)
+                        v.path_of.insert(i, nk.clone())
+                    },
+                    .None => (),
+                }
+            }
+        }
+        return .Ok(())
+    }
+    let sk = node_kind(mut v, from.clone()) ?? {
+        if staged_for_path(v, from.clone()) is .Some(_) { KIND_REG } else { return .Err(nerr(NFS3ERR_NOENT)) }
+    }
+    parent_is_dir(mut v, to.clone())?
+    if sk == KIND_DIR {
+        let to_node = node_kind(mut v, to.clone())
+        if to_node is .Some(kk) {
+            if kk != KIND_DIR { return .Err(nerr(NFS3ERR_NOTDIR)) }
+            let sub = read_dir(mut v, ino_for(mut v, to.clone()))?
+            if sub.len() > 0 { return .Err(nerr(NFS3ERR_NOTEMPTY)) }
+            tombstone(mut v, mut db, to.clone())
+        }
+        let paths = subtree_paths(mut v, from.clone())
+        let entries: Vec<(str, DEntry)> = Vec.new()
+        for p in paths {
+            let ino = ino_for(mut v, p.clone())
+            let e = materialize(mut v, mut db, p.clone(), ino)?
+            let rest = p[from.len()..p.len()].clone()
+            entries.push(("$to$rest", e))
+        }
+        for p in paths.clone() {
+            tombstone(mut v, mut db, p.clone())
+            forget_subtree(mut v, p.clone())
+        }
+        for pair in entries {
+            put_entry(mut v, mut db, pair.0.clone(), pair.1.clone())
+        }
+        log_op(mut v, mut db, "rename".clone(), from.clone(), to.clone(), "".clone(), 0, now_ms_nfs() / 1000, "".clone())
+        return .Ok(())
+    }
+    // file or symlink
+    if node_kind(mut v, to.clone()) is .Some(kk) {
+        if kk == KIND_DIR { return .Err(nerr(NFS3ERR_ISDIR)) }
+    }
+    let from_ino = ino_for(mut v, from.clone())
+    let e = materialize(mut v, mut db, from.clone(), from_ino)?
+    let to_ino = ino_for(mut v, to.clone())
+    // drop a staged file at the destination
+    match staged_for_path(v, to.clone()) {
+        .Some(pair) => {
+            match v.staged.lookup(pair.0) {
+                .Some(st) => std.sys.Fs.remove(st.work.clone()) catch { _ => () },
+                .None => (),
+            }
+            v.staged.remove(pair.0)
+        },
+        .None => (),
+    }
+    let stage_from = staged_for_path(v, from.clone())
+    match stage_from {
+        .Some(pair) => {
+            match v.staged.lookup(pair.0) {
+                .Some(st) => std.sys.Fs.remove(st.work.clone()) catch { _ => () },
+                .None => (),
+            }
+            v.staged.remove(pair.0)
+        },
+        .None => (),
+    }
+    put_entry(mut v, mut db, to.clone(), e)
+    tombstone(mut v, mut db, from.clone())
+    // move inode mapping so open handles follow the file
+    forget_subtree(mut v, from.clone())
+    v.ino_of.insert(to.clone(), from_ino)
+    v.path_of.insert(from_ino, to.clone())
+    let _ = to_ino
+    log_op(mut v, mut db, "rename".clone(), from.clone(), to.clone(), "".clone(), 0, now_ms_nfs() / 1000, "".clone())
+    .Ok(())
+}
+
+pub fn load_delta(mut v: NfsView, mut db: bsqlite.Database) -> () needs { std.sys.Fs, std.os.Libc, std.sys.Clock } {
+    let sql = "SELECT path, kind, blob, target, mode, mtime FROM delta WHERE graft_id = '${v.graft_id}'"
+    let rs = try { db.query(sql)? } catch { _ => return }
+    let n = rs.len()
+    let i: u64 = 0
+    while i < n {
+        match rs.cell(i, 0) {
+            .Some(pc) => {
+                let path = path_bytes_to_str(bytes_to_vec(pc.as_blob() ?? []))
+                let kind_s = match rs.cell(i, 1) { .Some(c) => (c.as_str() ?? "").clone(), .None => "".clone() }
+                let blob_s = match rs.cell(i, 2) { .Some(c) => if c.is_null() { "".clone() } else { (c.as_str() ?? "").clone() }, .None => "".clone() }
+                let target_s = match rs.cell(i, 3) { .Some(c) => if c.is_null() { "".clone() } else { path_bytes_to_str(bytes_to_vec(c.as_blob() ?? [])) }, .None => "".clone() }
+                let mode_v = match rs.cell(i, 4) { .Some(c) => (c.as_i64() ?? 0).to_u32(), .None => 0 }
+                let mtime_v = match rs.cell(i, 5) { .Some(c) => c.as_i64() ?? 0, .None => 0 }
+                let k: u8 = if kind_s == "dir" { KIND_DIR } else if kind_s == "symlink" { KIND_LINK } else if kind_s == "tombstone" { KIND_TOMB } else { KIND_REG }
+                let sz: u64 = if k == KIND_REG && blob_s.len() > 0 { blob_size(mut v, blob_s.clone()) } else { 0 }
+                v.delta.insert(path.clone(), DEntry { kind: k, blob: blob_s.clone(), target: target_s.clone(), mode: mode_v, mtime_s: mtime_v, size: sz })
+            },
+            .None => (),
+        }
+        i += 1
+    }
+}

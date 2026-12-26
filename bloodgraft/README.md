@@ -216,3 +216,7 @@ echo "pub fn b() -> u8 { 2 }" >> "$(bloodgraft path auth)/src/lib.rs"
 Nothing is blocked on Blood at the moment. The two places Blood forced a
 different design are the native scanner (instead of tree-sitter) and the
 absence of a byte-path API in `std.sys.Fs` (UTF-8 paths only so far).
+
+## Running as a seam
+
+- NFSv3 virtual graft over loopback: `graft new <name> --backend nfs`, `graft nfs <name>`, `graft nfs-unmount <name>`; shared files touched: `src/main.blood` (dispatch and std.sys needs) and `src/cli.blood` (backend nfs and delta in status/prune).

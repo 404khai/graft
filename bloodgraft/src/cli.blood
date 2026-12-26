@@ -197,6 +197,9 @@ pub struct GraftChange {
 }
 
 pub fn changes_for(root: RootInfo, g: GraftRecord) -> Vec<GraftChange> needs { std.sys.Fs } {
+    if g.backend == "nfs" {
+        return nfs_changes_from_delta(root.clone(), g.clone())
+    }
     let dbj = open_object_db(root.repo.clone())
     let base_tree = commit_tree_db(dbj, g.base_commit.clone()) ?? return Vec.new()
     let base_files = flatten_tree_db(dbj, base_tree)
@@ -481,6 +484,37 @@ pub fn cmd_new(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
             .None => "reflink".clone(),
         },
     }
+    if backend == "nfs" {
+        let id_n = random_id() ?? {
+            db.close()
+            return fail_code("failed", "cannot read OS randomness")
+        }
+        let ts_n = now_ms()
+        if insert_graft(mut db, id_n.clone(), name.clone(), base_commit.clone(), base_ref.clone(), backend.clone(), ts_n, .None).is_err() {
+            db.close()
+            return fail_code("failed", "cannot record the graft")
+        }
+        let mounts_n = "${root.dir}/mounts"
+        if !ensure_dir(mounts_n.clone(), 448) {
+            keep_ok(set_graft_state(mut db, id_n.clone(), "pruned", now_ms()))
+            db.close()
+            return fail_code("failed", "cannot create $mounts_n")
+        }
+        let mount_n = path_join(mounts_n.clone(), name.clone())
+        if !ensure_dir(mount_n.clone(), 448) {
+            keep_ok(set_graft_state(mut db, id_n.clone(), "pruned", now_ms()))
+            db.close()
+            return fail_code("failed", "cannot create $mount_n")
+        }
+        keep_ok(set_graft_state(mut db, id_n.clone(), "live", now_ms()))
+        db.close()
+        std.sys.Stdio.write_out("Created graft $name at $mount_n (base ${short_sha(base_commit.clone())})\n") catch { _ => return 1 }
+        if flag_present(args.clone(), "--json") {
+            let json = "{\"name\":\"$name\",\"path\":\"$mount_n\",\"base\":\"$base_commit\",\"backend\":\"$backend\"}"
+            std.sys.Stdio.write_out("$json\n") catch { _ => return 1 }
+        }
+        return 0
+    }
     if backend != "reflink" {
         db.close()
         return fail_code("backend_unsupported", "the $backend backend is not available in bloodgraft yet")
@@ -757,7 +791,7 @@ pub fn cmd_log(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio
     0
 }
 
-pub fn cmd_prune(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc } {
+pub fn cmd_prune(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, std.os.Libc, std.sys.Process } {
     let pos = positionals(args.clone(), ["--root"])
     if pos.len() == 0 { return fail_code("invalid_arguments", "usage: graft prune <name>") }
     let name = pos[0].clone()
@@ -784,6 +818,10 @@ pub fn cmd_prune(ctx: Ctx, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Std
         return 0
     }
     let wd = graft_dir_static(root.clone(), g.clone())
+    if g.backend == "nfs" {
+        nfs_unmount_quiet(root.clone(), g.clone())
+        nfs_clear_delta(root.clone(), g.clone())
+    }
     if g.workdir is .None {
         if exists(wd.clone()) {
             std.sys.Fs.remove_tree(wd.clone()) catch { _ => () }

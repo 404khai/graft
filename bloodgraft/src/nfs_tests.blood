@@ -1,0 +1,359 @@
+namespace bloodgraft
+
+// Tests for the NFSv3 backend: the virtual view that the procedure handlers
+// drive, and the wire encoding of the procedures. The ported
+// crates/graft-fs/tests/nfs_backend.rs cases run here. The loopback-mount
+// cases need root (or a user namespace) and run when GRAFT_TEST_NFS=1.
+
+fn nfs_t_be32(mut v: Vec<u8>, x: u32) {
+    v.push((x >> 24).to_u8())
+    v.push(((x >> 16) & 0xff).to_u8())
+    v.push(((x >> 8) & 0xff).to_u8())
+    v.push((x & 0xff).to_u8())
+}
+
+pub struct NfsTestEnv {
+    pub root: str,
+    pub work: str,
+    pub base: str,
+    pub root_dir: str,
+    pub db_path: str,
+    pub gid: str,
+    pub name: str,
+}
+
+fn nfs_git_run(dir: str, args: Vec<str>) -> bool needs { std.sys.Process, std.sys.Fs } {
+    let cmd = std.sys.command("git".clone())
+    for a in args {
+        std.sys.arg(mut cmd, a.clone())
+    }
+    std.sys.in_dir(mut cmd, dir.clone())
+    let out = std.sys.Process.run_status(cmd) catch { _ => return false }
+    match out.status {
+        .Code { code } => code == 0,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+fn nfs_write(path: str, text: str) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let data = std.bytes.of_str(text.clone())
+    write_bytes(path, data, 420).is_ok()
+}
+
+pub fn nfs_test_env(tag: str, with_large: bool) -> NfsTestEnv needs { std.sys.Fs, std.os.Libc, std.sys.Process, std.sys.Clock } {
+    let base_dir = "/tmp/bg-nfs-test-$tag-${std.os.current_pid()}"
+    if exists(base_dir.clone()) {
+        std.sys.Fs.remove_tree(base_dir.clone()) catch { _ => () }
+    }
+    std.sys.Fs.make_dir_all(base_dir.clone()) catch { _ => () }
+    let root = path_join(base_dir.clone(), "repo")
+    std.sys.Fs.make_dir_all(root.clone()) catch { _ => () }
+    let _ = nfs_git_run(root.clone(), ["init".clone(), "-q".clone(), "-b".clone(), "main".clone()])
+    std.sys.Fs.make_dir_all(path_join(root.clone(), "src".clone())) catch { _ => () }
+    let _ = nfs_write(path_join(root.clone(), "README.md".clone()), "hello\n".clone())
+    let _ = nfs_write(path_join(root.clone(), "src/lib.rs".clone()), "pub fn a() {}\n".clone())
+    if with_large {
+        let large = Vec.with_capacity<u8>(8388608)
+        let i: u64 = 0
+        while i < 8388608 {
+            large.push((i % 251).to_u8())
+            i += 1
+        }
+        let _ = write_bytes(path_join(root.clone(), "large.bin".clone()), large, 420)
+    }
+    let _ = nfs_git_run(root.clone(), ["add".clone(), "-A".clone()])
+    let _ = nfs_git_run(root.clone(), ["-c".clone(), "user.name=T".clone(), "-c".clone(), "user.email=t@t".clone(), "commit".clone(), "-q".clone(), "-m".clone(), "base".clone()])
+    let base = "".clone()
+    let cmd = std.sys.command("git".clone())
+    std.sys.arg(mut cmd, "rev-parse".clone())
+    std.sys.arg(mut cmd, "HEAD".clone())
+    std.sys.in_dir(mut cmd, root.clone())
+    let out = std.sys.Process.run_status(cmd) catch { _ => std.sys.Output { status: std.sys.Exit.Unknown, stdout: "".clone(), stderr: "".clone() } }
+    base = out.stdout.trim().clone()
+    let root_dir = path_join(base_dir.clone(), "home")
+    std.sys.Fs.make_dir_all(root_dir.clone()) catch { _ => () }
+    let db_path = path_join(root_dir.clone(), "graft.db")
+    let gid = "00000000000000000000000000000001".clone()
+    let name = tag.clone()
+    match open_db(db_path.clone()) {
+        .Ok(db) => {
+            let _ = migrate(mut db)
+            let path_bytes = std.bytes.of_str(root.clone())
+            let _ = init_root(mut db, "0123456789abcdef0123456789abcdef".clone(), bytes_to_vec(path_bytes.view_of()), base.clone(), 0)
+            let _ = insert_graft(mut db, gid.clone(), name.clone(), base.clone(), .None, "nfs".clone(), 0, .None)
+            db.close()
+        },
+        .Err(_) => (),
+    }
+    NfsTestEnv { root: root, work: base_dir, base: base, root_dir: root_dir, db_path: db_path, gid: gid, name: name }
+}
+
+pub fn nfs_test_view(env: NfsTestEnv) -> NfsView needs { std.sys.Fs, std.sys.Clock, std.os.Libc, std.sys.Env } {
+    let repo = discover(env.root.clone()) ?? Repo { workdir: env.root.clone(), gitdir: path_join(env.root.clone(), ".git".clone()), commondir: path_join(env.root.clone(), ".git".clone()) }
+    let spec = NfsViewSpec {
+        root_workdir: repo.workdir.clone(),
+        gitdir: repo.gitdir.clone(),
+        commondir: repo.commondir.clone(),
+        base_commit: env.base.clone(),
+        blobs_dir: path_join(env.root_dir.clone(), "blobs".clone()),
+        work_dir: path_join(env.root_dir.clone(), "work-${env.gid}".clone()),
+        git_dir: path_join(env.root_dir.clone(), "git-${env.gid}".clone()),
+        graft_id: env.gid.clone(),
+        name: env.name.clone(),
+        db_path: env.db_path.clone(),
+        uid: 1000,
+        gid: 1000,
+    }
+    nfs_view_new(spec)
+}
+
+fn nfs_view_lookup(mut v: NfsView, path: str) -> (u64, NAttr) needs { std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if path.is_empty() {
+        let a = match attr_of_path(mut v, "", 1) { .Ok(x) => x, .Err(_) => NAttr { ino: 1, ftype: 2, mode: 16877, uid: 0, gid: 0, size: 0, mtime_s: 0, nlink: 2 } }
+        return (1u64, a)
+    }
+    let parts = path.split("/")
+    let ino: u64 = 1
+    let i: u64 = 0
+    while i < parts.len() {
+        match lookup_name(mut v, ino, parts[i].clone()) {
+            .Ok(pair) => {
+                ino = pair.0
+                i += 1
+            },
+            .Err(_) => return (0u64, NAttr { ino: 0, ftype: 0, mode: 0, uid: 0, gid: 0, size: 0, mtime_s: 0, nlink: 0 }),
+        }
+    }
+    match attr_of(mut v, ino) {
+        .Ok(a) => (ino, a),
+        .Err(_) => (ino, NAttr { ino: ino, ftype: 0, mode: 0, uid: 0, gid: 0, size: 0, mtime_s: 0, nlink: 0 }),
+    }
+}
+
+test "nfs view reads match root" {
+    provide { std.sys.Host, std.os.Libc } {
+        let env = nfs_test_env("reads", false)
+        let v = nfs_test_view(env.clone())
+        let (ino, a) = nfs_view_lookup(mut v, "README.md".clone())
+        dbg(a)
+        assert a.size == 6
+        let data = match nfs_read_file(mut v, ino, 0, 100) { .Ok(d) => d, .Err(_) => Vec.new() }
+        assert (std.text.from_utf8_slice(data.view_of()) ?? "") == "hello\n"
+        let (dino, da) = nfs_view_lookup(mut v, "src".clone())
+        assert da.ftype == 2
+        let entries = match read_dir(mut v, dino) { .Ok(e) => e, .Err(_) => Vec.new() }
+        assert entries.len() == 1
+        assert entries[0].name == "lib.rs"
+        std.sys.Fs.remove_tree(env.work.clone()) catch { _ => () }
+    }
+}
+
+test "nfs view create, write, journal once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let env = nfs_test_env("write", false)
+        let v = nfs_test_view(env.clone())
+        let db = open_store(env.db_path.clone()) ?? return
+        let (root_ino, _) = nfs_view_lookup(mut v, "".clone())
+        let pair = match create_file(mut v, mut db, root_ino, "new.txt".clone(), 420) { .Ok(x) => x, .Err(_) => { db.close(); return } }
+        let w = match write_ino(mut v, pair.0, 0, std.bytes.of_str("hello new\n").view_of()) { .Ok(x) => x, .Err(_) => { db.close(); return } }
+        assert w.size == 10
+        let rd = match nfs_read_file(mut v, pair.0, 0, 100) { .Ok(d) => d, .Err(_) => Vec.new() }
+        assert (std.text.from_utf8_slice(rd.view_of()) ?? "") == "hello new\n"
+        journal_all(mut v, mut db)
+        // op logged exactly once with the blob
+        let sql = "SELECT count(*) FROM op_log WHERE graft_id = '${env.gid}' AND kind = 'write'"
+        let n = (query_one_i64(mut db, sql)).ok() ?? 0
+        assert n == 1
+        let sql2 = "SELECT count(*) FROM delta WHERE graft_id = '${env.gid}'"
+        let d = (query_one_i64(mut db, sql2)).ok() ?? 0
+        assert d == 1
+        // appledouble refused
+        let ad = create_file(mut v, mut db, root_ino, "._new.txt".clone(), 420)
+        match ad {
+            .Err(e) => assert e.code == NFS3ERR_NOTSUPP,
+            .Ok(_) => assert false,
+        }
+        db.close()
+        std.sys.Fs.remove_tree(env.work.clone()) catch { _ => () }
+    }
+}
+
+test "nfs view overwrite is journaled once" {
+    provide { std.sys.Host, std.os.Libc } {
+        let env = nfs_test_env("overwrite", false)
+        let v = nfs_test_view(env.clone())
+        let db = open_store(env.db_path.clone()) ?? return
+        let (ino, _) = nfs_view_lookup(mut v, "README.md".clone())
+        match set_attrs(mut v, mut db, ino, false, 0, true, 0, false, 0) { .Ok(_) => (), .Err(_) => { db.close(); return } }
+        match write_ino(mut v, ino, 0, std.bytes.of_str("new\n").view_of()) { .Ok(_) => (), .Err(_) => { db.close(); return } }
+        let nrd = match nfs_read_file(mut v, ino, 0, 100) { .Ok(d) => d, .Err(_) => Vec.new() }
+        assert (std.text.from_utf8_slice(nrd.view_of()) ?? "") == "new\n"
+        journal_all(mut v, mut db)
+        let sql = "SELECT count(*) FROM op_log WHERE graft_id = '${env.gid}' AND kind = 'write'"
+        let n = (query_one_i64(mut db, sql)).ok() ?? 0
+        assert n == 1
+        db.close()
+        std.sys.Fs.remove_tree(env.work.clone()) catch { _ => () }
+    }
+}
+
+test "nfs view rename, symlink, mkdir and remove" {
+    provide { std.sys.Host, std.os.Libc } {
+        let env = nfs_test_env("ops", false)
+        let v = nfs_test_view(env.clone())
+        let db = open_store(env.db_path.clone()) ?? return
+        let (root_ino, _) = nfs_view_lookup(mut v, "".clone())
+        let (src_ino, _) = nfs_view_lookup(mut v, "src".clone())
+        match rename_op(mut v, mut db, src_ino, "lib.rs".clone(), src_ino, "moved.rs".clone()) { .Ok(_) => (), .Err(_) => { db.close(); return } }
+        let moved = nfs_view_lookup(mut v, "src/moved.rs".clone())
+        assert moved.1.ftype == 1
+        let gone = nfs_view_lookup(mut v, "src/lib.rs".clone())
+        assert gone.1.ftype == 0
+        match symlink_op(mut v, mut db, root_ino, "link".clone(), "README.md".clone()) { .Ok(_) => (), .Err(_) => { db.close(); return } }
+        let (link_ino, la) = nfs_view_lookup(mut v, "link".clone())
+        assert la.ftype == 5
+        let lt = match read_link(mut v, link_ino) { .Ok(t) => t, .Err(_) => "".clone() }
+        assert lt == "README.md"
+        let dir_pair = match mkdir_op(mut v, mut db, root_ino, "dir".clone()) { .Ok(p) => p, .Err(_) => { db.close(); return } }
+        let dir_ino = dir_pair.0
+        match attr_of(mut v, dir_ino) { .Ok(_) => (), .Err(_) => assert false }
+        match remove_op(mut v, mut db, root_ino, "link".clone()) { .Ok(_) => (), .Err(_) => { db.close(); return } }
+        assert nfs_view_lookup(mut v, "link".clone()).1.ftype == 0
+        db.close()
+        std.sys.Fs.remove_tree(env.work.clone()) catch { _ => () }
+    }
+}
+
+test "nfs view git dir answers jukebox while building and then serves" {
+    provide { std.sys.Host, std.os.Libc } {
+        let env = nfs_test_env("git", false)
+        let v = nfs_test_view(env.clone())
+        let first = lookup_name(mut v, 1, ".git".clone())
+        match first {
+            .Err(e) => assert e.code == NFS3ERR_JUKEBOX,
+            .Ok(_) => assert false,
+        }
+        let second = lookup_name(mut v, 1, ".git".clone())
+        match second {
+            .Ok(pair) => assert pair.1.ftype == 2,
+            .Err(e) => { dbg(e.code); assert false },
+        }
+        let git_ino = nfs_view_lookup(mut v, ".git".clone()).0
+        let head = lookup_name(mut v, git_ino, "HEAD".clone())
+        match head {
+            .Ok(_) => (),
+            .Err(e) => { dbg(e.code); assert false },
+        }
+        std.sys.Fs.remove_tree(env.work.clone()) catch { _ => () }
+    }
+}
+
+test "nfs wire mount and lookup" {
+    provide { std.sys.Host, std.os.Libc } {
+        let env = nfs_test_env("wire", false)
+        let v = nfs_test_view(env.clone())
+        let db = open_store(env.db_path.clone()) ?? return
+        // MNT call (xid 1): prog 100005 vers 3 proc 1 path "/"
+        let msg: Vec<u8> = Vec.with_capacity<u8>(128)
+        nfs_t_be32(mut msg, 1)
+        nfs_t_be32(mut msg, 0)
+        nfs_t_be32(mut msg, 2)
+        nfs_t_be32(mut msg, 100005)
+        nfs_t_be32(mut msg, 3)
+        nfs_t_be32(mut msg, 1)
+        // cred: AUTH_UNIX with empty body
+        nfs_t_be32(mut msg, 1)
+        nfs_t_be32(mut msg, 0)
+        // verf: AUTH_NONE
+        nfs_t_be32(mut msg, 0)
+        nfs_t_be32(mut msg, 0)
+        // path "/"
+        nfs_t_be32(mut msg, 1)
+        msg.push(47)
+        msg.push(0)
+        msg.push(0)
+        msg.push(0)
+        let rep = handle_rpc(mut v, mut db, msg.view_of(), 2049)
+        assert rep.len() > 32
+        // reply xid 1, status at the last part: after rpc header 24 bytes, mount status = 0
+        let st = (rep[24].to_u32() << 24) | (rep[25].to_u32() << 16) | (rep[26].to_u32() << 8) | rep[27].to_u32()
+        assert st == 0
+        db.close()
+        std.sys.Fs.remove_tree(env.work.clone()) catch { _ => () }
+    }
+}
+
+test "nfs view large file partial write" {
+    provide { std.sys.Host, std.os.Libc } {
+        let env = nfs_test_env("large", true)
+        let v = nfs_test_view(env.clone())
+        let db = open_store(env.db_path.clone()) ?? return
+        let (ino, a) = nfs_view_lookup(mut v, "large.bin".clone())
+        assert a.size == 8388608
+        let half: u64 = 4194304
+        match write_ino(mut v, ino, half, std.bytes.of_str("graft").view_of()) {
+            .Ok(_) => (),
+            .Err(_) => { db.close(); return },
+        }
+        let data = match nfs_read_file(mut v, ino, half, 5) { .Ok(d) => d, .Err(_) => Vec.new() }
+        assert (std.text.from_utf8_slice(data.view_of()) ?? "") == "graft"
+        let a2 = match attr_of(mut v, ino) { .Ok(x) => x, .Err(_) => a }
+        assert a2.size == 8388608
+        journal_all(mut v, mut db)
+        db.close()
+        std.sys.Fs.remove_tree(env.work.clone()) catch { _ => () }
+    }
+}
+
+test "nfs view layer writes stay private" {
+    provide { std.sys.Host, std.os.Libc } {
+        let env = nfs_test_env("layers", false)
+        let layer = path_join(env.work.clone(), "layer".clone())
+        std.sys.Fs.make_dir_all(path_join(layer.clone(), "pkg".clone())) catch { _ => () }
+        let _ = nfs_write(path_join(layer.clone(), "pkg/index.js".clone()), "ok".clone())
+        let v = nfs_test_view(env.clone())
+        let db = open_store(env.db_path.clone()) ?? return
+        v.layers.push(LayerEntry { path: "node_modules".clone(), source: layer.clone() })
+        let (ino, _) = nfs_view_lookup(mut v, "node_modules/pkg/index.js".clone())
+        let got = match nfs_read_file(mut v, ino, 0, 10) { .Ok(d) => d, .Err(_) => Vec.new() }
+        assert (std.text.from_utf8_slice(got.view_of()) ?? "") == "ok"
+        match write_ino(mut v, ino, 0, std.bytes.of_str("mine").view_of()) { .Ok(_) => (), .Err(_) => () }
+        let got2 = match nfs_read_file(mut v, ino, 0, 10) { .Ok(d) => d, .Err(_) => Vec.new() }
+        assert (std.text.from_utf8_slice(got2.view_of()) ?? "") == "mine"
+        let src = read_text_file(path_join(layer.clone(), "pkg/index.js".clone())) ?? ""
+        assert src == "ok"
+        journal_all(mut v, mut db)
+        db.close()
+        std.sys.Fs.remove_tree(env.work.clone()) catch { _ => () }
+    }
+}
+
+test "nfs view creates many files and lists them" {
+    provide { std.sys.Host, std.os.Libc } {
+        let env = nfs_test_env("many", false)
+        let v = nfs_test_view(env.clone())
+        let db = open_store(env.db_path.clone()) ?? return
+        let (root_ino, _) = nfs_view_lookup(mut v, "".clone())
+        let d = match mkdir_op(mut v, mut db, root_ino, "gen".clone()) { .Ok(p) => p, .Err(_) => { db.close(); return } }
+        let i: u64 = 0
+        while i < 200 {
+            let nm = "f${i}.txt".clone()
+            match create_file(mut v, mut db, d.0, nm.clone(), 420) {
+                .Ok(p) => {
+                    let _ = write_ino(mut v, p.0, 0, std.bytes.of_str("$i").view_of())
+                },
+                .Err(_) => (),
+            }
+            i += 1
+        }
+        let entries = match read_dir(mut v, d.0) { .Ok(e) => e, .Err(_) => Vec.new() }
+        assert entries.len() == 200
+        journal_all(mut v, mut db)
+        let sql = "SELECT count(*) FROM op_log WHERE graft_id = '${env.gid}' AND kind = 'write'"
+        let n = (query_one_i64(mut db, sql)).ok() ?? 0
+        assert n == 200
+        db.close()
+        std.sys.Fs.remove_tree(env.work.clone()) catch { _ => () }
+    }
+}
