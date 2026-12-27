@@ -292,6 +292,9 @@ fn report_deps(out: &mut Report, top: &Path) {
     out.row("deps", "deps", crate::deps::describe(&trees, top));
     out.fields
         .insert("dependency_trees".to_owned(), crate::deps::json(&trees));
+    if let Some(line) = crate::outside_deps::describe(top) {
+        out.row("outside_deps", "  path deps", line);
+    }
 }
 
 /// Every Root this host knows: its schema state, then what it and its

@@ -25,6 +25,7 @@ mod land;
 mod landing;
 mod layers;
 mod materialize;
+mod outside_deps;
 mod plan;
 mod ports;
 mod processes;
