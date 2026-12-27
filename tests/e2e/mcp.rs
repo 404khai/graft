@@ -867,6 +867,7 @@ fn failures_have_codes_and_mcp_hints() {
     .unwrap();
     std::fs::write(r.join("deps.lock"), "v1\n").unwrap();
     git(r, &["add", "-A"]);
+    git(r, &["add", "-f", "graft.toml"]);
     git(r, &["commit", "-qm", "layer"]);
     let trust = Command::new(env!("CARGO_BIN_EXE_graft"))
         .arg("trust")

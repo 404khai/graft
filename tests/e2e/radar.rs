@@ -482,7 +482,7 @@ fn notice_prints_the_snippet_for_the_project_type_until_init_radar_adds_it() {
 
     let init = f.ok(&["init", "--radar"]);
     assert!(init.contains("Added to graft.toml:"), "{init}");
-    git(f.repo.path(), &["add", "graft.toml"]);
+    git(f.repo.path(), &["add", "-f", "graft.toml"]);
     git(f.repo.path(), &["commit", "-qm", "radar"]);
     let unapproved_a = f.new_graft("c");
     let unapproved_b = f.new_graft("d");
@@ -851,7 +851,7 @@ fn notice_names_the_graft_toml_it_means_and_what_it_lacks() {
         "# nothing configured yet\n",
     )
     .unwrap();
-    git(f.repo.path(), &["add", "graft.toml"]);
+    git(f.repo.path(), &["add", "-f", "graft.toml"]);
     git(f.repo.path(), &["commit", "-qm", "blueprint"]);
     let a = f.new_graft("a");
     let b = f.new_graft("b");

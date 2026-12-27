@@ -89,6 +89,41 @@ fn new_creates_a_clean_working_tree() {
 }
 
 #[test]
+fn new_warns_when_the_graft_path_contains_a_space() {
+    let base = tempfile::tempdir().unwrap();
+    let home = base.path().join("home with space");
+    let repo = git_repo();
+    graft(&home)
+        .arg("init")
+        .current_dir(repo.path())
+        .assert()
+        .success();
+    let out = graft(&home)
+        .args(["new", "spaced"])
+        .current_dir(repo.path())
+        .assert()
+        .success();
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    assert!(
+        stderr.contains("this graft's path contains a space") && stderr.contains("GRAFT_HOME"),
+        "{stderr}"
+    );
+    let quiet = tempfile::tempdir().unwrap();
+    graft(quiet.path())
+        .arg("init")
+        .current_dir(repo.path())
+        .assert()
+        .success();
+    let out = graft(quiet.path())
+        .args(["new", "plain"])
+        .current_dir(repo.path())
+        .assert()
+        .success();
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    assert!(!stderr.contains("contains a space"), "{stderr}");
+}
+
+#[test]
 fn ls_reports_creating_without_measuring_an_incomplete_graft() {
     let s = Setup::new();
     let repo = graft_root::Repo::discover(s.repo.path()).unwrap();
@@ -1857,6 +1892,8 @@ fn new_says_how_big_the_working_tree_it_made_is() {
     std::fs::write(s.repo.path().join("big.bin"), vec![7u8; 4096]).unwrap();
     std::os::unix::fs::symlink("README.md", s.repo.path().join("link")).unwrap();
     git(s.repo.path(), &["add", "-A"]);
+    // init excludes graft.toml, so stage it explicitly to count it.
+    git(s.repo.path(), &["add", "-f", "graft.toml"]);
     git(s.repo.path(), &["commit", "-q", "-m", "big"]);
 
     // Every file the tree holds, and their sizes, walked by the test
