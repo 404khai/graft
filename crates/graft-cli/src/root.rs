@@ -122,7 +122,10 @@ pub(crate) fn init(args: &InitArgs, env: &Environment) -> anyhow::Result<Output>
         template.written(),
     )?;
     let filesystem = crate::capability::of(env, &repo, home, &record.id);
-    let text = text + &filesystem.line() + "\n" + &template.text + &radar.text;
+    let outside = crate::outside_deps::describe(repo.workdir())
+        .map(|line| format!("{line}\n"))
+        .unwrap_or_default();
+    let text = text + &filesystem.line() + "\n" + &outside + &template.text + &radar.text;
     let mut out = Output::stdout(text);
     // A Root registered from a checkout that has since gone is left behind
     // by the registration that just happened, and nothing integrates across

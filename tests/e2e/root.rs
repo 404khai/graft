@@ -978,3 +978,38 @@ fn init_says_what_a_graft_will_cost_on_this_filesystem() {
     assert_eq!(json["blueprint"]["written"], false, "already written");
     assert_eq!(json["blueprint"]["reason"], "exists");
 }
+
+#[test]
+fn init_reports_a_path_dependency_outside_the_root() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    std::fs::write(
+        repo.path().join("Cargo.toml"),
+        "[package]\nname = \"app\"\n\n[dependencies]\nsecant = { path = \"../secant\" }\n",
+    )
+    .unwrap();
+    git(repo.path(), &["add", "Cargo.toml"]);
+    git(repo.path(), &["commit", "-qm", "manifest"]);
+    let out = stdout_of(graft(home.path()).arg("init").current_dir(repo.path()));
+    assert!(
+        out.contains(
+            "path dependency ../secant in Cargo.toml points outside this Root and will not resolve inside a graft"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("use a git or registry dependency, or build in Root"),
+        "{out}"
+    );
+
+    // A dependency inside the Root is not reported.
+    let inside = git_repo();
+    std::fs::create_dir_all(inside.path().join("crates/secant")).unwrap();
+    std::fs::write(
+        inside.path().join("Cargo.toml"),
+        "[dependencies]\nsecant = { path = \"crates/secant\" }\n",
+    )
+    .unwrap();
+    let out = stdout_of(graft(home.path()).arg("init").current_dir(inside.path()));
+    assert!(!out.contains("points outside this Root"), "{out}");
+}

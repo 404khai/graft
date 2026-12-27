@@ -635,3 +635,26 @@ fn space_is_skipped_with_no_space() {
     .unwrap();
     assert!(line(&stdout, "space").contains("not measured"), "{stdout}");
 }
+
+#[test]
+fn path_dependency_outside_the_root_is_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    std::fs::write(
+        repo.path().join("Cargo.toml"),
+        "[dependencies]\nsecant = { path = \"../secant\" }\n",
+    )
+    .unwrap();
+    let stdout = doctor_stdout(home.path(), repo.path());
+    let row = line(&stdout, "path deps");
+    assert!(
+        row.contains("../secant")
+            && row.contains("Cargo.toml")
+            && row.contains("git or registry dependency, or build in Root"),
+        "{stdout}"
+    );
+
+    let plain = git_repo();
+    let stdout = doctor_stdout(home.path(), plain.path());
+    assert!(!stdout.contains("path deps"), "{stdout}");
+}
