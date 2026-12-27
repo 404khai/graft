@@ -113,6 +113,8 @@ pub(crate) fn init(args: &InitArgs, env: &Environment) -> anyhow::Result<Output>
         args.radar.is_some(),
         detected.as_ref(),
     )?;
+    graft_root::graft::exclude_root_file(&repo, Path::new(BLUEPRINT_FILE))
+        .context("excluding graft.toml from git")?;
     let radar = radar_setup(
         repo.workdir(),
         args.radar.as_deref(),

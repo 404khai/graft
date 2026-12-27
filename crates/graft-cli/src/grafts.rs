@@ -896,6 +896,7 @@ fn new_reflink(args: &NewArgs, env: &Environment, name: &GraftName) -> anyhow::R
     report_layers(&applied, &mut out);
     report_cloned(&cloned, &mut out);
     out.warnings.extend(choice.warning(name));
+    warn_space_in_path(&report.path, &mut out);
     warn_collisions(&c.collisions, &mut out);
     Ok(out.json_if(args.json, || {
         let mut v = created_json(name, &report.path, &choice, BackendKind::Reflink, &applied);
@@ -943,6 +944,17 @@ fn tree_files(stats: &CheckoutStats) -> String {
         text.push_str(&count(stats.submodules, "submodule"));
     }
     text
+}
+
+/// One warning when the graft's path contains a space: some build tools
+/// (Chromium's Rust build wrapper among them) reject paths with spaces, and
+/// moving to a `$GRAFT_HOME` without one is the way out.
+fn warn_space_in_path(path: &Path, out: &mut Output) {
+    if path.to_string_lossy().contains(' ') {
+        out.warnings.push(
+            "this graft's path contains a space; some build tools reject paths with spaces, so set GRAFT_HOME to a path without one".to_owned(),
+        );
+    }
 }
 
 /// One warning for the paths a case-insensitive filesystem could not hold.
@@ -1218,6 +1230,7 @@ fn new_virtual(
     );
     report_layers(&applied, &mut out);
     out.warnings.extend(choice.warning(name));
+    warn_space_in_path(&path, &mut out);
     Ok(out.json_if(args.json, || {
         created_json(name, &path, &choice, kind, &applied)
     }))

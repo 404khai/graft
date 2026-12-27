@@ -377,7 +377,7 @@ fn graft_toml_sandbox_paths_need_approval() {
         format!("[sandbox]\nwrite = [\"{}\"]\n", cache_path.display()),
     )
     .unwrap();
-    git(f.repo.path(), &["add", "graft.toml"]);
+    git(f.repo.path(), &["add", "-f", "graft.toml"]);
     git(f.repo.path(), &["commit", "-qm", "sandbox paths"]);
     f.new_graft("a");
     if !sandbox_usable() {

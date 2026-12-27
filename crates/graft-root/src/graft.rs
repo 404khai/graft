@@ -1050,6 +1050,48 @@ pub fn exclude_paths_in(git_dir: &Path, paths: &[&Path]) -> Result<()> {
         .map_err(io_err(&file))
 }
 
+/// Adds a top-level file (such as `graft.toml`) to Root's shared
+/// `.git/info/exclude`, once, so a file `graft init` writes does not show
+/// as untracked in `git status`.
+///
+/// # Errors
+///
+/// If the exclude file cannot be read or written.
+pub fn exclude_root_file(root: &Repo, name: &Path) -> Result<()> {
+    use std::io::Write as _;
+    let file = root.repo.common_dir().join("info/exclude");
+    let mut line = Vec::from(&b"/"[..]);
+    escape_exclude(&mut line, name);
+    if let Ok(existing) = std::fs::read(&file)
+        && existing
+            .split(|&b| b == b'\n')
+            .any(|l| l == line.as_slice())
+    {
+        return Ok(());
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(io_err(dir))?;
+    }
+    let mut out = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&file)
+        .map_err(io_err(&file))?;
+    let mut text = Vec::from(&b"\n# Graft (written by graft init)\n"[..]);
+    text.extend_from_slice(&line);
+    text.push(b'\n');
+    out.write_all(&text).map_err(io_err(&file))
+}
+
+fn escape_exclude(out: &mut Vec<u8>, path: &Path) {
+    for &b in &graft_core::path_to_bytes(path) {
+        if matches!(b, b'*' | b'?' | b'[' | b'\\' | b'!' | b'#' | b' ') {
+            out.push(b'\\');
+        }
+        out.push(b);
+    }
+}
+
 /// Exclude lines for layer `paths`: a comment, then one anchored, escaped
 /// line per path.
 pub(crate) fn layer_exclude_lines(paths: &[&Path]) -> Vec<u8> {
@@ -1057,12 +1099,7 @@ pub(crate) fn layer_exclude_lines(paths: &[&Path]) -> Vec<u8> {
     for path in paths {
         // Anchored to the top level, and escaped so names are literal.
         text.push(b'/');
-        for &b in &graft_core::path_to_bytes(path) {
-            if matches!(b, b'*' | b'?' | b'[' | b'\\' | b'!' | b'#' | b' ') {
-                text.push(b'\\');
-            }
-            text.push(b);
-        }
+        escape_exclude(&mut text, path);
         text.extend_from_slice(b"/\n");
     }
     text

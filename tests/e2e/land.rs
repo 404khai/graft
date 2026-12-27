@@ -424,7 +424,7 @@ fn land_reports_a_target_that_graft_toml_chose() {
         "[integrate]\nbranch = \"main\"\n",
     )
     .unwrap();
-    git(f.repo.path(), &["add", "graft.toml"]);
+    git(f.repo.path(), &["add", "-f", "graft.toml"]);
     git(f.repo.path(), &["commit", "-qm", "name the branch"]);
     let out = f.ok(&["land", "gated", "--no-push"]);
     assert!(out.starts_with("land gated → main"), "{out}");

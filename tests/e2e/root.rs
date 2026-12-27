@@ -219,6 +219,26 @@ fn parallel_inits_register_each_root_once_without_corruption() {
 }
 
 #[test]
+fn init_excludes_its_graft_toml_from_git_status() {
+    let home = tempfile::tempdir().unwrap();
+    let repo = git_repo();
+    stdout_of(graft(home.path()).arg("init").current_dir(repo.path()));
+    assert!(repo.path().join("graft.toml").is_file());
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(repo.path())
+        .output()
+        .unwrap();
+    assert!(status.status.success());
+    assert_eq!(String::from_utf8_lossy(&status.stdout), "");
+    // A second init does not add the line again.
+    stdout_of(graft(home.path()).arg("init").current_dir(repo.path()));
+    let exclude =
+        std::fs::read_to_string(repo.path().join(".git/info/exclude")).unwrap_or_default();
+    assert_eq!(exclude.matches("/graft.toml\n").count(), 1, "{exclude}");
+}
+
+#[test]
 fn init_suggests_a_radar_test_and_writes_it_only_with_radar() {
     let home = tempfile::tempdir().unwrap();
     let repo = git_repo();
@@ -878,7 +898,7 @@ fn init_writes_a_template_that_declares_nothing() {
     // the base commit and still declares nothing to run.
     let before = stdout_of(graft(home.path()).arg("trust").current_dir(repo.path()));
     assert!(before.contains("No graft.toml at HEAD"), "{before}");
-    git(repo.path(), &["add", "graft.toml"]);
+    git(repo.path(), &["add", "-f", "graft.toml"]);
     git(repo.path(), &["commit", "-q", "-m", "template"]);
     std::fs::write(&file, &written).unwrap();
     let trust = stdout_of(graft(home.path()).arg("trust").current_dir(repo.path()));

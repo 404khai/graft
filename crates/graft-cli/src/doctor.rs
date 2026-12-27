@@ -477,8 +477,8 @@ fn report_home(out: &mut Report, home: &GraftHome, repo: Option<&Path>) {
         out.row(
             "graft_home_spaces",
             "  spaces",
-            "graft paths contain a space: quote them in scripts (cd \"$(graft path NAME)\"), \
-             or set GRAFT_HOME to a path without one",
+            "graft paths contain a space: some build tools reject paths with spaces, so quote \
+             them in scripts (cd \"$(graft path NAME)\") and set GRAFT_HOME to a path without one",
         );
     }
 
